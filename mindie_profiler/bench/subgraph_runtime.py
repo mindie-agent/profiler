@@ -1065,6 +1065,8 @@ def execute_joint_case(
         "kind": "collective" if has_collective else "operator",
         "nbytes": int(case.get("work_bytes") or max((int(node.get("nbytes") or 0) for node in timed), default=0)),
     }
+    if world_size > 1:
+        run_kwargs["world_size"] = world_size
     if len(timed) > 1:
         run_kwargs["multi_op"] = True
     if blocker is not None:

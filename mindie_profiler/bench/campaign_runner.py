@@ -833,6 +833,7 @@ def _execute_measured_case(
         repeats=req_iters,
         timing_modes=(req_timing_mode,) if req_timing_mode else None,
         deadline_monotonic=deadline_monotonic,
+        world_size=world_size,
     )
     case_nodes = case.get("nodes") or ()
     has_collective = any(is_collective(n) for n in case_nodes if isinstance(n, Mapping))
@@ -1221,6 +1222,7 @@ class _ProtocolAdapter:
         repeats: int | None = None,
         timing_modes: Sequence[str] | None = None,
         deadline_monotonic: float | None = None,
+        world_size: int = 1,
     ) -> None:
         self._inner = inner
         self._pre_repeat = pre_repeat
@@ -1230,6 +1232,7 @@ class _ProtocolAdapter:
         self._repeats = repeats
         self._timing_modes = tuple(timing_modes) if timing_modes else None
         self._deadline = deadline_monotonic
+        self._world_size = max(1, int(world_size))
 
     def run(self, enqueue: Callable[[], Any], **kwargs: Any) -> dict[str, Any]:
         extra: dict[str, Any] = {}
@@ -1247,6 +1250,8 @@ class _ProtocolAdapter:
             extra["timing_modes"] = self._timing_modes
         if self._deadline is not None:
             extra["deadline_monotonic"] = self._deadline
+        if self._world_size > 1 and "world_size" not in kwargs:
+            extra["world_size"] = self._world_size
         if extra:
             try:
                 return self._inner.run(enqueue, **kwargs, **extra)

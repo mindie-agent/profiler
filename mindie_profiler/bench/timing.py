@@ -1172,6 +1172,7 @@ class MeasurementProtocol:
         desired_hold_ms: float,
         pre_repeat: Callable[[], Any] | None = None,
         deadline_monotonic: float | None = None,
+        allow_retries: bool = True,
     ) -> tuple[dict[str, Any], float, float, int, bool]:
         """Run one blocked measurement with adaptive hold scaling & underrun retry."""
         base_ms = float((blocker_receipt or {}).get("estimated_ms") or BLOCKER_TARGET_MS)
@@ -1181,8 +1182,9 @@ class MeasurementProtocol:
         retries = 0
         deadline_hit = False
         sample: dict[str, Any] = {}
-        for attempt in range(_BLOCKER_MAX_RETRIES + 1):
-            if deadline_monotonic is not None and time.monotonic() >= float(deadline_monotonic):
+        max_attempts = (_BLOCKER_MAX_RETRIES + 1) if allow_retries else 1
+        for attempt in range(max_attempts):
+            if allow_retries and deadline_monotonic is not None and time.monotonic() >= float(deadline_monotonic):
                 deadline_hit = True
                 break
             arm_fn, total_ms, net_ms, scalable, max_hold = self._resolve_blocker_plan(
@@ -1202,6 +1204,8 @@ class MeasurementProtocol:
                 est_enqueue_us = max(est_enqueue_us, float(enq_us))
             underrun = bool(sample.get("underrun")) or (sample.get("stream_saturated_qualified") is False)
             near_limit = bool(sample.get("near_limit"))
+            if not allow_retries:
+                return sample, est_enqueue_us, target_ms, retries, deadline_hit
             if not underrun and not (near_limit and scalable and total_ms is not None and total_ms < max_hold):
                 return sample, est_enqueue_us, target_ms, retries, deadline_hit
             if attempt >= _BLOCKER_MAX_RETRIES:
@@ -1326,10 +1330,12 @@ class MeasurementProtocol:
         pre_repeat: Callable[[], Any] | None,
         cold_ring: "ColdRing | None",
         deadline_monotonic: float | None,
+        spmd_lockstep: bool = False,
     ) -> tuple[list[float], list[float], list[bool], float, float, int, bool, bool]:
         """Execute one ``stream_saturated`` trial with adaptive sub-bursting and bimodal verification."""
         use_single = bool(
-            callable(pre_repeat)
+            spmd_lockstep
+            or callable(pre_repeat)
             or "measure" in self.timer.__dict__
             or eff_repeats <= 1
         )
@@ -1349,7 +1355,7 @@ class MeasurementProtocol:
         total_retries = 0
         host_floor_verified = False
         deadline_hit = False
-        for trial_attempt in range(2):
+        for trial_attempt in range(1 if spmd_lockstep else 2):
             repeats_out: list[float] = []
             enqueue_samples: list[float] = []
             qualified_samples: list[bool] = []
@@ -1363,7 +1369,8 @@ class MeasurementProtocol:
                         est_enqueue_us=est_enqueue_us,
                         desired_hold_ms=desired_hold_ms,
                         pre_repeat=pre_repeat,
-                        deadline_monotonic=deadline_monotonic,
+                        deadline_monotonic=(None if spmd_lockstep else deadline_monotonic),
+                        allow_retries=not spmd_lockstep,
                     )
                     total_retries += used
                     if d_hit or not sample:
@@ -1405,7 +1412,7 @@ class MeasurementProtocol:
             if not bimodal:
                 underrun_any = bool(qualified_samples and not all(qualified_samples))
                 return repeats_out, enqueue_samples, qualified_samples, est_enqueue_us, desired_hold_ms, total_retries, underrun_any, False
-            can_retry = trial_attempt == 0 and (
+            can_retry = (not spmd_lockstep) and trial_attempt == 0 and (
                 (scalable and desired_hold_ms < max_hold) or (not use_single and burst_size > 1)
             )
             if can_retry:
@@ -1439,6 +1446,7 @@ class MeasurementProtocol:
         repeats: int | None = None,
         timing_modes: Sequence[str] | None = None,
         deadline_monotonic: float | None = None,
+        world_size: int = 1,
     ) -> dict[str, Any]:
         """[Cohesive-Pipeline] Warmup, mode selection, repeat trials, and quantile summary."""
         eff_warmups = self.warmups if warmups is None else int(warmups)
@@ -1447,10 +1455,12 @@ class MeasurementProtocol:
         if eff_warmups < 0 or eff_trials < 1 or eff_repeats < 1:
             raise ProfilerUsageError("bench_timing_protocol_invalid")
         self.runtime.require_device_timing()
-        deadline_hit = deadline_monotonic is not None and time.monotonic() >= float(deadline_monotonic)
+        spmd_lockstep = bool(int(world_size) > 1 or callable(probe_reduce))
+        eff_deadline = None if spmd_lockstep else deadline_monotonic
+        deadline_hit = eff_deadline is not None and time.monotonic() >= float(eff_deadline)
         warmup_enq_us: list[float] = []
         for _ in range(eff_warmups):
-            if deadline_monotonic is not None and time.monotonic() >= float(deadline_monotonic):
+            if eff_deadline is not None and time.monotonic() >= float(eff_deadline):
                 deadline_hit = True
                 break
             w_begin = time.perf_counter_ns()
@@ -1482,7 +1492,8 @@ class MeasurementProtocol:
                         blocker_receipt=blocker_receipt,
                         est_enqueue_us=est_enqueue_us,
                         desired_hold_ms=desired_hold_ms,
-                        deadline_monotonic=deadline_monotonic,
+                        deadline_monotonic=eff_deadline,
+                        allow_retries=not spmd_lockstep,
                     )
                 )
                 if p_dead:
@@ -1504,7 +1515,8 @@ class MeasurementProtocol:
             if isinstance(probe_enq, (int, float)) and probe_enq > 0.0:
                 est_enqueue_us = max(est_enqueue_us, float(probe_enq))
             if (
-                blocker_ready
+                not spmd_lockstep
+                and blocker_ready
                 and probe_blocker is not None
                 and "stream_saturated" not in modes
                 and probe_enq is not None
@@ -1541,6 +1553,7 @@ class MeasurementProtocol:
             "stream_saturated": "stream_saturated" in modes,
             "stream_saturated_available": bool(blocker_ready),
             "explicit_l2_flush": callable(pre_repeat),
+            "spmd_lockstep": bool(spmd_lockstep),
             "deadline_exceeded": bool(deadline_hit),
             "modes": {},
         }
@@ -1586,7 +1599,8 @@ class MeasurementProtocol:
                         desired_hold_ms=desired_hold_ms,
                         pre_repeat=pre_repeat,
                         cold_ring=cold_ring,
-                        deadline_monotonic=deadline_monotonic,
+                        deadline_monotonic=eff_deadline,
+                        spmd_lockstep=spmd_lockstep,
                     )
                     mode_retries += t_retries
                     if t_underrun:
@@ -1603,7 +1617,7 @@ class MeasurementProtocol:
                     all_enqueue.extend(enqueue_samples)
                 else:
                     for _ in range(eff_repeats):
-                        if deadline_monotonic is not None and time.monotonic() >= float(deadline_monotonic):
+                        if eff_deadline is not None and time.monotonic() >= float(eff_deadline):
                             deadline_hit = True
                             qualified = False
                             break

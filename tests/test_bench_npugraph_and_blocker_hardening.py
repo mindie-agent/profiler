@@ -903,3 +903,143 @@ def test_calibrate_context_blocker_auto_upsizes_host_bound_2048_gemm_on_a5(
     assert isinstance(ctx["blocker"], timing.AdaptiveBlockerArm)
     assert ctx["blocker"].scalable is True
     assert 4096 in chosen_sizes
+
+
+def test_multirank_spmd_lockstep_for_eager_collectives_and_s1_subgraphs() -> None:
+    """Hotfix P4: world_size > 1 must execute identical enqueue call counts across asymmetric ranks."""
+
+    class _AsymmetricTimer:
+        """Simulates rank-0 slow enqueue + underrun + bimodal durations vs rank-1 clean fast timings."""
+
+        def __init__(self, *, is_slow_rank: bool) -> None:
+            self.is_slow_rank = is_slow_rank
+            self.calls = 0
+
+        def measure(self, fn: Any, **kwargs: Any) -> dict[str, Any]:
+            self.calls += 1
+            fn()
+            if self.is_slow_rank:
+                # Alternate bimodal durations & flag underrun + slow host enqueue to try triggering
+                # retries, mode promotion, and bimodal trial re-runs.
+                dur = 120.0 if (self.calls % 2 == 0) else 25.0
+                return {
+                    "duration_us": dur,
+                    "enqueue_us": 500.0,
+                    "blocked_enqueue_us": 500.0,
+                    "underrun": True,
+                    "near_limit": True,
+                    "stream_saturated_qualified": False,
+                }
+            return {
+                "duration_us": 30.0,
+                "enqueue_us": 5.0,
+                "blocked_enqueue_us": 5.0,
+                "underrun": False,
+                "near_limit": False,
+                "stream_saturated_qualified": True,
+            }
+
+        def measure_burst(self, fn: Any, chunk: int, **_kwargs: Any) -> dict[str, Any]:
+            durs: list[float] = []
+            enqs: list[float] = []
+            for _ in range(chunk):
+                res = self.measure(fn)
+                durs.append(float(res["duration_us"]))
+                enqs.append(float(res["enqueue_us"]))
+            return {
+                "durations_us": durs,
+                "enqueue_us_samples": enqs,
+                "burst_enqueue_us": sum(enqs),
+                "blocked_enqueue_us": sum(enqs),
+                "underrun": self.is_slow_rank,
+                "stream_saturated_qualified": not self.is_slow_rank,
+            }
+
+    class _StubRuntime:
+        available = True
+        source = "torch.npu.Event(enable_timing=True)"
+
+        def require_device_timing(self) -> None:
+            return None
+
+        def synchronize(self) -> None:
+            return None
+
+        def new_event(self) -> Any:
+            return object()
+
+        def new_stream(self) -> Any:
+            return None
+
+    sb = timing.StreamBlocker().calibrate(0.2)
+    blocker = timing.AdaptiveBlockerArm(sb, lambda: None, max_hold_ms=16.0)
+    receipt = sb.receipt()
+
+    # (a) Eager collective (world_size=2, captured=False, observed=500us -> measurement_modes=['eager'],
+    #     rank-0 has huge probe_enq=500us + underrun + already-expired deadline; rank-1 is clean).
+    counts_a = [0, 0]
+    payloads_a: list[dict[str, Any]] = []
+    for rk, slow in ((0, True), (1, False)):
+        proto = timing.MeasurementProtocol(_StubRuntime(), warmups=2, trials=2, repeats=4)
+        proto.timer = _AsymmetricTimer(is_slow_rank=slow)  # type: ignore[assignment]
+        res = proto.run(
+            lambda r=rk: counts_a.__setitem__(r, counts_a[r] + 1),
+            case_id=f"eager_allreduce_r{rk}",
+            kind="collective",
+            nbytes=65_536,
+            blocker=blocker,
+            blocker_receipt=receipt,
+            probe_reduce=lambda _v: 500.0,
+            captured=False,
+            world_size=2,
+            deadline_monotonic=(0.0 if slow else None),
+        )
+        payloads_a.append(res)
+    assert counts_a[0] == counts_a[1] == (2 + 1 + 1 * 2 * 4)
+    assert list(payloads_a[0]["modes"]) == list(payloads_a[1]["modes"]) == ["eager"]
+    assert payloads_a[0]["spmd_lockstep"] is True and payloads_a[1]["spmd_lockstep"] is True
+
+    # (b) S1 L2 multi-op collective subgraph (world_size=2, multi_op=True, captured=False ->
+    #     stream_saturated mode; rank-0 triggers underrun + bimodal + host-floor suspect; rank-1 clean).
+    counts_b = [0, 0]
+    payloads_b: list[dict[str, Any]] = []
+    for rk, slow in ((0, True), (1, False)):
+        proto = timing.MeasurementProtocol(_StubRuntime(), warmups=2, trials=2, repeats=6)
+        proto.timer = _AsymmetricTimer(is_slow_rank=slow)  # type: ignore[assignment]
+        res = proto.run(
+            lambda r=rk: counts_b.__setitem__(r, counts_b[r] + 1),
+            case_id=f"s1_l2_subgraph_r{rk}",
+            kind="collective",
+            nbytes=65_536,
+            blocker=blocker,
+            blocker_receipt=receipt,
+            probe_reduce=lambda _v: 30.0,
+            multi_op=True,
+            captured=False,
+            world_size=2,
+        )
+        payloads_b.append(res)
+    assert counts_b[0] == counts_b[1] == (2 + 1 + 1 * 2 * 6)
+    assert list(payloads_b[0]["modes"]) == list(payloads_b[1]["modes"]) == ["stream_saturated"]
+    assert payloads_b[0]["modes"]["stream_saturated"]["blocker_retries"] == 0
+    assert payloads_b[0]["modes"]["stream_saturated"]["underrun_detected"] is True
+    assert payloads_b[1]["modes"]["stream_saturated"]["underrun_detected"] is False
+
+    # (c) Small 4 KiB eager collective (modes=['eager', 'stream_saturated'], world_size=2)
+    counts_c = [0, 0]
+    for rk, slow in ((0, True), (1, False)):
+        proto = timing.MeasurementProtocol(_StubRuntime(), warmups=1, trials=2, repeats=3)
+        proto.timer = _AsymmetricTimer(is_slow_rank=slow)  # type: ignore[assignment]
+        proto.run(
+            lambda r=rk: counts_c.__setitem__(r, counts_c[r] + 1),
+            case_id=f"small_4k_r{rk}",
+            kind="collective",
+            nbytes=timing.SMALL_COLLECTIVE_BYTES,
+            blocker=blocker,
+            blocker_receipt=receipt,
+            probe_reduce=lambda _v: 20.0,
+            captured=False,
+            world_size=2,
+        )
+    assert counts_c[0] == counts_c[1] == (1 + 1 + 2 * 2 * 3)
+
