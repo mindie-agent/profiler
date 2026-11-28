@@ -92,6 +92,7 @@ from .subgraph_runtime import (
     TorchJointRuntime,
     _case_group,
     _case_participating_ranks,
+    _empty_device_cache,
     _included,
     execute_joint_case,
     execute_local_case,
@@ -113,7 +114,7 @@ from .timing import (
     measure_peak_allocated_bytes,
     reset_peak_memory_stats,
 )
-from .timing_ring import make_blocker_unit_op, resolve_l2_bytes
+from .timing_ring import BLOCKER_UNIT_SIZES, make_blocker_unit_op, resolve_l2_bytes
 
 PLAN_V1_SCHEMA = "mindie-bench-subgraph-plan/1"
 SUBGRAPH_PLAN_SCHEMA = PLAN_V1_SCHEMA
@@ -140,20 +141,8 @@ MAX_CASES = int(_SUBGRAPH_CFG["max_cases"])
 MAX_NODES = int(_SUBGRAPH_CFG["max_nodes"])
 MAX_EDGES = int(_SUBGRAPH_CFG["max_edges"])
 MAX_WORLD = int(_SUBGRAPH_CFG["max_world"])
+_CASE_GC_INTERVAL = int(_SUBGRAPH_CFG["graph_gc_interval"])
 _LOOPBACK_HOSTS = frozenset({"", "127.0.0.1", "localhost", "::1"})
-
-
-def _empty_device_cache(torch: Any, torch_npu: Any = None) -> None:
-    for holder in (getattr(torch, "npu", None) if torch is not None else None, torch_npu):
-        cleaner = getattr(holder, "empty_cache", None) if holder is not None else None
-        if callable(cleaner):
-            try:
-                cleaner()
-                return
-            except TimeoutError:
-                raise
-            except Exception:
-                continue
 
 
 def _verify_and_strip_plan(raw_plan: Mapping[str, Any]) -> dict[str, Any]:
@@ -641,7 +630,10 @@ def _execute_abi_rejection_case(
     except TimeoutError:
         raise
     except Exception as exc:
-        _empty_device_cache(torch, torch_npu)
+        if executor is not None and callable(getattr(executor, "reset", None)):
+            executor.reset()
+        gc.collect()
+        _empty_device_cache(torch, torch_npu, reclaim_virt_addr=True)
         msg = str(exc)
         low = msg.lower()
         is_oom = (
@@ -672,6 +664,9 @@ def _execute_abi_rejection_case(
             home=home,
         )
         return blocked, True
+    if executor is not None and callable(getattr(executor, "reset", None)):
+        executor.reset()
+    gc.collect()
     _empty_device_cache(torch, torch_npu)
     diag = _build_blocked_entry(
         case,
@@ -866,9 +861,18 @@ def _execute_measured_case(
                 executor, case, wrapped_protocol, runtime=runtime, execution_modes=[capture_mode],
             )
     except TimeoutError:
+        flush_op = None
+        if callable(reset):
+            reset()
+        gc.collect()
+        _empty_device_cache(torch, torch_npu, reclaim_virt_addr=True)
         raise
     except Exception as exc:
-        _empty_device_cache(torch, torch_npu)
+        flush_op = None
+        if callable(reset):
+            reset()
+        gc.collect()
+        _empty_device_cache(torch, torch_npu, reclaim_virt_addr=True)
         status = "over_budget" if isinstance(exc, ProfilerUsageError) and str(exc).startswith("bench_vram_budget_exceeded:") else (
             "abi_unsupported" if isinstance(exc, ProfilerUsageError) else "failed"
         )
@@ -976,6 +980,11 @@ def _execute_measured_case(
 
     if raw_rec.get("qualified") is False:
         unqualified_reasons.append("runtime_unqualified")
+    if (
+        summary.get("underrun_detected") is True
+        or arm_timing.get("stream_blocker_underrun") is True
+    ):
+        unqualified_reasons.append("stream_blocker_underrun")
 
     obs_rows: list[dict[str, Any]] = []
     event_ids: list[str] = []
@@ -1611,7 +1620,12 @@ def _run_normalized_campaign(
         }
         if executor is not None and callable(getattr(executor, "reset", None)):
             executor.reset()
-        gc.collect()
+        gc.collect() if ((idx + 1) % _CASE_GC_INTERVAL == 0) else gc.collect(0)
+        exec_ctx = getattr(executor, "context", None) if executor is not None else None
+        _empty_device_cache(
+            getattr(executor, "torch", None) if executor is not None else None,
+            exec_ctx.get("torch_npu") if isinstance(exec_ctx, Mapping) else None,
+        )
 
     (
         cases_out,
@@ -1853,7 +1867,6 @@ def _execute_cli_plan(plan: Mapping[str, Any], args: argparse.Namespace) -> int:
     world = int(os.environ.get("WORLD_SIZE", str(args.world_size)))
     context.update({"rank": rank, "world_size": world, "l2_bytes": l2_bytes})
     if not args.allow_cpu_smoke:
-        context["blocker_unit_op"] = make_blocker_unit_op(torch, context["device"]["ordinal"])
         _calibrate_context_blocker(context, auto_unit_op=True)
     props = device_properties(torch_npu, context["device"]["ordinal"], torch=torch)
     hw_sku = str(props.get("name") or plan.get("sku") or "unknown")
@@ -1968,14 +1981,6 @@ def _subgraph_bounded(value: Any, reason: str, limit: int) -> None:
     )
 
 
-def _blocker_prefix(unit_op: Any, repeats: int) -> Any:
-    def arm() -> None:
-        for _ in range(int(repeats)):
-            unit_op()
-
-    return arm
-
-
 def _calibrate_context_blocker(context: dict[str, Any], *, auto_unit_op: bool = False) -> None:
     if context.get("blocker") is not None or context.get("allow_cpu_smoke"):
         return
@@ -1983,22 +1988,42 @@ def _calibrate_context_blocker(context: dict[str, Any], *, auto_unit_op: bool = 
     if runtime is None or not getattr(runtime, "available", False):
         return
     unit_op = context.get("blocker_unit_op")
-    if not callable(unit_op):
-        torch = context.get("torch")
-        if not auto_unit_op or torch is None:
-            return
-        if not (
-            callable(getattr(torch, "randn", None))
-            and (callable(getattr(torch, "mm", None)) or callable(getattr(torch, "matmul", None)))
+    if callable(unit_op):
+        calibrated = calibrate_blocker(runtime, unit_op)
+        context["blocker_receipt"] = calibrated.receipt()
+        if calibrated.repeats:
+            context["blocker"] = calibrated.build_arm(unit_op)
+        return
+    torch = context.get("torch")
+    if not auto_unit_op or torch is None:
+        return
+    if not (
+        callable(getattr(torch, "randn", None))
+        and (callable(getattr(torch, "mm", None)) or callable(getattr(torch, "matmul", None)))
+    ):
+        return
+    ordinal = int((context.get("device") or {}).get("ordinal") or 0)
+    cap_bytes = int((context.get("budget") or {}).get("cap_bytes") or 0)
+    best_pair: tuple[Any, Any] | None = None
+    for size in BLOCKER_UNIT_SIZES:
+        candidate_op = make_blocker_unit_op(torch, ordinal, size=size, cap_bytes=cap_bytes)
+        calibrated = calibrate_blocker(runtime, candidate_op)
+        if best_pair is None or (
+            calibrated.calibrated and not best_pair[0].calibrated
+        ) or (
+            calibrated.calibrated == best_pair[0].calibrated
+            and calibrated.effective_hold_ms > best_pair[0].effective_hold_ms
         ):
-            return
-        ordinal = int((context.get("device") or {}).get("ordinal") or 0)
-        unit_op = make_blocker_unit_op(torch, ordinal)
-        context["blocker_unit_op"] = unit_op
-    calibrated = calibrate_blocker(runtime, unit_op)
-    context["blocker_receipt"] = calibrated.receipt()
-    if calibrated.repeats:
-        context["blocker"] = _blocker_prefix(unit_op, calibrated.repeats)
+            best_pair = (calibrated, candidate_op)
+        if calibrated.calibrated and calibrated.device_bound:
+            break
+    if best_pair is None:
+        return
+    chosen_cal, chosen_op = best_pair
+    context["blocker_unit_op"] = chosen_op
+    context["blocker_receipt"] = chosen_cal.receipt()
+    if chosen_cal.repeats:
+        context["blocker"] = chosen_cal.build_arm(chosen_op)
 
 
 def validate_subgraph_plan(plan: Mapping[str, Any]) -> dict[str, Any]:
@@ -2200,6 +2225,13 @@ def run_subgraph_plan(
         records.append(record)
         _emit_case_observations(
             journal, plan, case, record, identity, stage, rank=context_rank
+        )
+        if callable(reset):
+            reset()
+        gc.collect() if (len(records) % _CASE_GC_INTERVAL == 0) else gc.collect(0)
+        _empty_device_cache(
+            getattr(executor, "torch", None) if executor is not None else None,
+            context.get("torch_npu") if isinstance(context, Mapping) else None,
         )
     ok = all(
         record["status"] in {"ok", "skipped_stage", "skipped_non_participant"}
