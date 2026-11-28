@@ -27,6 +27,8 @@ from ..events import ProfilerUsageError
 from .abi import bind_device, measure_memory, vram_budget
 from .operators_common import (
     _account_alloc_bytes,
+    _is_live_torch_npu_runtime,
+    bootstrap_vllm_ascend_custom_op_env,
     ensure_triton_device_properties,
     ensure_vllm_ascend_custom_ops,
 )
@@ -439,6 +441,15 @@ def build_admitted_context(
 ) -> dict[str, Any]:
     """Bind, admit the S0 envelope, lock clocks and size the cold ring."""
     torch_npu = torch_npu if torch_npu is not None else getattr(torch, "npu", None)
+    bootstrap_ctx = {
+        "torch": torch,
+        "torch_npu": torch_npu,
+        "allow_cpu_smoke": bool(allow_cpu_smoke),
+    }
+    if not allow_cpu_smoke:
+        if _is_live_torch_npu_runtime(torch, bootstrap_ctx):
+            bootstrap_vllm_ascend_custom_op_env(allow_cpu_smoke=False)
+        ensure_vllm_ascend_custom_ops(torch, bootstrap_ctx)
     binding = bind_device(
         torch=torch,
         torch_npu=torch_npu,
@@ -448,12 +459,6 @@ def build_admitted_context(
         sparse_visible_devices=sparse_visible_devices,
     )
     if not allow_cpu_smoke:
-        bootstrap_ctx = {
-            "torch": torch,
-            "torch_npu": torch_npu,
-            "allow_cpu_smoke": False,
-        }
-        ensure_vllm_ascend_custom_ops(torch, bootstrap_ctx)
         ensure_triton_device_properties(torch, bootstrap_ctx)
     memory = measure_memory(torch_npu, binding["ordinal"], torch=torch)
     if free_bytes is not None:

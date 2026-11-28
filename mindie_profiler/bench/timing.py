@@ -37,7 +37,13 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from ..events import ProfilerUsageError
 from .abi import parse_allowed_phy_ids
-from .operators_common import FA_CAUSAL_MASK_BYTES, OP_CFG, resolve_kv_sequence_geometry
+from .operators_common import (
+    FA_CAUSAL_MASK_BYTES,
+    OP_CFG,
+    dim_int,
+    resolve_indexer_head_dims,
+    resolve_kv_sequence_geometry,
+)
 from .operators_recurrent_state import chunk_kda_working_set_bytes, indexed_kda_working_set_bytes
 from .profiles import profile_section
 from .timing_ring import (
@@ -131,6 +137,48 @@ _KV_WIDTH_BUILDERS = frozenset({
 })
 
 
+def _kv_width_working_set_bytes(
+    case: Mapping[str, Any],
+    shape: Mapping[str, Any],
+    *,
+    builder: str,
+    tokens: int,
+    width: int,
+    elem_bytes: int,
+) -> int:
+    """Estimate active per-step working set for KV-width cache/indexer builders."""
+    seq_mode = "phase_aware" if builder in {"lightning_indexer", "pool_key_indexer"} else "one"
+    def_blk = (
+        int(OP_CFG["kv_compress_page_tokens_default"])
+        if builder == "kv_compress_epilog"
+        else (
+            int(OP_CFG["qli_v2_block_size"])
+            if builder == "lightning_indexer"
+            else None
+        )
+    )
+    geom = resolve_kv_sequence_geometry(
+        {**case, "shape": shape},
+        builder=builder,
+        tokens_override=tokens,
+        default_sequences_mode=seq_mode,
+        default_block_size=def_blk,
+    )
+    if builder == "lightning_indexer":
+        idx_heads, idx_hd = resolve_indexer_head_dims(case, shape, width)
+        return (tokens * idx_heads + geom.total_blocks * geom.block_size) * idx_hd * elem_bytes
+    if builder == "pool_key_indexer":
+        idx_heads, idx_hd = resolve_indexer_head_dims(case, shape, width)
+        pool_size = dim_int(shape, "pool_size", int(OP_CFG["pool_key_size_default"]))
+        pool_rows = max(1, (geom.total_kv_tokens + pool_size - 1) // pool_size)
+        return (tokens * idx_heads + pool_rows) * idx_hd * elem_bytes
+    if builder == "kv_compress_epilog":
+        return tokens * width * elem_bytes + geom.total_blocks * geom.block_size * width
+    if builder == "scatter_pa_kv_cache":
+        return (tokens + 2 * geom.total_blocks * geom.block_size) * width * elem_bytes
+    return (tokens + geom.total_kv_tokens) * width * elem_bytes
+
+
 def estimate_working_set_bytes(case: Mapping[str, Any]) -> int:
     """Upper-bound the device working set a case builder may allocate.
 
@@ -166,7 +214,9 @@ def estimate_working_set_bytes(case: Mapping[str, Any]) -> int:
         shaped = chunk_kda_working_set_bytes(case)
     elif builder == "absorbed_mla" and tokens is not None and heads is not None:
         geom = resolve_kv_sequence_geometry(
-            {**case, "shape": shape}, default_sequences_mode="decode_tokens"
+            {**case, "shape": shape},
+            builder="absorbed_mla",
+            default_sequences_mode="decode_tokens",
         )
         latent = (
             _positive_int(shape.get("kv_lora_rank"))
@@ -188,7 +238,9 @@ def estimate_working_set_bytes(case: Mapping[str, Any]) -> int:
         batch = _positive_int(shape.get("sequences"))
         state_len = _positive_int(shape.get("state_len"))
         seq_mode = "tokens" if builder == "incre_flash_attention" else "one"
-        geom = resolve_kv_sequence_geometry({**case, "shape": shape}, default_sequences_mode=seq_mode)
+        geom = resolve_kv_sequence_geometry(
+            {**case, "shape": shape}, builder=builder, default_sequences_mode=seq_mode
+        )
         kv_tokens = (
             geom.total_blocks * geom.block_size
             if builder in {"mixed_quant_sparse_mla"} or (builder == "fused_infer_attention" and (bool(case.get("paged")) or bool(shape.get("block_table"))))
@@ -211,19 +263,9 @@ def estimate_working_set_bytes(case: Mapping[str, Any]) -> int:
             shaped += tokens * heads * head_dim * head_dim * ELEMENT_BYTES["fp32"] * 2
     elif tokens is not None and width is not None:
         if builder in _KV_WIDTH_BUILDERS:
-            seq_mode = "phase_aware" if builder in {"lightning_indexer", "pool_key_indexer"} else "one"
-            geom = resolve_kv_sequence_geometry(
-                {**case, "shape": shape},
-                tokens_override=tokens,
-                default_sequences_mode=seq_mode,
+            shaped = _kv_width_working_set_bytes(
+                case, shape, builder=builder, tokens=tokens, width=width, elem_bytes=elem_bytes
             )
-            kv_rows = (
-                geom.total_blocks * geom.block_size
-                if builder in {"kv_compress_epilog", "scatter_pa_kv_cache"}
-                else geom.total_kv_tokens
-            )
-            kv_factor = 2 if builder == "scatter_pa_kv_cache" else 1
-            shaped = (tokens + kv_factor * kv_rows) * width * elem_bytes
         else:
             shaped = tokens * width * elem_bytes
     else:
@@ -236,11 +278,18 @@ def estimate_working_set_bytes(case: Mapping[str, Any]) -> int:
     nodes = case.get("nodes")
     nodes_total = 0
     if isinstance(nodes, Sequence) and not isinstance(nodes, (str, bytes, bytearray)):
-        nodes_total = sum(
-            estimate_working_set_bytes(node)
-            for node in nodes
-            if isinstance(node, Mapping)
-        )
+        single_node = len(nodes) == 1
+        for node in nodes:
+            if not isinstance(node, Mapping):
+                continue
+            if single_node:
+                child = dict(node)
+                for inherited in ("work_flops", "work_bytes", "canonical_key"):
+                    if child.get(inherited) is None and case.get(inherited) is not None:
+                        child[inherited] = case[inherited]
+                nodes_total += estimate_working_set_bytes(child)
+            else:
+                nodes_total += estimate_working_set_bytes(node)
     physical_work = case.get("physical_work")
     pw_hbm = (
         _positive_int(physical_work.get("hbm_bytes"))

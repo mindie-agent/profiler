@@ -947,3 +947,161 @@ def test_build_admitted_context_inits_triton_on_live_npu_and_skips_cpu_smoke(
     )
     assert calls == ["custom_ops", "triton_props"]
     assert oc.ensure_triton_device_properties(torch_obj, {"allow_cpu_smoke": True}) is False
+
+
+def test_bootstrap_custom_op_env_runs_before_torch_npu_import_and_bind_device(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """Blocker-3: ASCEND_CUSTOM_OPP_PATH bootstrap MUST run BEFORE import torch_npu & bind_device (aclInit)."""
+    import argparse
+    import builtins
+    import importlib.util
+    import os
+    from mindie_profiler.bench import abi as bench_abi
+    from mindie_profiler.bench import campaign_runner
+
+    # 1. bootstrap_vllm_ascend_custom_op_env passes include_vendor_lib=True and honors allow_cpu_smoke=True.
+    vendor_flags: list[bool] = []
+
+    def _boot(*, include_vendor_lib: bool = False) -> None:
+        vendor_flags.append(bool(include_vendor_lib))
+
+    fake_utils = types.SimpleNamespace(bootstrap_custom_op_env=_boot)
+    assert oc.bootstrap_vllm_ascend_custom_op_env(
+        allow_cpu_smoke=True, extra_modules={"vllm_ascend.utils": fake_utils}
+    ) is False
+    assert vendor_flags == []
+    assert oc.bootstrap_vllm_ascend_custom_op_env(
+        allow_cpu_smoke=False, extra_modules={"vllm_ascend.utils": fake_utils}
+    ) is True
+    assert vendor_flags == [True]
+
+    # 1b. Pure-stdlib find_spec path sets ASCEND_CUSTOM_OPP_PATH & LD_LIBRARY_PATH WITHOUT importing torch_npu!
+    fake_pkg = tmp_path / "vllm_ascend"
+    vendor_dir = fake_pkg / "_cann_ops_custom" / "vendors" / "custom_transformer"
+    vendor_lib = vendor_dir / "op_api" / "lib"
+    vendor_lib.mkdir(parents=True)
+    monkeypatch.setattr(oc, "_VLLM_ASCEND_ENV_BOOTSTRAPPED", False)
+    monkeypatch.delenv("ASCEND_CUSTOM_OPP_PATH", raising=False)
+    monkeypatch.delenv("LD_LIBRARY_PATH", raising=False)
+    fake_spec = types.SimpleNamespace(
+        origin=str(fake_pkg / "__init__.py"),
+        submodule_search_locations=[str(fake_pkg)],
+    )
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name: fake_spec if name == "vllm_ascend" else None,
+    )
+    monkeypatch.delitem(oc.sys.modules, "vllm_ascend.utils", raising=False)
+    assert oc.bootstrap_vllm_ascend_custom_op_env(allow_cpu_smoke=False) is True
+    assert str(vendor_dir) in os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(os.pathsep)
+    assert str(vendor_lib) in os.environ.get("LD_LIBRARY_PATH", "").split(os.pathsep)
+    assert "vllm_ascend.utils" not in oc.sys.modules
+
+    # 2. build_admitted_context runs bootstrap_vllm_ascend_custom_op_env & custom_ops strictly BEFORE bind_device!
+    events: list[str] = []
+
+    class _FakeRuntime:
+        source = "fake_npu"
+
+        def __init__(self, _torch: Any, *, allow_cpu_smoke: bool = False) -> None:
+            self.allow_cpu_smoke = allow_cpu_smoke
+
+        def require_device_timing(self) -> None:
+            return None
+
+    class _FakeProtocol:
+        def __init__(self, runtime: Any) -> None:
+            self.runtime = runtime
+
+    fake_torch_mod = types.ModuleType("torch")
+    fake_npu_mod = types.ModuleType("torch_npu")
+    fake_torch_mod.npu = fake_npu_mod  # type: ignore[attr-defined]
+    monkeypatch.setattr(
+        "mindie_profiler.bench.timing_ring.bootstrap_vllm_ascend_custom_op_env",
+        lambda *, allow_cpu_smoke=False: events.append(f"env_boot:{allow_cpu_smoke}") or True,
+    )
+    monkeypatch.setattr(
+        "mindie_profiler.bench.timing_ring.ensure_vllm_ascend_custom_ops",
+        lambda _torch, _ctx: events.append("custom_ops") or True,
+    )
+    monkeypatch.setattr(
+        "mindie_profiler.bench.timing_ring.bind_device",
+        lambda **_kw: events.append("bind_device") or {"device": "npu:0", "ordinal": 0},
+    )
+    monkeypatch.setattr(
+        "mindie_profiler.bench.timing_ring.ensure_triton_device_properties",
+        lambda _torch, _ctx: events.append("triton_props") or True,
+    )
+    # DEV-ZERO-CTX: allow_cpu_smoke=True skips all custom-op / Triton init.
+    build_admitted_context(
+        _FakeRuntime,
+        _FakeProtocol,
+        torch=fake_torch_mod,
+        torch_npu=fake_npu_mod,
+        free_bytes=8 * 1024 * 1024 * 1024,
+        lock=False,
+        allow_cpu_smoke=True,
+    )
+    assert events == ["bind_device"]
+
+    # Live NPU: env_boot -> custom_ops -> bind_device (aclInit) -> triton_props!
+    events.clear()
+    build_admitted_context(
+        _FakeRuntime,
+        _FakeProtocol,
+        torch=fake_torch_mod,
+        torch_npu=fake_npu_mod,
+        free_bytes=8 * 1024 * 1024 * 1024,
+        lock=False,
+        allow_cpu_smoke=False,
+    )
+    assert events == ["env_boot:False", "custom_ops", "bind_device", "triton_props"]
+
+    # 3. campaign_runner._execute_cli_plan runs bootstrap_vllm_ascend_custom_op_env BEFORE import torch_npu.
+    cli_order: list[str] = []
+    real_import = builtins.__import__
+
+    def _guarded_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name in {"torch", "torch_npu"}:
+            cli_order.append(f"import:{name}")
+            raise ImportError(f"blocked {name} in test")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(
+        "mindie_profiler.bench.campaign_runner.bootstrap_vllm_ascend_custom_op_env",
+        lambda *, allow_cpu_smoke=False: cli_order.append(f"env_boot:{allow_cpu_smoke}") or True,
+    )
+    monkeypatch.setattr(builtins, "__import__", _guarded_import)
+    rc_live = campaign_runner._execute_cli_plan(
+        {"plan_id": "p", "plan_sha256": "s", "sku": "Ascend950DT_9582", "cases": []},
+        argparse.Namespace(dry_run=False, allow_cpu_smoke=False, output=None),
+    )
+    assert rc_live == campaign_runner._EXIT_UNAVAIL
+    assert cli_order[0] == "env_boot:False"
+    assert cli_order[1] == "import:torch"
+
+    # DEV-ZERO-CTX: allow_cpu_smoke=True skips env_boot before import torch.
+    cli_order.clear()
+    rc_smoke = campaign_runner._execute_cli_plan(
+        {"plan_id": "p", "plan_sha256": "s", "sku": "Ascend950DT_9582", "cases": []},
+        argparse.Namespace(dry_run=False, allow_cpu_smoke=True, output=None),
+    )
+    assert rc_smoke == campaign_runner._EXIT_UNAVAIL
+    assert cli_order == ["import:torch"]
+    monkeypatch.setattr(builtins, "__import__", real_import)
+
+    # 4. abi._load_torch runs bootstrap_vllm_ascend_custom_op_env BEFORE importing torch / torch_npu.
+    abi_order: list[str] = []
+    monkeypatch.setattr(
+        "mindie_profiler.bench.operators_common.bootstrap_vllm_ascend_custom_op_env",
+        lambda *, allow_cpu_smoke=False: abi_order.append(f"env_boot:{allow_cpu_smoke}") or True,
+    )
+    monkeypatch.setattr(
+        "mindie_profiler.bench.abi.importlib.import_module",
+        lambda name: abi_order.append(f"import:{name}") or types.ModuleType(name),
+    )
+    bench_abi._load_torch()
+    assert abi_order == ["env_boot:False", "import:torch", "import:torch_npu", "import:torch.distributed"]

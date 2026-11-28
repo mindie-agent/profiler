@@ -82,7 +82,11 @@ from .observations import (
     timing_rows,
 )
 from .operators import BenchUnmodeledOperatorError, build_operator_enqueue
-from .operators_common import shape_of, validate_dtype_for_arch
+from .operators_common import (
+    bootstrap_vllm_ascend_custom_op_env,
+    shape_of,
+    validate_dtype_for_arch,
+)
 from .profiles import profile_section
 from .subgraph_runtime import (
     DECODE_GRAPH_POLICY,
@@ -302,6 +306,10 @@ def normalize_plan(raw_plan: Mapping[str, Any]) -> dict[str, Any]:
                 extra_kv["aclgraph_padded_bucket"] = int(key["aclgraph_padded_bucket"])
             if isinstance(key.get("strides"), Mapping) and key["strides"]:
                 extra_kv["strides"] = dict(key["strides"])
+            if case.get("work_flops") is not None:
+                extra_kv["work_flops"] = case["work_flops"]
+            if case.get("work_bytes") is not None:
+                extra_kv["work_bytes"] = case["work_bytes"]
             if not case.get("nodes"):
                 case["nodes"] = [{
                     "node_id": "n0",
@@ -1834,6 +1842,8 @@ def _execute_cli_plan(plan: Mapping[str, Any], args: argparse.Namespace) -> int:
         }, home=os.environ.get("HOME"))
         _emit(summary, args.output)
         return 0
+    if not args.allow_cpu_smoke:
+        bootstrap_vllm_ascend_custom_op_env(allow_cpu_smoke=False)
     try:
         import torch
         import torch_npu  # noqa: F401
@@ -2399,6 +2409,8 @@ def main_subgraph(argv: Sequence[str] | None = None) -> int:
     if args.dry_run:
         _emit(portable_receipt(summary, home=os.environ.get("HOME")), args.output)
         return 0
+    if not args.allow_cpu_smoke:
+        bootstrap_vllm_ascend_custom_op_env(allow_cpu_smoke=False)
     try:
         import torch
         import torch_npu  # noqa: F401

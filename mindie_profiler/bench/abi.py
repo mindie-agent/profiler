@@ -567,6 +567,9 @@ def _device_receipt(
 
 
 def _load_torch() -> tuple[Any, Any]:
+    from .operators_common import bootstrap_vllm_ascend_custom_op_env
+
+    bootstrap_vllm_ascend_custom_op_env(allow_cpu_smoke=False)
     torch = importlib.import_module("torch")
     torch_npu = importlib.import_module("torch_npu")
     importlib.import_module("torch.distributed")

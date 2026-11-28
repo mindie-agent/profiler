@@ -787,3 +787,431 @@ def test_single_source_geometry_helper_edge_cases() -> None:
     assert resolve_kv_block_size({"canonical_key": {"kv_kernel_block_size": 256}, "shape": {}}) == 256
     assert resolve_indexer_head_dims({"strides": {"input": [64 * 128, 128, 1]}}, {"tokens": 8, "width": 128}, 128) == (64, 128)
     assert resolve_indexer_head_dims({"page_geometry": {"slot_stride": 128}}, {"tokens": 8, "width": 2048}, 2048) == (16, 128)
+
+
+def test_absorbed_mla_batch_total_kvlen_and_gqa_per_seq_preservation() -> None:
+    """Blocker-1: frozen sim batch_general_mla_ops emits batch-total kv_len on absorbed_mla without B^2 explosion."""
+    from mindie_profiler.bench.campaign_store import (
+        canonical_case_id,
+        canonical_key_digest,
+        normalize_canonical_key,
+        seal_payload,
+    )
+
+    torch, calls = _make_full_npu_torch()
+    gib = 1024 ** 3
+
+    # 1. k2-6ce89671cd048e5d: sequences=46, kv_len=376878 (= 46 * 8193), work_flops=26.24G.
+    ctx_46 = _make_context(torch, arch="A5")
+    ctx_46["_actual_shape"] = {}
+    case_46 = {
+        "builder": "absorbed_mla",
+        "dtype": "bf16",
+        "work_flops": 26_242_768_896,
+        "work_bytes": 440_000_000,
+        "strides": {"input": [376878 * 32 * 576 * 512, 32 * 576 * 512, 576 * 512, 512, 1]},
+        "shape": {
+            "tokens": 46, "sequences": 46, "q_len": 1, "kv_len": 376878,
+            "heads": 32, "kv_heads": 1, "head_dim": 512, "is_prefill": 0,
+        },
+    }
+    geom_46 = resolve_kv_sequence_geometry(case_46, ctx_46, builder="absorbed_mla", default_sequences_mode="decode_tokens")
+    assert geom_46.kv_source == "kv_len_batch_total"
+    assert geom_46.per_seq_kv_len == 8193
+    assert geom_46.total_kv_tokens == 376878
+    assert geom_46.pages_per_seq == 65
+    assert geom_46.total_blocks == 46 * 65
+    ops.build_operator_enqueue(torch, case_46, ctx_46)()
+    _n, args_46, kw_46 = [c for c in calls if c[0] == "npu_fused_infer_attention_score"][-1]
+    assert args_46[1].shape == (46 * 65, 128, 512)
+    assert kw_46["key_rope"].shape == (46 * 65, 128, 64)
+    assert kw_46["block_table"].shape == (46, 65)
+    assert kw_46["actual_seq_lengths_kv"] == [8193] * 46
+    assert ctx_46["_actual_shape"]["kv_len"] == 376878
+    assert ctx_46["_actual_shape"]["per_seq_kv_len"] == 8193
+    assert ctx_46["_actual_shape"]["total_kv_tokens"] == 376878
+    assert shape_evidence_problem(case_46["shape"], ctx_46["_actual_shape"]) is None
+    assert timing.estimate_working_set_bytes(case_46) < 1 * gib
+    assert timing.case_over_budget(case_46, {"cap_bytes": 8 * gib}) is False
+
+    # 2. k2-b9c81e392d4cd8f1: sequences=208, kv_len=27664 (= 208 * 133), work_flops=18.13G (MTP q_len=5).
+    calls.clear()
+    ctx_208 = _make_context(torch, arch="A5")
+    ctx_208["_actual_shape"] = {}
+    case_208 = {
+        "builder": "absorbed_mla",
+        "dtype": "bf16",
+        "work_flops": 18_130_000_000,
+        "shape": {
+            "tokens": 208 * 5, "sequences": 208, "q_len": 5, "kv_len": 27664,
+            "heads": 64, "kv_heads": 1, "head_dim": 512, "is_prefill": 0,
+        },
+    }
+    geom_208 = resolve_kv_sequence_geometry(case_208, ctx_208, builder="absorbed_mla", default_sequences_mode="decode_tokens")
+    assert geom_208.kv_source == "kv_len_batch_total"
+    assert geom_208.per_seq_kv_len == 133
+    assert geom_208.total_kv_tokens == 27664
+    ops.build_operator_enqueue(torch, case_208, ctx_208)()
+    _n, args_208, kw_208 = [c for c in calls if c[0] == "npu_fused_infer_attention_score"][-1]
+    assert args_208[1].shape == (208 * 2, 128, 512)
+    assert kw_208["actual_seq_lengths_kv"] == [133] * 208
+    assert ctx_208["_actual_shape"]["kv_len"] == 27664
+    assert ctx_208["_actual_shape"]["total_kv_tokens"] == 27664
+    assert shape_evidence_problem(case_208["shape"], ctx_208["_actual_shape"]) is None
+
+    # 3. Shard max: sequences=512, kv_len=67111936 (= 512 * 131078) via work_flops AND via 5D strides alone.
+    case_512_flops = {
+        "builder": "absorbed_mla",
+        "dtype": "bf16",
+        "work_flops": 2 * 6 * 32 * 67111936 * (576 + 512),
+        "shape": {
+            "tokens": 512 * 6, "sequences": 512, "q_len": 6, "kv_len": 67111936,
+            "heads": 32, "kv_heads": 1, "head_dim": 512,
+        },
+    }
+    geom_512 = resolve_kv_sequence_geometry(case_512_flops, builder="absorbed_mla", default_sequences_mode="decode_tokens")
+    assert geom_512.kv_source == "kv_len_batch_total"
+    assert geom_512.per_seq_kv_len == 131078
+    assert geom_512.total_kv_tokens == 67111936
+
+    case_512_strides = {
+        "builder": "absorbed_mla",
+        "dtype": "bf16",
+        "strides": {"input": [67111936 * 32 * 576 * 512, 32 * 576 * 512, 576 * 512, 512, 1]},
+        "shape": {
+            "tokens": 512 * 6, "sequences": 512, "q_len": 6, "kv_len": 67111936,
+            "heads": 32, "kv_heads": 1, "head_dim": 512,
+        },
+    }
+    geom_512_s = resolve_kv_sequence_geometry(case_512_strides, builder="absorbed_mla", default_sequences_mode="decode_tokens")
+    assert geom_512_s.kv_source == "kv_len_batch_total"
+    assert geom_512_s.per_seq_kv_len == 131078
+    assert geom_512_s.total_kv_tokens == 67111936
+
+    # 4. glm-5.3 single-sequence decode: sequences=1, kv_len=32769 -> per_seq=total=32769.
+    geom_glm = resolve_kv_sequence_geometry(
+        {"builder": "absorbed_mla", "shape": {"tokens": 1, "sequences": 1, "kv_len": 32769, "heads": 8}},
+        builder="absorbed_mla",
+        default_sequences_mode="decode_tokens",
+    )
+    assert geom_glm.per_seq_kv_len == 32769
+    assert geom_glm.total_kv_tokens == 32769
+
+    # 5. Per-sequence absorbed_mla (batch_ops 3D strides + 492.7MB work_bytes) MUST stay per-sequence!
+    geom_per = resolve_kv_sequence_geometry(
+        {
+            "builder": "absorbed_mla",
+            "dtype": "bf16",
+            "work_bytes": 492_700_000,
+            "strides": {"input": [8 * 576, 576, 1]},
+            "shape": {"tokens": 104, "sequences": 104, "kv_len": 2048, "heads": 8, "head_dim": 576},
+        },
+        builder="absorbed_mla",
+        default_sequences_mode="decode_tokens",
+    )
+    assert geom_per.kv_source == "kv_len"
+    assert geom_per.per_seq_kv_len == 2048
+    assert geom_per.total_kv_tokens == 104 * 2048
+
+    # 6. incre_flash_attention / fused_infer_attention (kv_len=8193, seq_len=8193, seq=120) stay 100% per-sequence.
+    for attn_builder in ("incre_flash_attention", "fused_infer_attention"):
+        g_attn = resolve_kv_sequence_geometry(
+            {
+                "builder": attn_builder,
+                "dtype": "fp8_e4m3",
+                "work_flops": 2 * 120 * 32 * 1 * 8193 * 512,
+                "shape": {
+                    "tokens": 120, "sequences": 120, "q_len": 1,
+                    "kv_len": 8193, "seq_len": 8193, "heads": 32, "kv_heads": 2, "head_dim": 256,
+                },
+            },
+            builder=attn_builder,
+            default_sequences_mode="tokens" if attn_builder == "incre_flash_attention" else "one",
+        )
+        assert g_attn.kv_source == "kv_len"
+        assert g_attn.per_seq_kv_len == 8193
+        assert g_attn.total_kv_tokens == 983160
+
+    # 7. bench-plan/2 normalize_plan forwards work_flops & work_bytes onto single node for absorbed_mla.
+    ckey = normalize_canonical_key({
+        "sig_version": 2,
+        "sku": "Ascend950DT_9582",
+        "soc_arch": "A5",
+        "kind": "operator",
+        "bench_builder": "absorbed_mla",
+        "upstream_abi": "aclnnFusedInferAttentionScoreV4",
+        "abi_backend": "aclnn",
+        "capture_mode": "aclgraph",
+        "residency": "cold_hbm",
+        "canonical_shapes": {
+            "tokens": 46, "sequences": 46, "q_len": 1, "kv_len": 376878,
+            "heads": 32, "kv_heads": 1, "head_dim": 512, "is_prefill": 0,
+        },
+        "dtypes": {"input": "bf16", "output": "bf16", "cache": "bf16"},
+        "layouts": {"input": "TND", "output": "TND", "cache": "PA_BSND"},
+        "strides": {"input": [376878 * 32 * 576 * 512, 32 * 576 * 512, 576 * 512, 512, 1]},
+        "storage_offsets": {"input": 0},
+        "kv_kernel_block_size": 128,
+        "kv_allocator_block_size": 128,
+        "page_geometry": {"num_pages": 135470, "page_bytes": 131072, "slot_stride": 512},
+        "op_attrs": {"phase": "decode"},
+    })
+    plan = seal_payload({
+        "schema": "mindie-bench-plan/2",
+        "plan_id": "absorbed-mla-v2-test",
+        "plan_kind": "model_matrix",
+        "sku": "Ascend950DT_9582",
+        "soc_arch": "A5",
+        "stage": "s0_local",
+        "world_size": 1,
+        "cache_partition": "shared",
+        "training_manifest_sha256": None,
+        "cases": [{
+            "case_id": canonical_case_id(ckey),
+            "canonical_key_digest": canonical_key_digest(ckey),
+            "canonical_key": ckey,
+            "work_flops": 26_242_768_896,
+            "work_bytes": 440_000_000,
+        }],
+        "reverse_index": {canonical_case_id(ckey): []},
+    }, "plan_sha256")
+    norm_case = campaign_runner.normalize_plan(plan)["cases"][0]
+    assert norm_case["nodes"][0]["work_flops"] == 26_242_768_896
+    assert norm_case["nodes"][0]["work_bytes"] == 440_000_000
+    assert timing.case_over_budget(norm_case, {"cap_bytes": 8 * gib}) is False
+
+
+def test_global_131k_page_pool_active_allocation_and_single_slot_cold_ring_eviction() -> None:
+    """Blocker-2: never allocate 131k global serving pages; allow single-slot ColdRing + explicit L2 flush."""
+    from mindie_profiler.bench.operators_common import cold_ring_slot_count
+    from mindie_profiler.bench.subgraph_runtime import OperatorExecutor, execute_local_case
+
+    torch, calls = _make_full_npu_torch()
+    mib = 1024 ** 2
+    gib = 1024 ** 3
+    cap_8gib = 8 * gib
+    global_pool = {"num_pages": 131072, "page_bytes": 131072, "slot_stride": 128}
+
+    # 1. scatter_pa_kv_cache: tokens=4096, width=512, work_bytes=8.4MB, num_pages=131072 -> O(tokens) pages, NOT 34 GiB!
+    ctx_spa = _make_context(torch, arch="A5")
+    ctx_spa["_actual_shape"] = {}
+    ctx_spa["budget"] = {"cap_bytes": cap_8gib}
+    spa_case = {
+        "builder": "scatter_pa_kv_cache",
+        "dtype": "bf16",
+        "kv_kernel_block_size": 128,
+        "page_geometry": global_pool,
+        "work_bytes": 8_388_608,
+        "shape": {"tokens": 4096, "width": 512},
+    }
+    assert timing.estimate_working_set_bytes(spa_case) < 64 * mib
+    assert timing.case_over_budget(spa_case, {"cap_bytes": cap_8gib}) is False
+    ops.build_operator_enqueue(torch, spa_case, ctx_spa)()
+    _n, spa_args, _ = [c for c in calls if c[0] == "npu_scatter_pa_kv_cache"][-1]
+    assert 32 <= spa_args[2].shape[0] <= 64
+    assert spa_args[2].shape[1] == 128
+    assert max(_tensor_vals(spa_args[4])) < spa_args[2].shape[0] * 128
+    assert shape_evidence_problem(spa_case["shape"], ctx_spa["_actual_shape"]) is None
+
+    # 2. kv_compress_epilog: tokens=4096, width=512, work_bytes=6.4MB, num_pages=131072 -> O(tokens) pages, NOT 17 GiB!
+    calls.clear()
+    ctx_kvc = _make_context(torch, arch="A5")
+    ctx_kvc["_actual_shape"] = {}
+    ctx_kvc["budget"] = {"cap_bytes": cap_8gib}
+    kvc_case = {
+        "builder": "kv_compress_epilog",
+        "dtype": "bf16",
+        "kv_kernel_block_size": 128,
+        "page_geometry": global_pool,
+        "work_bytes": 6_400_000,
+        "shape": {"tokens": 4096, "width": 512},
+    }
+    assert timing.estimate_working_set_bytes(kvc_case) < 64 * mib
+    assert timing.case_over_budget(kvc_case, {"cap_bytes": cap_8gib}) is False
+    ops.build_operator_enqueue(torch, kvc_case, ctx_kvc)()
+    _n, kvc_args, _ = [c for c in calls if c[0] == "npu_kv_compress_epilog"][-1]
+    assert 32 <= kvc_args[0].shape[0] <= 64
+    assert shape_evidence_problem(kvc_case["shape"], ctx_kvc["_actual_shape"]) is None
+
+    # 3. Other write/cache builders (scatter_index_cache, mla_kv_compressor, key_pool, indexer_quant_cache).
+    for write_builder, expected_op in (
+        ("scatter_index_cache", "npu_scatter_nd_update"),
+        ("mla_kv_compressor", "compressor_from_projected"),
+        ("key_pool", "npu_key_pool"),
+        ("indexer_quant_cache", "npu_indexer_quant_cache"),
+    ):
+        calls.clear()
+        ctx_w = _make_context(torch, arch="A5")
+        ctx_w["_actual_shape"] = {}
+        ctx_w["budget"] = {"cap_bytes": cap_8gib}
+        w_case = {
+            "builder": write_builder,
+            "dtype": "bf16",
+            "kv_kernel_block_size": 128,
+            "page_geometry": global_pool,
+            "work_bytes": 8_388_608,
+            "shape": {"tokens": 4096, "width": 512},
+        }
+        assert timing.estimate_working_set_bytes(w_case) < 64 * mib
+        ops.build_operator_enqueue(torch, w_case, ctx_w)()
+        matching = [c for c in calls if c[0] == expected_op]
+        assert matching, write_builder
+        cache_tensor = matching[-1][1][0] if write_builder == "scatter_index_cache" else matching[-1][1][1]
+        assert 4096 <= cache_tensor.shape[0] <= 8192
+
+    # 4. lightning_indexer with tokens=4096, width=512, work_bytes=8MB, num_pages=131072 -> << 8 GiB (NOT 13.72 GiB!).
+    calls.clear()
+    ctx_li = _make_context(torch, arch="A5")
+    ctx_li["_actual_shape"] = {}
+    ctx_li["budget"] = {"cap_bytes": cap_8gib}
+    li_case = {
+        "builder": "lightning_indexer",
+        "dtype": "bf16",
+        "phase": "decode",
+        "aclgraph_padded_bucket": 64,
+        "kv_kernel_block_size": 128,
+        "page_geometry": global_pool,
+        "work_bytes": 8_388_608,
+        "shape": {"tokens": 4096, "width": 512},
+    }
+    assert timing.estimate_working_set_bytes(li_case) < 64 * mib
+    assert timing.case_over_budget(li_case, {"cap_bytes": cap_8gib}) is False
+    ops.build_operator_enqueue(torch, li_case, ctx_li)()
+    _n, li_args, _ = [c for c in calls if c[0] == "npu_lightning_indexer"][-1]
+    assert li_args[0].shape == (4096, 4, 128)
+    assert 4096 <= li_args[1].shape[0] <= 32768
+    assert shape_evidence_problem(li_case["shape"], ctx_li["_actual_shape"]) is None
+
+    # 4b. lightning_indexer with work_flops recovers exact active per-seq KV length cleanly.
+    g_li_flops = resolve_kv_sequence_geometry(
+        {
+            "builder": "lightning_indexer",
+            "dtype": "int8",
+            "phase": "decode",
+            "aclgraph_padded_bucket": 16,
+            "kv_kernel_block_size": 128,
+            "page_geometry": global_pool,
+            "work_flops": 2 * 16 * 16 * 5120 * 128,
+            "shape": {"tokens": 16, "width": 2048},
+        },
+        builder="lightning_indexer",
+        tokens_override=16,
+        default_sequences_mode="phase_aware",
+        default_block_size=128,
+    )
+    assert g_li_flops.kv_source == "page_geometry_work_active"
+    assert g_li_flops.per_seq_kv_len == 5120
+    assert g_li_flops.total_blocks == 640
+
+    # 5. ColdRing drops cleanly to slots=1 + explicit L2 flush for a 4.30 GB single-slot working set under 8 GiB cap!
+    ring_plan = timing.cold_ring_plan(128 * mib)  # 384 MiB cold ring
+    fake_ring = types.SimpleNamespace(allocated=True, allocated_bytes=ring_plan["total_bytes"], plan=ring_plan)
+    ws_4_3gb = 4_300_000_000
+    ctx_flush = {
+        "ring": fake_ring,
+        "ring_plan": ring_plan,
+        "budget": {"cap_bytes": cap_8gib},
+        "explicit_l2_flush": True,
+    }
+    slots = cold_ring_slot_count({"cold_ring": True}, ctx_flush, ws_4_3gb)
+    assert slots == 1
+    assert ctx_flush["_single_slot_l2_flush_required"] is True
+    assert ctx_flush["_cold_coverage"]["slots"] == 1
+    assert ctx_flush["_cold_coverage"]["single_slot_fallback"] is True
+    assert ctx_flush["_cold_coverage"]["cold_coverage_verified"] is True
+    assert ctx_flush["_cold_coverage"]["qualified"] is True
+
+    # Without explicit_l2_flush, slots still drops to 1 (no false over_budget), while coverage stays honestly False.
+    ctx_no_flush = {
+        "ring": fake_ring,
+        "ring_plan": ring_plan,
+        "budget": {"cap_bytes": cap_8gib},
+        "explicit_l2_flush": False,
+    }
+    assert cold_ring_slot_count({"cold_ring": True}, ctx_no_flush, ws_4_3gb) == 1
+    assert ctx_no_flush["_cold_coverage"]["cold_coverage_verified"] is False
+
+    # Genuine >8 GiB single-slot working set MUST still raise bench_vram_budget_exceeded!
+    with pytest.raises(ProfilerUsageError, match="bench_vram_budget_exceeded"):
+        cold_ring_slot_count({"cold_ring": True}, ctx_flush, cap_8gib - ring_plan["total_bytes"] + 1)
+
+    # 6. execute_local_case auto-wires explicit L2 flush & avoids duplicate 4.3GB hot allocation for single-slot cases.
+    flush_calls: list[int] = []
+
+    class _FlushTensor(_NarrowStubTensor):
+        def zero_(self) -> "_FlushTensor":
+            flush_calls.append(self.shape[0])
+            return self
+
+    orig_empty = getattr(torch, "empty", None)
+    torch.empty = lambda *dims, dtype=None, device="npu:0": _FlushTensor(
+        dims[0] if len(dims) == 1 and isinstance(dims[0], (tuple, list)) else dims,
+        dtype=dtype or _DT_UINT8, device=device,
+    )
+    try:
+        hot_flags: list[bool] = []
+        big_ring = timing.ColdRing(torch, ring_plan, ordinal=0)
+        big_ring._buffer = _FlushTensor((ring_plan["total_bytes"],), dtype=_DT_UINT8)
+        big_ctx = {
+            **_make_context(torch, arch="A5"),
+            "ring": big_ring,
+            "ring_plan": ring_plan,
+            "budget": {"cap_bytes": cap_8gib},
+            "l2_bytes": 128 * mib,
+        }
+        executor = OperatorExecutor(torch, big_ctx)
+        big_case = {
+            "case_id": "ifa-4.3gb-single-slot",
+            "phase": "decode",
+            "execution_modes": ["eager"],
+            "nodes": [{
+                "node_id": "n0",
+                "kind": "operator",
+                "builder": "incre_flash_attention",
+                "dtype": "bf16",
+                "shape": {
+                    "tokens": 64, "sequences": 64, "q_len": 1, "kv_len": 8192,
+                    "seq_len": 8192, "heads": 32, "kv_heads": 8, "head_dim": 256,
+                },
+            }],
+            "edges": [],
+            "timed_boundary": {"include": ["n0"]},
+        }
+        assert 4 * gib <= timing.estimate_working_set_bytes(big_case) <= cap_8gib
+        seen_pre_repeat: list[bool] = []
+
+        class _StubProto:
+            def run(self, enqueue: Any, **kwargs: Any) -> dict[str, Any]:
+                pre = kwargs.get("pre_repeat")
+                seen_pre_repeat.append(callable(pre))
+                if callable(pre):
+                    pre()
+                enqueue()
+                hot_fn = kwargs.get("hot_enqueue")
+                if callable(hot_fn):
+                    hot_fn()
+                return {
+                    "minimum_ms": 0.5,
+                    "qualified": True,
+                    "timer_source": "torch.npu.Event(enable_timing=True)",
+                    "modes": {"eager": {"qualified": True, "p50_us": 500.0}},
+                }
+
+        orig_launch = executor.launch
+
+        def _track_launch(node: Any, upstream: Any = (), *, hot: bool = False) -> Any:
+            hot_flags.append(bool(hot))
+            return orig_launch(node, upstream, hot=hot)
+
+        executor.launch = _track_launch  # type: ignore[method-assign]
+        rec = execute_local_case(executor, big_case, _StubProto(), execution_modes=["eager"])
+        assert rec["status"] == "ok"
+        assert seen_pre_repeat == [True]
+        assert flush_calls and flush_calls[0] == 2 * 128 * mib + 128
+        assert big_ctx["_cold_coverage"]["slots"] == 1
+        assert big_ctx["_cold_coverage"]["cold_coverage_verified"] is True
+        # Hot control reused the single slot (hot=False) instead of allocating a second 4.3GB buffer!
+        assert hot_flags == [False, False]
+    finally:
+        if orig_empty is not None:
+            torch.empty = orig_empty

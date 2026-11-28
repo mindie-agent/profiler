@@ -713,7 +713,7 @@ def build_operator_enqueue(
     )
     enqueue = OPERATOR_BUILDERS[name](torch, case, ctx)
     if isinstance(context, dict):
-        for key in ("_cold_coverage", "_byte_ledger"):
+        for key in ("_cold_coverage", "_byte_ledger", "_single_slot_l2_flush_required"):
             if key in ctx:
                 context[key] = ctx[key]
     return enqueue

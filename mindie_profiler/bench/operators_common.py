@@ -27,8 +27,10 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 import importlib
+import importlib.util
 import json
 import math
+import os
 import sys
 import types
 from typing import Any, Callable, Mapping, Sequence
@@ -265,10 +267,122 @@ def require_npu_surface(
 
 
 _TRITON_PROPS_READY = False
+_VLLM_ASCEND_ENV_BOOTSTRAPPED = False
 _VLLM_ASCEND_CUSTOM_OPS_READY = False
 _TRITON_UTILS_MODULE = "vllm_ascend.ops.triton.triton_utils"
 _VLLM_ASCEND_UTILS_MODULE = "vllm_ascend.utils"
 _VLLM_ASCEND_C_MODULE = "vllm_ascend.vllm_ascend_C"
+_KV_WRITE_CACHE_BUILDERS = frozenset({
+    "scatter_pa_kv_cache",
+    "kv_compress_epilog",
+    "scatter_index_cache",
+    "mla_kv_compressor",
+    "key_pool",
+    "indexer_quant_cache",
+})
+_KV_SCAN_INDEXER_BUILDERS = frozenset({"lightning_indexer", "pool_key_indexer"})
+_KV_WRITE_POOL_MULTIPLIER = int(OP_CFG["kv_write_pool_multiplier"])
+_SIM_BATCH_MLA_MIN_STRIDE_RANK = int(OP_CFG["sim_batch_mla_min_stride_rank"])
+
+
+def _call_bootstrap_custom_op_env(boot: Callable[..., Any]) -> None:
+    """Invoke ``bootstrap_custom_op_env(include_vendor_lib=True)`` with 0-arg fallback."""
+    try:
+        boot(include_vendor_lib=True)
+    except TypeError:
+        boot()
+
+
+def _prepend_env_path(var_name: str, entry: str) -> None:
+    """Idempotently prepend ``entry`` to a colon-separated environment path variable."""
+    existing = os.environ.get(var_name, "")
+    parts = [p for p in existing.split(os.pathsep) if p] if existing else []
+    if entry not in parts:
+        os.environ[var_name] = os.pathsep.join([entry, *parts]) if parts else entry
+
+
+def _bootstrap_vllm_ascend_opp_paths_stdlib() -> bool:
+    """Populate ``ASCEND_CUSTOM_OPP_PATH`` & ``LD_LIBRARY_PATH`` via ``find_spec`` without importing ``torch_npu``.
+
+    ``vllm_ascend.utils`` imports ``torch_npu`` at module top level, so locating
+    ``<vllm_ascend>/_cann_ops_custom/vendors/custom_transformer`` via stdlib
+    ``importlib.util.find_spec`` ensures ``ASCEND_CUSTOM_OPP_PATH`` is set strictly
+    BEFORE ``import torch_npu`` and BEFORE ``aclInit()`` ever execute.
+    """
+    try:
+        spec = importlib.util.find_spec("vllm_ascend")
+    except TimeoutError:
+        raise
+    except Exception:
+        return False
+    if spec is None:
+        return False
+    pkg_dirs: list[str] = []
+    if spec.submodule_search_locations:
+        pkg_dirs.extend(str(loc) for loc in spec.submodule_search_locations if loc)
+    elif spec.origin:
+        pkg_dirs.append(os.path.dirname(os.path.abspath(spec.origin)))
+    found = False
+    for pkg_dir in pkg_dirs:
+        vendors_root = os.path.join(pkg_dir, "_cann_ops_custom", "vendors")
+        if not os.path.isdir(vendors_root):
+            continue
+        preferred = os.path.join(vendors_root, "custom_transformer")
+        candidates = (
+            [preferred]
+            if os.path.isdir(preferred)
+            else sorted(
+                os.path.join(vendors_root, name)
+                for name in os.listdir(vendors_root)
+                if os.path.isdir(os.path.join(vendors_root, name))
+            )
+        )
+        for vendor_path in candidates:
+            _prepend_env_path("ASCEND_CUSTOM_OPP_PATH", vendor_path)
+            vendor_lib = os.path.join(vendor_path, "op_api", "lib")
+            if os.path.isdir(vendor_lib):
+                _prepend_env_path("LD_LIBRARY_PATH", vendor_lib)
+            found = True
+    return found
+
+
+def bootstrap_vllm_ascend_custom_op_env(
+    *,
+    allow_cpu_smoke: bool = False,
+    extra_modules: Mapping[str, Any] | None = None,
+) -> bool:
+    """Set ``ASCEND_CUSTOM_OPP_PATH`` & vendor lib paths BEFORE ``import torch_npu`` / ``aclInit()``.
+
+    CANN's ``aclInit()`` reads ``ASCEND_CUSTOM_OPP_PATH`` once at runtime init;
+    setting it afterward causes ``EZ9903`` (``AttnResFwd``) and ``EZ1008``
+    (``HcPre_0``/``HcPost_0``) on live silicon. Uses stdlib ``find_spec`` before
+    ``vllm_ascend.utils`` is loaded so ``torch_npu`` is NEVER imported prematurely,
+    and delegates to ``vllm_ascend.utils.bootstrap_custom_op_env(include_vendor_lib=True)``
+    once ``vllm_ascend.utils`` is loaded. Strictly guarded by ``allow_cpu_smoke``
+    so pure-CPU paths stay ``DEV-ZERO-CTX``.
+    """
+    global _VLLM_ASCEND_ENV_BOOTSTRAPPED
+    if allow_cpu_smoke:
+        return False
+    if isinstance(extra_modules, Mapping) and _VLLM_ASCEND_UTILS_MODULE in extra_modules:
+        utils_mod = extra_modules.get(_VLLM_ASCEND_UTILS_MODULE)
+        boot = getattr(utils_mod, "bootstrap_custom_op_env", None) if utils_mod is not None else None
+        if callable(boot):
+            _call_bootstrap_custom_op_env(boot)
+            return True
+        return False
+    if _VLLM_ASCEND_ENV_BOOTSTRAPPED:
+        return True
+    booted = _bootstrap_vllm_ascend_opp_paths_stdlib()
+    loaded_utils = sys.modules.get(_VLLM_ASCEND_UTILS_MODULE)
+    if loaded_utils is not None:
+        boot = getattr(loaded_utils, "bootstrap_custom_op_env", None)
+        if callable(boot):
+            _call_bootstrap_custom_op_env(boot)
+            booted = True
+    if booted:
+        _VLLM_ASCEND_ENV_BOOTSTRAPPED = True
+    return booted
 
 
 def _is_live_torch_npu_runtime(torch: Any, context: Mapping[str, Any] | None) -> bool:
@@ -290,12 +404,13 @@ def ensure_vllm_ascend_custom_ops(
     """Idempotently bootstrap ``vllm_ascend.vllm_ascend_C`` (``torch.ops._C_ascend``) on live NPU.
 
     On Ascend A5, ``vllm_ascend.utils.enable_custom_op()`` is a no-op because
-    ``RUNTIME_CUSTOM_OPS`` is disabled; calling ``bootstrap_custom_op_env()`` and
-    importing ``vllm_ascend.vllm_ascend_C`` directly registers ``_C_ascend`` ops
+    ``RUNTIME_CUSTOM_OPS`` is disabled; calling
+    ``bootstrap_custom_op_env(include_vendor_lib=True)`` and importing
+    ``vllm_ascend.vllm_ascend_C`` directly registers ``_C_ascend`` ops
     (``attn_res_fwd``, ``npu_hc_pre_v2``, ``npu_hc_pre_v3``, ``npu_hc_post``) across
     both A3 and A5 without importing anything on pure-CPU paths (``DEV-ZERO-CTX``).
     """
-    global _VLLM_ASCEND_CUSTOM_OPS_READY
+    global _VLLM_ASCEND_CUSTOM_OPS_READY, _VLLM_ASCEND_ENV_BOOTSTRAPPED
     ctx = context or {}
     modules = ctx.get("extra_modules")
     if isinstance(modules, Mapping) and (
@@ -304,7 +419,7 @@ def ensure_vllm_ascend_custom_ops(
         utils_mod = modules.get(_VLLM_ASCEND_UTILS_MODULE)
         boot = getattr(utils_mod, "bootstrap_custom_op_env", None) if utils_mod is not None else None
         if callable(boot):
-            boot()
+            _call_bootstrap_custom_op_env(boot)
         return True
     if _VLLM_ASCEND_CUSTOM_OPS_READY:
         return True
@@ -314,15 +429,9 @@ def ensure_vllm_ascend_custom_ops(
         utils_mod = importlib.import_module(_VLLM_ASCEND_UTILS_MODULE)
         boot = getattr(utils_mod, "bootstrap_custom_op_env", None)
         if callable(boot):
-            boot()
-        try:
-            importlib.import_module(_VLLM_ASCEND_C_MODULE)
-        except ImportError as exc:
-            if "libcust_opapi.so" in str(exc) and callable(boot):
-                boot(include_vendor_lib=True)
-                importlib.import_module(_VLLM_ASCEND_C_MODULE)
-            else:
-                raise
+            _call_bootstrap_custom_op_env(boot)
+            _VLLM_ASCEND_ENV_BOOTSTRAPPED = True
+        importlib.import_module(_VLLM_ASCEND_C_MODULE)
     except TimeoutError:
         raise
     except Exception:
@@ -755,10 +864,173 @@ class KvSequenceGeometry:
     kv_source: str
 
 
+def _case_work_metric(
+    case: Mapping[str, Any], meta_map: Mapping[str, Any], key: str
+) -> float:
+    """Read a positive numeric work metric (``work_flops`` / ``work_bytes``) from case or meta."""
+    for source in (case, meta_map):
+        raw = source.get(key)
+        if raw is not None and not isinstance(raw, bool):
+            try:
+                val = float(raw)
+            except (TypeError, ValueError):
+                val = 0.0
+            if math.isfinite(val) and val > 0.0:
+                return val
+    if key == "work_bytes":
+        pw = case.get("physical_work")
+        if isinstance(pw, Mapping):
+            raw_hbm = pw.get("hbm_bytes")
+            if raw_hbm is not None and not isinstance(raw_hbm, bool):
+                try:
+                    val = float(raw_hbm)
+                except (TypeError, ValueError):
+                    val = 0.0
+                if math.isfinite(val) and val > 0.0:
+                    return val
+    return 0.0
+
+
+def _input_strides_of(
+    case: Mapping[str, Any],
+    ckey: Mapping[str, Any],
+    meta_map: Mapping[str, Any],
+) -> Sequence[Any] | None:
+    for source in (case, ckey, meta_map):
+        strides = source.get("strides")
+        if isinstance(strides, Mapping):
+            in_stride = strides.get("input")
+            if isinstance(in_stride, Sequence) and not isinstance(in_stride, (str, bytes, bytearray)):
+                return in_stride
+    return None
+
+
+def _absorbed_mla_kv_is_batch_total(
+    case: Mapping[str, Any],
+    shape: Mapping[str, Any],
+    ckey: Mapping[str, Any],
+    meta_map: Mapping[str, Any],
+    *,
+    tokens: int,
+    sequences: int,
+    max_q: int,
+    raw_kv: int,
+) -> bool:
+    """Detect frozen ``sim`` ``batch_general_mla_ops`` batch-total ``kv_len`` on ``absorbed_mla``.
+
+    Frozen ``sim`` ``operator_matrix.py`` emits ``canonical_shapes["kv_len"] = dims[1]``
+    (with no ``"seq_len"`` key) when ``batch_general_mla_ops`` builds a 5D
+    ``(total_q, sum(kv_len), heads, qk_dim, v_dim)`` ``local_shape``, whereas
+    ``batch_ops`` (3D) and explicit per-sequence callers emit per-sequence ``kv_len``.
+    Cross-check ``work_flops``, ``work_bytes``, and input stride rank in priority order.
+    """
+    if sequences <= 1 or shape.get("seq_len") is not None or raw_kv < sequences:
+        return False
+    heads = dim_int(shape, "heads", 1)
+    latent = dim_int(shape, "kv_lora_rank", dim_int(shape, "latent", int(OP_CFG["mla_latent_dim"])))
+    rope = dim_int(shape, "qk_rope_head_dim", dim_int(shape, "rope", int(OP_CFG["mla_rope_dim"])))
+    work_flops = _case_work_metric(case, meta_map, "work_flops")
+    if work_flops > 0.0:
+        per_seq_if_total = max(max_q, raw_kv // sequences)
+        pairs_tot = float(sequences * right_aligned_causal_pairs(max_q, per_seq_if_total))
+        pairs_per = float(sequences * right_aligned_causal_pairs(max_q, raw_kv))
+        dim_sum = float(2 * latent + rope)
+        flops_tot = max(1.0, 2.0 * pairs_tot * float(heads) * dim_sum)
+        flops_per = max(1.0, 2.0 * pairs_per * float(heads) * dim_sum)
+        return abs(math.log(work_flops / flops_tot)) < abs(math.log(work_flops / flops_per))
+    work_bytes = _case_work_metric(case, meta_map, "work_bytes")
+    if work_bytes > 0.0:
+        q_eb = element_bytes(case.get("dtype") or BFLOAT16)
+        kv_eb = element_bytes(case.get("kv_dtype") or case.get("cache_dtype") or case.get("dtype") or BFLOAT16)
+        q_out_b = float(tokens * heads * (2 * latent + rope) * q_eb)
+        kv_row_b = float((latent + rope) * kv_eb)
+        bytes_tot = max(1.0, q_out_b + float(raw_kv) * kv_row_b)
+        bytes_per = max(1.0, q_out_b + float(sequences * raw_kv) * kv_row_b)
+        return abs(math.log(work_bytes / bytes_tot)) < abs(math.log(work_bytes / bytes_per))
+    in_stride = _input_strides_of(case, ckey, meta_map)
+    if in_stride is not None and len(in_stride) >= _SIM_BATCH_MLA_MIN_STRIDE_RANK:
+        try:
+            s0, s1 = int(in_stride[0]), int(in_stride[1])
+        except (TypeError, ValueError):
+            return False
+        if s1 > 0 and s0 % s1 == 0 and s0 // s1 == raw_kv:
+            return True
+    return False
+
+
+def _active_pages_from_page_geometry(
+    case: Mapping[str, Any],
+    shape: Mapping[str, Any],
+    meta_map: Mapping[str, Any],
+    *,
+    builder: str,
+    tokens: int,
+    sequences: int,
+    max_q: int,
+    block_size: int,
+    num_pages_geo: int,
+) -> tuple[int, int, str]:
+    """Derive active per-step KV geometry from ``page_geometry`` without allocating global pools."""
+    if builder in _KV_WRITE_CACHE_BUILDERS:
+        step_pages = max(1, -(-tokens // block_size))
+        target_pages = step_pages * _KV_WRITE_POOL_MULTIPLIER
+        work_bytes = int(round(_case_work_metric(case, meta_map, "work_bytes")))
+        if work_bytes > 0:
+            width = dim_int(shape, "width", int(OP_CFG["attention_head_dim"]))
+            eb = element_bytes(case.get("kv_dtype") or case.get("dtype") or BFLOAT16)
+            tensor_factor = 2 if builder == "scatter_pa_kv_cache" else 1
+            page_b = max(1, block_size * width * eb * tensor_factor)
+            work_pages = max(1, -(-work_bytes // page_b))
+            target_pages = min(target_pages, max(step_pages, work_pages * _KV_WRITE_POOL_MULTIPLIER))
+        active_blocks = max(step_pages, min(num_pages_geo, target_pages))
+        pages_per_seq = max(1, -(-active_blocks // sequences))
+        return max(max_q, pages_per_seq * block_size), active_blocks, "page_geometry_write_active"
+
+    geo_pages_per_seq = max(1, -(-num_pages_geo // sequences))
+    geo_per_seq_kv = max(max_q, geo_pages_per_seq * block_size)
+    if builder in _KV_SCAN_INDEXER_BUILDERS:
+        work_flops = _case_work_metric(case, meta_map, "work_flops")
+        work_bytes = int(round(_case_work_metric(case, meta_map, "work_bytes")))
+        if work_flops > 0.0 or work_bytes > 0:
+            width = dim_int(shape, "width", int(OP_CFG["attention_head_dim"]))
+            heads, head_dim = resolve_indexer_head_dims(case, shape, width)
+            pool_mult = (
+                dim_int(shape, "pool_size", int(OP_CFG["pool_key_size_default"]))
+                if builder == "pool_key_indexer"
+                else 1
+            )
+            if work_flops > 0.0:
+                pairs_per_tok = work_flops / max(1.0, 2.0 * float(tokens * heads * head_dim))
+                inferred_per_seq = max(
+                    max_q,
+                    int(round(pairs_per_tok * float(pool_mult) + float(max_q - 1) * 0.5)),
+                )
+            else:
+                dt_name = str(case.get("dtype") or BFLOAT16).strip().lower() or BFLOAT16
+                eb = element_bytes(dt_name)
+                cache_eb = element_bytes(case.get("kv_dtype") or dt_name)
+                scale_eb = (
+                    element_bytes("fp16")
+                    if dt_name == INT8
+                    else (element_bytes(FLOAT32) if dt_name in A5_ONLY_FP8_DTYPES else 0)
+                )
+                q_bytes = tokens * heads * head_dim * eb
+                k_row_b = max(1, head_dim * cache_eb + scale_eb)
+                avail_k = (work_bytes - q_bytes) if work_bytes > q_bytes else work_bytes
+                est_pool_rows = max(1, int(round(float(avail_k) / float(k_row_b))))
+                est_total_kv = max(tokens, est_pool_rows * pool_mult)
+                inferred_per_seq = max(max_q, -(-est_total_kv // sequences))
+            per_seq_kv = max(max_q, min(geo_per_seq_kv, inferred_per_seq))
+            pages_per_seq = max(1, (per_seq_kv + block_size - 1) // block_size)
+            return per_seq_kv, sequences * pages_per_seq, "page_geometry_work_active"
+    return geo_per_seq_kv, max(sequences * geo_pages_per_seq, num_pages_geo), "page_geometry"
+
+
 def resolve_kv_sequence_geometry(
     case: Mapping[str, Any],
     context: Mapping[str, Any] | None = None,
     *,
+    builder: str | None = None,
     tokens_override: int | None = None,
     default_sequences_mode: str = "one",
     default_block_size: int | None = None,
@@ -771,6 +1043,9 @@ def resolve_kv_sequence_geometry(
     meta_map = meta if isinstance(meta, Mapping) else {}
     ckey_attrs = ckey.get("op_attrs") if isinstance(ckey.get("op_attrs"), Mapping) else {}
     phase = str(case.get("phase") or ckey_attrs.get("phase") or meta_map.get("phase") or "").strip().lower()
+    resolved_builder = str(
+        builder or case.get("builder") or ckey.get("bench_builder") or ""
+    ).strip()
 
     req_seqs: int | None = None
     for key in ("sequences", "batch", "batch_size"):
@@ -804,10 +1079,30 @@ def resolve_kv_sequence_geometry(
     block_size = resolve_kv_block_size(case, shape, default=default_block_size)
     page_geo = _page_geometry_of(case, shape)
     num_pages_geo = _optional_positive_int(page_geo.get("num_pages")) if page_geo is not None else None
+    blocks_override: int | None = None
+    kv_lens: tuple[int, ...] | None = None
 
     if shape.get("kv_len") is not None:
-        per_seq_kv_len = dim_int(shape, "kv_len", max_q)
-        kv_source = "kv_len"
+        raw_kv = dim_int(shape, "kv_len", max_q)
+        if resolved_builder == "absorbed_mla" and _absorbed_mla_kv_is_batch_total(
+            case,
+            shape,
+            ckey,
+            meta_map,
+            tokens=tokens,
+            sequences=sequences,
+            max_q=max_q,
+            raw_kv=raw_kv,
+        ):
+            base_kv, rem_kv = divmod(raw_kv, sequences)
+            kv_lens = tuple(
+                max(ql, base_kv + (1 if idx < rem_kv else 0)) for idx, ql in enumerate(q_lens)
+            )
+            per_seq_kv_len = max(kv_lens)
+            kv_source = "kv_len_batch_total"
+        else:
+            per_seq_kv_len = raw_kv
+            kv_source = "kv_len"
     elif shape.get("seq_len") is not None:
         per_seq_kv_len = dim_int(shape, "seq_len", max_q)
         kv_source = "seq_len"
@@ -819,14 +1114,23 @@ def resolve_kv_sequence_geometry(
         per_seq_kv_len = max(max_q, ctx_len + max_q)
         kv_source = "context_len"
     elif num_pages_geo is not None:
-        pages_from_geo = max(1, -(-num_pages_geo // sequences))
-        per_seq_kv_len = max(max_q, pages_from_geo * block_size)
-        kv_source = "page_geometry"
+        per_seq_kv_len, blocks_override, kv_source = _active_pages_from_page_geometry(
+            case,
+            shape,
+            meta_map,
+            builder=resolved_builder,
+            tokens=tokens,
+            sequences=sequences,
+            max_q=max_q,
+            block_size=block_size,
+            num_pages_geo=num_pages_geo,
+        )
     else:
         per_seq_kv_len = max_q
         kv_source = "q_len"
 
-    kv_lens = tuple(max(ql, per_seq_kv_len) for ql in q_lens)
+    if kv_lens is None:
+        kv_lens = tuple(max(ql, per_seq_kv_len) for ql in q_lens)
     max_kv = max(kv_lens)
     total_kv_tokens = sum(kv_lens)
     cu_kv_list = [0]
@@ -835,8 +1139,8 @@ def resolve_kv_sequence_geometry(
     cu_kv_lens = tuple(cu_kv_list)
     pages_per_seq = max(1, (max_kv + block_size - 1) // block_size)
     total_blocks = sequences * pages_per_seq
-    if kv_source == "page_geometry" and num_pages_geo is not None:
-        total_blocks = max(total_blocks, num_pages_geo)
+    if blocks_override is not None:
+        total_blocks = max(total_blocks, blocks_override)
 
     return KvSequenceGeometry(
         tokens=tokens,
@@ -1122,40 +1426,63 @@ def cold_ring_slot_count(
     ring_reserved = (
         ring_total if ring is not None and bool(getattr(ring, "allocated", False)) else 0
     )
-    if cap > 0 and touched * 2 + ring_reserved > cap:
+    if cap > 0 and touched + ring_reserved > cap:
         raise ProfilerUsageError(
-            "bench_vram_budget_exceeded: multi-slot cold ring exceeds S0 cap"
+            "bench_vram_budget_exceeded: single-slot working set exceeds S0 cap"
         )
-    if cap > 0:
-        slots = min(slots, max(2, (cap - ring_reserved) // touched))
-    if ring is not None and bool(getattr(ring, "allocated", False)):
-        inv_stride = _invocation_stride(arena, ring, int(per_call_bytes))
-        max_fit = ring_total // inv_stride
-        if isinstance(arena, dict):
+    single_slot_evict = False
+    if cap > 0 and touched * 2 + ring_reserved > cap:
+        # One slot genuinely fits inside cap while 2 slots exceed cap: drop cleanly
+        # to slots=1 backed by explicit L2 cache-eviction flush between repeats.
+        slots = 1
+        single_slot_evict = True
+        if ring is not None and bool(getattr(ring, "allocated", False)) and isinstance(arena, dict):
+            inv_stride = _invocation_stride(arena, ring, int(per_call_bytes))
             arena["inv_stride"] = inv_stride
-            arena["max_ring_fit"] = max_fit
-        if max_fit >= 2:
-            slots = min(int(OP_CFG["max_ring_slots"]), max_fit, slots_wanted)
-            if cap > 0:
-                slots = min(slots, max(2, (cap - ring_reserved) // inv_stride))
+            arena["max_ring_fit"] = ring_total // inv_stride
+    else:
+        if cap > 0:
+            slots = min(slots, max(2, (cap - ring_reserved) // touched))
+        if ring is not None and bool(getattr(ring, "allocated", False)):
+            inv_stride = _invocation_stride(arena, ring, int(per_call_bytes))
+            max_fit = ring_total // inv_stride
+            if isinstance(arena, dict):
+                arena["inv_stride"] = inv_stride
+                arena["max_ring_fit"] = max_fit
+            if max_fit >= 2:
+                slots = min(int(OP_CFG["max_ring_slots"]), max_fit, slots_wanted)
+                if cap > 0:
+                    slots = min(slots, max(2, (cap - ring_reserved) // inv_stride))
     if isinstance(ctx, dict):
+        ctx["_single_slot_l2_flush_required"] = bool(single_slot_evict)
         plan_ok = bool((ring_plan or {}).get("qualified", True))
         evict_l2 = int((ring_plan or {}).get("l2_bytes") or 0)
-        evict_ok = bool(
-            plan_ok
-            and (
-                ctx.get("explicit_l2_flush")
-                or (evict_l2 > 0 and slots * touched > _L2_EVICT_MULTIPLE * evict_l2)
-                or (evict_l2 == 0 and slots * touched >= required)
+        explicit_flush = bool(ctx.get("explicit_l2_flush"))
+        if single_slot_evict:
+            qualified_cov = bool(plan_ok and explicit_flush)
+        else:
+            evict_ok = bool(
+                plan_ok
+                and (
+                    explicit_flush
+                    or (evict_l2 > 0 and slots * touched > _L2_EVICT_MULTIPLE * evict_l2)
+                    or (evict_l2 == 0 and slots * touched >= required)
+                )
             )
-        )
-        qualified_cov = bool(slots * touched >= required and evict_ok)
-        ctx["_cold_coverage"] = {
+            qualified_cov = bool(slots * touched >= required and evict_ok)
+        cov_payload: dict[str, Any] = {
             "touched_bytes": slots * touched,
             "required_bytes": required,
             "cold_coverage_verified": qualified_cov,
             "qualified": qualified_cov,
         }
+        if single_slot_evict:
+            cov_payload.update(
+                slots=slots,
+                explicit_l2_flush=explicit_flush,
+                single_slot_fallback=True,
+            )
+        ctx["_cold_coverage"] = cov_payload
     return slots
 
 
@@ -1318,7 +1645,8 @@ __all__ = [
     "FA_CAUSAL_MASK_BYTES", "FA_CAUSAL_MASK_SHAPE", "FA_CAUSAL_SPARSE_MODE",
     "FA_RIGHT_DOWN_CAUSAL_SPARSE_MODE",
     "FLOAT32", "INT8", "INT32", "INT64", "KvSequenceGeometry", "OP_CFG", "UINT8",
-    "UNMODELED_HINT_SCHEMA", "UnmodeledCapabilityError", "cast_weight_nz",
+    "UNMODELED_HINT_SCHEMA", "UnmodeledCapabilityError",
+    "bootstrap_vllm_ascend_custom_op_env", "cast_weight_nz",
     "causal_attention_pairs", "charge_alloc_bytes", "cold_ring_slot_count", "device_of", "device_values",
     "dim_int", "dims_2d", "element_bytes",
     "ensure_triton_device_properties", "ensure_vllm_ascend_custom_ops",

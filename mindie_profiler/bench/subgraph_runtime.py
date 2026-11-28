@@ -39,6 +39,7 @@ from .operators import (
 )
 from .operators_common import shape_evidence_problem, shape_of
 from .profiles import profile_section
+from .timing import estimate_working_set_bytes, make_l2_flush_op
 
 _CFG = profile_section("subgraph")
 EXECUTION_MODES = ("eager", "aclgraph")
@@ -603,6 +604,8 @@ class OperatorExecutor:
             "model_id": case.get("model_id"), "layer_idx": case.get("layer_idx", -1),
             "phase": case.get("phase"), "batch": case.get("batch"),
             "strides": strides if isinstance(strides, Mapping) else None,
+            "work_flops": case.get("work_flops"),
+            "work_bytes": case.get("work_bytes"),
         }
 
     def build(self, node: Mapping[str, Any], *, hot: bool = False) -> Callable[[], Any]:
@@ -671,6 +674,7 @@ class OperatorExecutor:
             self.context["_byte_ledger"] = {"peak_bytes": int(allocated or 0)}
             self.context["_hot_arena"] = {"sub_offset": 0}
             self.context.pop("_cold_coverage", None)
+            self.context.pop("_single_slot_l2_flush_required", None)
         self.context.pop("_case_meta", None)
 
 def _positive_dim(value: Any) -> bool:
@@ -936,10 +940,45 @@ def execute_local_case(
     timing = None
     if "eager" in modes:
         eager_kw: dict[str, Any] = {"case_id": str(case.get("case_id")), **base_kwargs}
+        local_flush_op = None
         if ring_ready:
+            cap_bytes = int((ctx.get("budget") or {}).get("cap_bytes") or 0)
+            ring_bytes = int(getattr(ring, "allocated_bytes", 0) or 0)
+            ws_bytes = estimate_working_set_bytes(case)
+            if (
+                not ctx.get("explicit_l2_flush")
+                and cap_bytes > 0
+                and ws_bytes * 2 + ring_bytes > cap_bytes >= ws_bytes + ring_bytes
+            ):
+                ring_plan = ctx.get("ring_plan") or getattr(ring, "plan", None) or {}
+                l2_bytes = int(ring_plan.get("l2_bytes") or ctx.get("l2_bytes") or 0)
+                ordinal = int((ctx.get("device") or {}).get("ordinal") or 0)
+                flush_cap = max(0, cap_bytes - ring_bytes - ws_bytes)
+                if l2_bytes > 0 and flush_cap > 0:
+                    local_flush_op = make_l2_flush_op(
+                        executor.torch, l2_bytes, ordinal, cap_bytes=flush_cap
+                    )
+                    if callable(local_flush_op) and isinstance(ctx, dict):
+                        ctx["explicit_l2_flush"] = True
             eager_kw["cold_ring"] = ring
-            eager_kw["hot_enqueue"] = lambda: [_launch(executor, n, _upstream(executor, str(n.get("node_id")), upstream), hot=True) for n in timed_nodes]
-        timing = protocol.run(lambda: [_launch(executor, n, _upstream(executor, str(n.get("node_id")), upstream)) for n in timed_nodes][-1], **eager_kw)
+            eager_kw["hot_enqueue"] = lambda: [
+                _launch(
+                    executor,
+                    n,
+                    _upstream(executor, str(n.get("node_id")), upstream),
+                    hot=not bool(ctx.get("_single_slot_l2_flush_required")),
+                )
+                for n in timed_nodes
+            ][-1]
+        eager_step = lambda: [_launch(executor, n, _upstream(executor, str(n.get("node_id")), upstream)) for n in timed_nodes][-1]
+        if callable(local_flush_op):
+            try:
+                timing = protocol.run(eager_step, pre_repeat=local_flush_op, **eager_kw)
+            except TypeError:
+                timing = protocol.run(eager_step, **eager_kw)
+            local_flush_op = None
+        else:
+            timing = protocol.run(eager_step, **eager_kw)
         _check_host_fallback(timing, ctx)
     npu = getattr(executor.torch, "npu", None)
     graph_rt = None

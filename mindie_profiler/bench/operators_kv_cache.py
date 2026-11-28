@@ -121,6 +121,7 @@ def build_kv_compress_epilog(
     geom = resolve_kv_sequence_geometry(
         case,
         context,
+        builder="kv_compress_epilog",
         tokens_override=eff_tokens,
         default_sequences_mode="one",
         default_block_size=int(OP_CFG["kv_compress_page_tokens_default"]),
@@ -244,7 +245,7 @@ def build_scatter_pa_kv_cache(
     shape, device = shape_of(case), device_of(context)
     tokens, width = dims_2d(case)
     geom = resolve_kv_sequence_geometry(
-        case, context, tokens_override=tokens, default_sequences_mode="one"
+        case, context, builder="scatter_pa_kv_cache", tokens_override=tokens, default_sequences_mode="one"
     )
     seq_len = geom.max_kv
     kv_heads, head_dim = _scatter_head_dims(shape, width)

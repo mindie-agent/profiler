@@ -289,7 +289,9 @@ def build_absorbed_mla(
     shape, device = shape_of(case), device_of(context)
     layout = shape.get("input_layout") or shape.get("query_layout") or case.get("layout") or "TND"
     heads = dim_int(shape, "heads")
-    geom = resolve_kv_sequence_geometry(case, context, default_sequences_mode="decode_tokens")
+    geom = resolve_kv_sequence_geometry(
+        case, context, builder="absorbed_mla", default_sequences_mode="decode_tokens"
+    )
     tokens = geom.tokens
     sequences = geom.sequences
     max_q = geom.max_q
@@ -342,7 +344,12 @@ def build_absorbed_mla(
     recorded_head_dim = (latent + rope) if shape.get("head_dim") == latent + rope else latent
     extra_actual: dict[str, Any] = {"total_kv_tokens": geom.total_kv_tokens}
     if shape.get("kv_len") is not None:
-        extra_actual["kv_len"] = geom.max_kv
+        extra_actual["kv_len"] = (
+            geom.total_kv_tokens if geom.kv_source == "kv_len_batch_total" else geom.max_kv
+        )
+    if geom.kv_source == "kv_len_batch_total":
+        extra_actual["per_seq_kv_len"] = geom.per_seq_kv_len
+        extra_actual["kv_len_semantics"] = "batch_total"
     if shape.get("is_prefill") is not None:
         extra_actual["is_prefill"] = int(shape["is_prefill"])
     record_actual_shape(
@@ -553,7 +560,7 @@ def _indexer_or_cache_builder(
         shape, device = shape_of(case), device_of(context)
         tokens, width = dims_2d(case)
         geom = resolve_kv_sequence_geometry(
-            case, context, tokens_override=tokens, default_sequences_mode="one"
+            case, context, builder=builder, tokens_override=tokens, default_sequences_mode="one"
         )
         seq_len = geom.max_kv
         cache_rows = geom.total_kv_tokens
@@ -606,7 +613,7 @@ def build_pool_key_indexer(
     tokens, width = dims_2d(case)
     heads, head_dim = resolve_indexer_head_dims(case, shape, width)
     geom = resolve_kv_sequence_geometry(
-        case, context, tokens_override=tokens, default_sequences_mode="phase_aware"
+        case, context, builder="pool_key_indexer", tokens_override=tokens, default_sequences_mode="phase_aware"
     )
     pool_size = dim_int(shape, "pool_size", int(OP_CFG["pool_key_size_default"]))
     dtype_name = str(case.get("dtype") or BFLOAT16).strip().lower() or BFLOAT16
@@ -694,7 +701,7 @@ def build_scatter_index_cache(
     shape, device = shape_of(case), device_of(context)
     tokens, width = dims_2d(case)
     geom = resolve_kv_sequence_geometry(
-        case, context, tokens_override=tokens, default_sequences_mode="one"
+        case, context, builder="scatter_index_cache", tokens_override=tokens, default_sequences_mode="one"
     )
     seq_len = geom.max_kv
     cache_rows = geom.total_kv_tokens
@@ -1163,7 +1170,7 @@ def build_dcp_lse_attention_merge(
     head_dim = dim_int(shape, "head_dim", dim_int(shape, "width", _default_hd))
     partial_count = max(2, dim_int(shape, "partial_count", 2))
     geom = resolve_kv_sequence_geometry(
-        case, context, tokens_override=tokens, default_sequences_mode="one"
+        case, context, builder="dcp_lse_attention_merge", tokens_override=tokens, default_sequences_mode="one"
     )
     case_dtype = str(case.get("dtype", "bf16"))
     record_actual_shape(
@@ -1496,6 +1503,7 @@ def build_lightning_indexer(
     geom = resolve_kv_sequence_geometry(
         case,
         context,
+        builder="lightning_indexer",
         tokens_override=tokens,
         default_sequences_mode="phase_aware",
         default_block_size=int(OP_CFG["qli_v2_block_size"]),
