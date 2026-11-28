@@ -295,6 +295,24 @@ def normalize_plan(raw_plan: Mapping[str, Any]) -> dict[str, Any]:
             if key.get("split_sizes") is not None:
                 extra_comm["send_splits"] = list(key["split_sizes"])
                 extra_comm["split_sizes"] = list(key["split_sizes"])
+            extra_kv: dict[str, Any] = {}
+            if key.get("kv_kernel_block_size") is not None:
+                extra_kv["kv_kernel_block_size"] = int(key["kv_kernel_block_size"])
+            if key.get("kv_allocator_block_size") is not None:
+                extra_kv["kv_allocator_block_size"] = int(key["kv_allocator_block_size"])
+            cache_dt = key["dtypes"].get("cache")
+            if cache_dt:
+                extra_kv["kv_dtype"] = str(cache_dt)
+            cache_lay = key["layouts"].get("cache")
+            if cache_lay:
+                extra_kv["cache_layout"] = str(cache_lay)
+            key_attrs = key.get("op_attrs") if isinstance(key.get("op_attrs"), Mapping) else {}
+            if key_attrs.get("phase"):
+                extra_kv["phase"] = str(key_attrs["phase"])
+            if key.get("aclgraph_padded_bucket") is not None:
+                extra_kv["aclgraph_padded_bucket"] = int(key["aclgraph_padded_bucket"])
+            if isinstance(key.get("strides"), Mapping) and key["strides"]:
+                extra_kv["strides"] = dict(key["strides"])
             if not case.get("nodes"):
                 case["nodes"] = [{
                     "node_id": "n0",
@@ -308,6 +326,7 @@ def normalize_plan(raw_plan: Mapping[str, Any]) -> dict[str, Any]:
                     "shape": dict(key["canonical_shapes"]),
                     "page_geometry": key.get("page_geometry"),
                     **({"group_list": list(key["per_expert_token_counts"])} if key.get("per_expert_token_counts") is not None else {}),
+                    **extra_kv,
                     **extra_comm,
                 }]
                 case.setdefault("timed_boundary", {"include": ["n0"]})
@@ -327,6 +346,8 @@ def normalize_plan(raw_plan: Mapping[str, Any]) -> dict[str, Any]:
                     node["page_geometry"] = key["page_geometry"]
                 if node.get("group_list") is None and key.get("per_expert_token_counts") is not None:
                     node["group_list"] = list(key["per_expert_token_counts"])
+                for ek, ev in extra_kv.items():
+                    node.setdefault(ek, ev)
                 for ck, cv in extra_comm.items():
                     node.setdefault(ck, cv)
                 case["nodes"] = [node]

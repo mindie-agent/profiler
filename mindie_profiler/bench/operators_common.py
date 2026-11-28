@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import dataclass
 import importlib
 import json
 import math
@@ -447,6 +448,7 @@ def record_actual_shape(context: Mapping[str, Any], **dims: Any) -> None:
 
 _DISPATCH_DIMENSIONS = frozenset({
     "m", "n", "k", "e", "tokens", "width", "heads", "kv_heads", "head_dim",
+    "kv_len", "seq_len",
     "top_k", "topk", "sparse_count", "group_size", "bytes", "nbytes",
 })
 
@@ -467,6 +469,249 @@ def dim_int(shape: Mapping[str, Any], key: str, default: int = 1) -> int:
         return max(1, int(default if value is None else value))
     except (TypeError, ValueError):
         return max(1, int(default))
+
+
+def _optional_positive_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _page_geometry_of(case: Mapping[str, Any], shape: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    for candidate in (
+        case.get("page_geometry"),
+        shape.get("page_geometry"),
+        (case.get("canonical_key") or {}).get("page_geometry")
+        if isinstance(case.get("canonical_key"), Mapping) else None,
+    ):
+        if isinstance(candidate, Mapping):
+            return candidate
+    return None
+
+
+def resolve_kv_block_size(
+    case: Mapping[str, Any],
+    shape: Mapping[str, Any] | None = None,
+    *,
+    default: int | None = None,
+) -> int:
+    """Resolve KV page/block size from page_geometry, shape, case, or CanonicalKernelKey."""
+    shp = shape if shape is not None else shape_of(case)
+    fallback = max(1, int(default if default is not None else OP_CFG["paged_block_size_default"]))
+    page_geo = _page_geometry_of(case, shp)
+    if page_geo is not None:
+        for key in ("page_tokens", "block_size", "kv_kernel_block_size", "kv_allocator_block_size"):
+            parsed = _optional_positive_int(page_geo.get(key))
+            if parsed is not None:
+                return parsed
+    for source, keys in (
+        (shp, ("block_size",)),
+        (case, ("block_size", "kv_kernel_block_size", "kv_allocator_block_size")),
+        (
+            case.get("canonical_key") if isinstance(case.get("canonical_key"), Mapping) else {},
+            ("kv_kernel_block_size", "kv_allocator_block_size"),
+        ),
+    ):
+        for key in keys:
+            parsed = _optional_positive_int(source.get(key))
+            if parsed is not None:
+                return parsed
+    return fallback
+
+
+def resolve_topk_dim(
+    shape: Mapping[str, Any],
+    default: int,
+    *,
+    keys: Sequence[str] = ("top_k", "topk", "sparse_count"),
+) -> tuple[int, str | None]:
+    """Return ``(value, matched_key)`` across canonical top-k / sparse-count aliases."""
+    for key in keys:
+        if shape.get(key) is not None:
+            return dim_int(shape, key, default), key
+    return max(1, int(default)), None
+
+
+def resolve_indexer_head_dims(
+    case: Mapping[str, Any],
+    shape: Mapping[str, Any],
+    width: int,
+) -> tuple[int, int]:
+    """Resolve ``(heads, head_dim)`` for indexer ops from shape, 3D input strides, or slot_stride."""
+    has_heads = shape.get("heads") is not None
+    has_head_dim = shape.get("head_dim") is not None
+    if has_heads and has_head_dim:
+        return dim_int(shape, "heads", 1), dim_int(shape, "head_dim", width)
+    ckey = case.get("canonical_key") if isinstance(case.get("canonical_key"), Mapping) else {}
+    strides = case.get("strides") if isinstance(case.get("strides"), Mapping) else ckey.get("strides")
+    in_stride = strides.get("input") if isinstance(strides, Mapping) else None
+    stride_heads: int | None = None
+    stride_head_dim: int | None = None
+    if isinstance(in_stride, Sequence) and not isinstance(in_stride, (str, bytes, bytearray)):
+        try:
+            s0, s1, s2 = in_stride
+            i0, i1, i2 = int(s0), int(s1), int(s2)
+        except (TypeError, ValueError):
+            i0 = i1 = i2 = 0
+        if i2 == 1 and i1 > 0 and i0 >= i1 and i0 % i1 == 0:
+            stride_heads = i0 // i1
+            stride_head_dim = i1
+    page_geo = _page_geometry_of(case, shape)
+    slot_stride = _optional_positive_int(page_geo.get("slot_stride")) if page_geo is not None else None
+    if has_head_dim:
+        head_dim = dim_int(shape, "head_dim", width)
+    elif stride_head_dim is not None:
+        head_dim = stride_head_dim
+    elif slot_stride is not None and slot_stride < width and width % slot_stride == 0:
+        head_dim = slot_stride
+    else:
+        head_dim = max(1, int(width))
+    if has_heads:
+        heads = dim_int(shape, "heads", 1)
+    elif stride_heads is not None:
+        heads = stride_heads
+    elif not has_head_dim and slot_stride is not None and head_dim == slot_stride and width % slot_stride == 0:
+        heads = max(1, width // slot_stride)
+    else:
+        heads = 1
+    return heads, head_dim
+
+
+@dataclass(frozen=True)
+class KvSequenceGeometry:
+    """Single-source per-sequence query & KV geometry for attention, MLA, indexer, and KV builders.
+
+    Contract aligned with ``mindie_sim`` ``canonical_shapes``:
+      * ``tokens`` is total query tokens across the batch (``sum(q_lens)``).
+      * ``sequences`` is active batch size ``B`` clamped to ``[1, tokens]``.
+      * ``kv_len`` and ``seq_len`` are ALWAYS **per-sequence** KV lengths ``S_kv``
+        (never divided across ``sequences``).
+      * ``total_kv_tokens == sum(kv_lens)`` scales linearly with ``sequences``.
+    """
+
+    tokens: int
+    sequences: int
+    q_lens: tuple[int, ...]
+    max_q: int
+    cu_q_lens: tuple[int, ...]
+    actual_seq_q_tnd: tuple[int, ...]
+    per_seq_kv_len: int
+    kv_lens: tuple[int, ...]
+    max_kv: int
+    total_kv_tokens: int
+    cu_kv_lens: tuple[int, ...]
+    actual_seq_kv_tnd: tuple[int, ...]
+    block_size: int
+    pages_per_seq: int
+    total_blocks: int
+    kv_source: str
+
+
+def resolve_kv_sequence_geometry(
+    case: Mapping[str, Any],
+    context: Mapping[str, Any] | None = None,
+    *,
+    tokens_override: int | None = None,
+    default_sequences_mode: str = "one",
+    default_block_size: int | None = None,
+) -> KvSequenceGeometry:
+    """Resolve canonical per-sequence query/KV lengths, TND offsets, and paged block counts."""
+    shape = shape_of(case)
+    tokens = max(1, int(tokens_override)) if tokens_override is not None else dim_int(shape, "tokens", 1)
+    ckey = case.get("canonical_key") if isinstance(case.get("canonical_key"), Mapping) else {}
+    meta = (context or {}).get("_case_meta") if isinstance(context, Mapping) else None
+    meta_map = meta if isinstance(meta, Mapping) else {}
+    ckey_attrs = ckey.get("op_attrs") if isinstance(ckey.get("op_attrs"), Mapping) else {}
+    phase = str(case.get("phase") or ckey_attrs.get("phase") or meta_map.get("phase") or "").strip().lower()
+
+    req_seqs: int | None = None
+    for key in ("sequences", "batch", "batch_size"):
+        if shape.get(key) is not None:
+            req_seqs = dim_int(shape, key, 1)
+            break
+    if req_seqs is None:
+        if default_sequences_mode == "tokens":
+            req_seqs = tokens
+        elif default_sequences_mode == "decode_tokens":
+            parent_batch = _optional_positive_int(
+                case.get("batch") if case.get("batch") is not None else meta_map.get("batch")
+            )
+            req_seqs = parent_batch if parent_batch is not None else (1 if phase == "prefill" else tokens)
+        elif default_sequences_mode == "phase_aware":
+            bucket = _optional_positive_int(
+                case.get("aclgraph_padded_bucket") or ckey.get("aclgraph_padded_bucket")
+            )
+            req_seqs = bucket if bucket is not None else (tokens if phase == "decode" else 1)
+        else:
+            req_seqs = 1
+    sequences = max(1, min(tokens, req_seqs))
+    base_q, rem_q = divmod(tokens, sequences)
+    q_lens = tuple(base_q + (1 if idx < rem_q else 0) for idx in range(sequences))
+    max_q = max(q_lens)
+    cu_q_list = [0]
+    for ql in q_lens:
+        cu_q_list.append(cu_q_list[-1] + ql)
+    cu_q_lens = tuple(cu_q_list)
+
+    block_size = resolve_kv_block_size(case, shape, default=default_block_size)
+    page_geo = _page_geometry_of(case, shape)
+    num_pages_geo = _optional_positive_int(page_geo.get("num_pages")) if page_geo is not None else None
+
+    if shape.get("kv_len") is not None:
+        per_seq_kv_len = dim_int(shape, "kv_len", max_q)
+        kv_source = "kv_len"
+    elif shape.get("seq_len") is not None:
+        per_seq_kv_len = dim_int(shape, "seq_len", max_q)
+        kv_source = "seq_len"
+    elif shape.get("context_len") is not None:
+        try:
+            ctx_len = max(0, int(shape["context_len"]))
+        except (TypeError, ValueError):
+            ctx_len = 0
+        per_seq_kv_len = max(max_q, ctx_len + max_q)
+        kv_source = "context_len"
+    elif num_pages_geo is not None:
+        pages_from_geo = max(1, -(-num_pages_geo // sequences))
+        per_seq_kv_len = max(max_q, pages_from_geo * block_size)
+        kv_source = "page_geometry"
+    else:
+        per_seq_kv_len = max_q
+        kv_source = "q_len"
+
+    kv_lens = tuple(max(ql, per_seq_kv_len) for ql in q_lens)
+    max_kv = max(kv_lens)
+    total_kv_tokens = sum(kv_lens)
+    cu_kv_list = [0]
+    for kvl in kv_lens:
+        cu_kv_list.append(cu_kv_list[-1] + kvl)
+    cu_kv_lens = tuple(cu_kv_list)
+    pages_per_seq = max(1, (max_kv + block_size - 1) // block_size)
+    total_blocks = sequences * pages_per_seq
+    if kv_source == "page_geometry" and num_pages_geo is not None:
+        total_blocks = max(total_blocks, num_pages_geo)
+
+    return KvSequenceGeometry(
+        tokens=tokens,
+        sequences=sequences,
+        q_lens=q_lens,
+        max_q=max_q,
+        cu_q_lens=cu_q_lens,
+        actual_seq_q_tnd=cu_q_lens[1:],
+        per_seq_kv_len=per_seq_kv_len,
+        kv_lens=kv_lens,
+        max_kv=max_kv,
+        total_kv_tokens=total_kv_tokens,
+        cu_kv_lens=cu_kv_lens,
+        actual_seq_kv_tnd=cu_kv_lens[1:],
+        block_size=block_size,
+        pages_per_seq=pages_per_seq,
+        total_blocks=total_blocks,
+        kv_source=kv_source,
+    )
 
 
 def dims_2d(
@@ -928,13 +1173,15 @@ __all__ = [
     "A5_ONLY_FP8_DTYPES", "BFLOAT16", "BenchUnmodeledOperatorError", "DTYPE_NAMES", "ELEMENT_BYTES",
     "FA_CAUSAL_MASK_BYTES", "FA_CAUSAL_MASK_SHAPE", "FA_CAUSAL_SPARSE_MODE",
     "FA_RIGHT_DOWN_CAUSAL_SPARSE_MODE",
-    "FLOAT32", "INT8", "INT32", "INT64", "OP_CFG", "UINT8",
+    "FLOAT32", "INT8", "INT32", "INT64", "KvSequenceGeometry", "OP_CFG", "UINT8",
     "UNMODELED_HINT_SCHEMA", "UnmodeledCapabilityError", "cast_weight_nz",
     "causal_attention_pairs", "charge_alloc_bytes", "cold_ring_slot_count", "device_of", "device_values",
     "dim_int", "dims_2d", "element_bytes",
     "has_npu_surface", "materialize_contiguous_zero_offset", "ones", "raise_unmodeled", "randn",
     "record_actual_shape", "require_kernel",
-    "require_npu_surface", "resolve_case_dtype", "resolve_npu_dtype", "resolve_op", "resolved_kernel_name",
+    "require_npu_surface", "resolve_case_dtype", "resolve_indexer_head_dims",
+    "resolve_kv_block_size", "resolve_kv_sequence_geometry", "resolve_npu_dtype", "resolve_op",
+    "resolve_topk_dim", "resolved_kernel_name",
     "right_aligned_causal_pairs", "rotary_query_input", "shape_of",
     "slice_ring_tensors", "torch_dtype", "unmodeled_payload", "upstream_2d_input",
     "upstream_input", "upstream_inputs", "validate_dtype_for_arch", "verify_cold_eviction",

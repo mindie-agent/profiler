@@ -23,6 +23,9 @@ from typing import Any, Callable, Mapping
 from ..events import ProfilerUsageError
 from ..profiler_configs import AdvisorConfig
 from .operators_common import (
+    A5_ONLY_FP8_DTYPES,
+    BFLOAT16,
+    INT8,
     INT32,
     OP_CFG,
     UINT8,
@@ -32,12 +35,15 @@ from .operators_common import (
     dim_int,
     dims_2d,
     element_bytes,
+    raise_unmodeled,
     record_actual_shape,
     require_kernel,
     resolve_case_dtype,
+    resolve_kv_sequence_geometry,
     resolved_kernel_name,
     shape_of,
     slice_ring_tensors,
+    torch_dtype,
     upstream_2d_input,
     upstream_inputs,
     verify_cold_eviction,
@@ -79,23 +85,6 @@ def _rotating_slot_mappings(
     return mappings
 
 
-def _kv_compress_block_size(case: Mapping[str, Any], shape: Mapping[str, Any]) -> int:
-    """Resolve KV page size from plan/case ``page_geometry`` without importing ``mindie_sim``."""
-    page_geo = case.get("page_geometry")
-    if not isinstance(page_geo, Mapping):
-        page_geo = shape.get("page_geometry")
-    if isinstance(page_geo, Mapping):
-        for key in ("page_tokens", "block_size", "kv_kernel_block_size", "kv_allocator_block_size"):
-            if page_geo.get(key) is not None:
-                return dim_int(page_geo, key, int(OP_CFG["kv_compress_page_tokens_default"]))
-    if shape.get("block_size") is not None:
-        return dim_int(shape, "block_size", int(OP_CFG["kv_compress_page_tokens_default"]))
-    for key in ("kv_kernel_block_size", "kv_allocator_block_size"):
-        if case.get(key) is not None:
-            return dim_int(case, key, int(OP_CFG["kv_compress_page_tokens_default"]))
-    return int(OP_CFG["kv_compress_page_tokens_default"])
-
-
 def _kv_compress_aligned_dims(tokens: int, width: int) -> tuple[int, int]:
     """Factor 1D flattened ``(tokens, 1)`` KV compress inputs into 64-aligned ``(t, d)``."""
     align = int(OP_CFG["kv_compress_min_align_dim"])
@@ -111,6 +100,17 @@ def _kv_compress_aligned_dims(tokens: int, width: int) -> tuple[int, int]:
 def build_kv_compress_epilog(
     torch: Any, case: Mapping[str, Any], context: Mapping[str, Any]
 ) -> Callable[[], Any]:
+    soc_arch = str((context or {}).get("soc_arch") or (context or {}).get("arch") or "").strip().upper()
+    if soc_arch in {"A2", "A3"}:
+        # CANN aclnn_kv_compress_epilog.h restricts aclnnKvCompressEpilog to Ascend 950 (A5) only.
+        raise_unmodeled(
+            case,
+            builder="kv_compress_epilog",
+            upstream_abi="aclnnKvCompressEpilog",
+            reason=f"kv_compress_epilog_requires_a5:unsupported_arch:{soc_arch}",
+            candidates=("npu_kv_compress_epilog", "kv_compress_epilog"),
+            context=context,
+        )
     op = require_kernel(
         torch, case, context, ("npu_kv_compress_epilog", "kv_compress_epilog"),
         builder="kv_compress_epilog", upstream_abi="aclnnKvCompressEpilog",
@@ -118,9 +118,16 @@ def build_kv_compress_epilog(
     shape, device = shape_of(case), device_of(context)
     tokens, width = dims_2d(case)
     eff_tokens, eff_width = _kv_compress_aligned_dims(tokens, width)
-    seq_len = max(eff_tokens, dim_int(shape, "seq_len", eff_tokens))
-    block_size = _kv_compress_block_size(case, shape)
-    block_num = (seq_len + block_size - 1) // block_size
+    geom = resolve_kv_sequence_geometry(
+        case,
+        context,
+        tokens_override=eff_tokens,
+        default_sequences_mode="one",
+        default_block_size=int(OP_CFG["kv_compress_page_tokens_default"]),
+    )
+    seq_len = geom.max_kv
+    block_size = geom.block_size
+    block_num = geom.total_blocks
 
     # CANN uses 64 rotary channels and groups of 64 NoPE channels.
     # Size for the BF16 rotary tail and the larger, two-byte group scale.
@@ -134,25 +141,35 @@ def build_kv_compress_epilog(
 
     dtype = resolve_case_dtype(torch, case)
     dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
+    # aclnnKvCompressEpilog compresses BF16/FP16 activations into packed uint8 cache rows.
+    if dtype_name.lower() in (A5_ONLY_FP8_DTYPES | {INT8, UINT8}):
+        input_dtype = torch_dtype(torch, BFLOAT16) or dtype
+        input_dtype_name = BFLOAT16
+    else:
+        input_dtype = dtype
+        input_dtype_name = dtype_name
     cache_dtype = getattr(torch, UINT8, dtype)
-    cache_dtype_name = dtype_name if cache_dtype is dtype else UINT8
+    cache_dtype_name = input_dtype_name if cache_dtype is dtype else UINT8
+    extra_actual: dict[str, Any] = {}
+    if eff_width != width:
+        extra_actual.update(eff_tokens=eff_tokens, eff_width=eff_width)
+    if shape.get("kv_len") is not None:
+        extra_actual["kv_len"] = seq_len
+    if shape.get("sequences") is not None:
+        extra_actual["sequences"] = geom.sequences
     record_actual_shape(
         context, tokens=tokens, width=width, seq_len=seq_len, dtype=dtype_name,
-        **({"eff_tokens": eff_tokens, "eff_width": eff_width} if eff_width != width else {}),
+        **extra_actual,
     )
     cache_shape = (block_num, block_size, 1, cache_col)
-    touched_per_repeat = (
-        eff_tokens * eff_width * element_bytes(dtype_name)
-        + eff_tokens * cache_col * element_bytes(cache_dtype_name)
-    )
     alloc_per_slot = (
-        eff_tokens * eff_width * element_bytes(dtype_name)
+        eff_tokens * eff_width * element_bytes(input_dtype_name)
         + math.prod(cache_shape) * element_bytes(cache_dtype_name)
     )
     slots = cold_ring_slot_count(case, context, alloc_per_slot)
     x_ring = slice_ring_tensors(
-        torch, context, num_slots=slots, dims=(eff_tokens, eff_width), dtype=dtype,
-        dtype_name=dtype_name, device=device,
+        torch, context, num_slots=slots, dims=(eff_tokens, eff_width), dtype=input_dtype,
+        dtype_name=input_dtype_name, device=device,
     )
     cache_ring = slice_ring_tensors(
         torch, context, num_slots=slots, dims=cache_shape, dtype=cache_dtype,
@@ -179,7 +196,7 @@ def build_kv_compress_epilog(
     if isinstance(context, dict) and is_cold:
         has_upstream = bool(upstream_inputs(context))
         cache_write_bytes = eff_tokens * cache_col * element_bytes(cache_dtype_name)
-        input_read_bytes = eff_tokens * eff_width * element_bytes(dtype_name)
+        input_read_bytes = eff_tokens * eff_width * element_bytes(input_dtype_name)
         distinct_bytes = (
             len(slot_mappings) * cache_write_bytes
             + (1 if has_upstream else slots) * input_read_bytes
@@ -193,7 +210,7 @@ def build_kv_compress_epilog(
 
     def source(slot: int) -> Any:
         return upstream_2d_input(
-            context, x_ring[slot % len(x_ring)], (eff_tokens, eff_width), dtype=dtype, error=_KV_INPUT_MISMATCH,
+            context, x_ring[slot % len(x_ring)], (eff_tokens, eff_width), dtype=input_dtype, error=_KV_INPUT_MISMATCH,
         )
 
     return wrap_ring_step(
@@ -226,13 +243,24 @@ def build_scatter_pa_kv_cache(
     use_norm_mode = resolved == "npu_scatter_pa_kv_cache"
     shape, device = shape_of(case), device_of(context)
     tokens, width = dims_2d(case)
-    seq_len = max(tokens, dim_int(shape, "seq_len", tokens))
+    geom = resolve_kv_sequence_geometry(
+        case, context, tokens_override=tokens, default_sequences_mode="one"
+    )
+    seq_len = geom.max_kv
     kv_heads, head_dim = _scatter_head_dims(shape, width)
-    block_size = dim_int(shape, "block_size", int(OP_CFG["paged_block_size_default"]))
-    num_blocks = (seq_len + block_size - 1) // block_size
+    block_size = geom.block_size
+    num_blocks = geom.total_blocks
     dtype = resolve_case_dtype(torch, case)
     dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
-    record_actual_shape(context, tokens=tokens, width=width, seq_len=seq_len, dtype=dtype_name)
+    extra_actual: dict[str, Any] = {}
+    if shape.get("kv_len") is not None:
+        extra_actual["kv_len"] = seq_len
+    if shape.get("sequences") is not None:
+        extra_actual["sequences"] = geom.sequences
+    record_actual_shape(
+        context, tokens=tokens, width=width, seq_len=seq_len, dtype=dtype_name,
+        **extra_actual,
+    )
 
     flat_shape = (tokens, width)
     input_shape = (tokens, kv_heads, head_dim)

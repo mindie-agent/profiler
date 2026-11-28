@@ -51,7 +51,11 @@ from .operators_common import (
     require_kernel,
     require_npu_surface,
     resolve_case_dtype,
+    resolve_indexer_head_dims,
+    resolve_kv_block_size,
+    resolve_kv_sequence_geometry,
     resolve_op,
+    resolve_topk_dim,
     resolved_kernel_name,
     right_aligned_causal_pairs,
     rotary_query_input,
@@ -88,14 +92,14 @@ def _build_attention(
     resolved = resolved_kernel_name(torch, op, candidates, context)
     shape, device = shape_of(case), device_of(context)
     tokens, heads, kv_heads, head_dim = _attention_dims(shape)
-    seq_len = max(tokens, dim_int(shape, "seq_len", dim_int(shape, "kv_len", tokens)))
+    seq_mode = "tokens" if builder == "incre_flash_attention" else "one"
+    geom = resolve_kv_sequence_geometry(case, context, default_sequences_mode=seq_mode)
+    seq_len = geom.max_kv
     dtype = resolve_case_dtype(torch, case)
     eb = element_bytes(case.get("dtype", "bf16"))
-    block_size = max(
-        1, dim_int(shape, "block_size", int(OP_CFG["paged_block_size_default"]))
-    )
-    num_blocks = max(1, -(-seq_len // block_size))
-    extra_actual: dict[str, Any] = {}
+    block_size = geom.block_size
+    num_blocks = geom.pages_per_seq
+    extra_actual: dict[str, Any] = {"total_kv_tokens": geom.total_kv_tokens}
     if shape.get("kv_len") is not None:
         extra_actual["kv_len"] = seq_len
     if shape.get("is_prefill") is not None:
@@ -107,19 +111,11 @@ def _build_attention(
         **extra_actual,
     )
     if builder == "incre_flash_attention":
-        has_seq = shape.get("sequences") is not None
-        batch = max(1, min(tokens, dim_int(shape, "sequences", tokens))) if has_seq else tokens
-        base_q, rem_q = divmod(tokens, batch) if has_seq else (1, 0)
-        q_lens = [base_q + (1 if idx < rem_q else 0) for idx in range(batch)]
-        max_q = max(q_lens)
-        if has_seq and shape.get("kv_len") is not None:
-            base_kv, rem_kv = divmod(seq_len, batch)
-            kv_lens = [
-                max(q_lens[idx], base_kv + (1 if idx < rem_kv else 0)) for idx in range(batch)
-            ]
-        else:
-            kv_lens = [max(q_lens[idx], seq_len) for idx in range(batch)]
-        max_kv = max(kv_lens)
+        batch = geom.sequences
+        q_lens = list(geom.q_lens)
+        max_q = geom.max_q
+        kv_lens = list(geom.kv_lens)
+        max_kv = geom.max_kv
         scale = 1.0 / math.sqrt(head_dim)
         if max_q > 1 and "fused_infer_attention" not in resolved:
             fia_op = resolve_op(
@@ -190,20 +186,18 @@ def _build_attention(
     paged = builder == "fused_infer_attention" and (
         bool(case.get("paged")) or bool(shape.get("block_table"))
     )
-    sequences = max(1, min(tokens, dim_int(shape, "sequences", 1)))
-    base_q, rem_q = divmod(tokens, sequences)
-    q_lens = [base_q + (1 if idx < rem_q else 0) for idx in range(sequences)]
-    actual_seq_q = [sum(q_lens[: idx + 1]) for idx in range(sequences)]
-    base_kv, rem_kv = divmod(seq_len, sequences)
-    kv_lens = [base_kv + (1 if idx < rem_kv else 0) for idx in range(sequences)]
-    actual_seq_kv = [sum(kv_lens[: idx + 1]) for idx in range(sequences)]
+    sequences = geom.sequences
+    q_lens = list(geom.q_lens)
+    actual_seq_q = list(geom.actual_seq_q_tnd)
+    kv_lens = list(geom.kv_lens)
+    actual_seq_kv = list(geom.actual_seq_kv_tnd)
     seq_actual: dict[str, Any] = {}
     if shape.get("sequences") is None or int(shape["sequences"]) == sequences:
         seq_actual["sequences"] = sequences
-    if shape.get("q_len") is None or int(shape["q_len"]) == max(q_lens):
-        seq_actual["q_len"] = max(q_lens)
-    record_actual_shape(context, actual_sequences=sequences, actual_q_len=max(q_lens), **seq_actual)
-    total_blocks = sequences * num_blocks
+    if shape.get("q_len") is None or int(shape["q_len"]) == geom.max_q:
+        seq_actual["q_len"] = geom.max_q
+    record_actual_shape(context, actual_sequences=sequences, actual_q_len=geom.max_q, **seq_actual)
+    total_blocks = geom.total_blocks
     if paged:
         record_actual_shape(context, block_size=block_size, block_table=[sequences, num_blocks])
         kv_dims = (total_blocks, kv_heads, block_size, head_dim)
@@ -211,8 +205,8 @@ def _build_attention(
             tokens * heads + 2 * total_blocks * block_size * kv_heads
         ) * head_dim * eb
     else:
-        kv_dims = (seq_len, kv_heads, head_dim)
-        footprint = (tokens * heads + 2 * seq_len * kv_heads) * head_dim * eb
+        kv_dims = (geom.total_kv_tokens, kv_heads, head_dim)
+        footprint = (tokens * heads + 2 * geom.total_kv_tokens * kv_heads) * head_dim * eb
     causal = builder == "fusion_attention" and bool(case.get("causal"))
     if causal:
         charge_alloc_bytes(context, FA_CAUSAL_MASK_BYTES, reason="compressed causal mask")
@@ -268,7 +262,7 @@ def _build_attention(
                 num_key_value_heads=kv_heads, input_layout="TND",
                 block_table=block_table, block_size=block_size,
                 actual_seq_lengths=actual_seq_q,
-                actual_seq_lengths_kv=[seq_len] * sequences,
+                actual_seq_lengths_kv=kv_lens,
             ),
             retain_outputs=True,
         )
@@ -293,27 +287,18 @@ def build_absorbed_mla(
     )
     shape, device = shape_of(case), device_of(context)
     layout = shape.get("input_layout") or shape.get("query_layout") or case.get("layout") or "TND"
-    meta = (context or {}).get("_case_meta") or {}
-    phase = str(case.get("phase") or meta.get("phase") or "").strip().lower()
-    parent_batch = case.get("batch") if case.get("batch") is not None else meta.get("batch")
-    tokens = dim_int(shape, "tokens")
     heads = dim_int(shape, "heads")
-    seq_len = max(1, dim_int(shape, "seq_len", tokens))
+    geom = resolve_kv_sequence_geometry(case, context, default_sequences_mode="decode_tokens")
+    tokens = geom.tokens
+    sequences = geom.sequences
+    max_q = geom.max_q
     latent = dim_int(shape, "kv_lora_rank", dim_int(shape, "latent", int(OP_CFG["mla_latent_dim"])))
     rope = dim_int(shape, "qk_rope_head_dim", dim_int(shape, "rope", int(OP_CFG["mla_rope_dim"])))
-    block_size = max(1, dim_int(shape, "block_size", int(OP_CFG["paged_block_size_default"])))
-    default_seqs = (
-        int(parent_batch) if isinstance(parent_batch, int) and not isinstance(parent_batch, bool) and parent_batch > 0
-        else (1 if phase == "prefill" else tokens)
-    )
-    sequences = max(1, min(tokens, dim_int(shape, "sequences", default_seqs)))
-    base_q, rem_q = divmod(tokens, sequences)
-    q_lens = [base_q + (1 if idx < rem_q else 0) for idx in range(sequences)]
-    max_q = max(q_lens)
+    block_size = geom.block_size
     q_dims = (sequences, heads, max_q) if layout == "BNSD" else (tokens, heads)
     query_elements = sequences * max_q if layout == "BNSD" else tokens
-    pages_per_seq = max(1, (seq_len + block_size - 1) // block_size)
-    total_blocks = sequences * pages_per_seq
+    pages_per_seq = geom.pages_per_seq
+    total_blocks = geom.total_blocks
     dtype = torch_dtype(torch, BFLOAT16)
     eb = element_bytes(BFLOAT16)
     slots = cold_ring_slot_count(
@@ -351,13 +336,20 @@ def build_absorbed_mla(
         dtype=getattr(torch, INT32, None),
         device=device,
     )
-    actual_seq_q = q_lens if layout == "BNSD" else [sum(q_lens[: idx + 1]) for idx in range(sequences)]
-    actual_seq_kv = [max(q_lens[idx], seq_len) for idx in range(sequences)]
+    actual_seq_q = list(geom.q_lens) if layout == "BNSD" else list(geom.actual_seq_q_tnd)
+    actual_seq_kv = list(geom.kv_lens)
+    recorded_head_dim = (latent + rope) if shape.get("head_dim") == latent + rope else latent
+    extra_actual: dict[str, Any] = {"total_kv_tokens": geom.total_kv_tokens}
+    if shape.get("kv_len") is not None:
+        extra_actual["kv_len"] = geom.max_kv
+    if shape.get("is_prefill") is not None:
+        extra_actual["is_prefill"] = int(shape["is_prefill"])
     record_actual_shape(
         context, tokens=tokens, sequences=sequences, q_len=max_q,
-        seq_len=max(actual_seq_kv), heads=heads, kv_heads=1, head_dim=latent,
+        seq_len=geom.max_kv, heads=heads, kv_heads=1, head_dim=recorded_head_dim,
         block_size=block_size, block_table=[sequences, pages_per_seq], latent=latent, rope=rope,
         kv_bytes_per_token=(latent + rope) * eb, layout=layout, input_layout=layout, query_layout=layout, single_backing=True,
+        **extra_actual,
     )
     return wrap_ring_step(
         slots,
@@ -400,29 +392,40 @@ def build_sparse_attention(
         )
         shape, device = shape_of(case), device_of(context)
         tokens, heads, kv_heads, head_dim = _attention_dims(shape)
-        seq_len = max(tokens, dim_int(shape, "seq_len", tokens))
+        geom = resolve_kv_sequence_geometry(case, context, default_sequences_mode="one")
+        seq_len = geom.max_kv
+        total_kv = geom.total_kv_tokens
         dtype = resolve_case_dtype(torch, case)
         dtype_name = str(case.get("dtype", "bf16"))
         kv_name = INT8 if builder == "block_sparse_attention_c8" else dtype_name
         kv_dtype = getattr(torch, INT8, dtype) if kv_name == INT8 else dtype
         rope_dim = int(shape.get("qk_rope_head_dim") or (OP_CFG["mla_rope_dim"] if head_dim == int(OP_CFG["mla_latent_dim"]) else 0))
         slots = cold_ring_slot_count(
-            case, context, (tokens * heads + seq_len * kv_heads) * (head_dim + rope_dim) * element_bytes(kv_name)
+            case, context, (tokens * heads + total_kv * kv_heads) * (head_dim + rope_dim) * element_bytes(kv_name)
         )
         q_ring = slice_ring_tensors(
             torch, context, num_slots=slots, dims=(tokens, heads, head_dim), dtype=dtype,
             dtype_name=dtype_name, device=device,
         )
         kv_ring = slice_ring_tensors(
-            torch, context, num_slots=slots, dims=(seq_len, kv_heads, head_dim), dtype=kv_dtype,
+            torch, context, num_slots=slots, dims=(total_kv, kv_heads, head_dim), dtype=kv_dtype,
             dtype_name=kv_name, device=device,
         )
         int32_dt = getattr(torch, INT32, None)
         scale = 1.0 / math.sqrt(head_dim + rope_dim)
+        extra_kv: dict[str, Any] = {"total_kv_tokens": total_kv}
+        if shape.get("kv_len") is not None:
+            extra_kv["kv_len"] = seq_len
+        if shape.get("is_prefill") is not None:
+            extra_kv["is_prefill"] = int(shape["is_prefill"])
         if builder == "sparse_flash_attention":
-            dsa_topk = dim_int(shape, "top_k", int(OP_CFG["dsa_index_topk"]))
-            record_actual_shape(context, tokens=tokens, sequences=1, q_len=tokens, seq_len=seq_len,
-                                heads=heads, kv_heads=kv_heads, head_dim=head_dim, top_k=dsa_topk)
+            dsa_topk, topk_key = resolve_topk_dim(shape, int(OP_CFG["dsa_index_topk"]))
+            if topk_key and topk_key != "top_k":
+                extra_kv[topk_key] = dsa_topk
+            record_actual_shape(
+                context, tokens=tokens, sequences=geom.sequences, q_len=geom.max_q, seq_len=seq_len,
+                heads=heads, kv_heads=kv_heads, head_dim=head_dim, top_k=dsa_topk, **extra_kv,
+            )
             charge_alloc_bytes(
                 context, tokens * kv_heads * dsa_topk * int(OP_CFG["float32_element_bytes"])
             )
@@ -430,14 +433,14 @@ def build_sparse_attention(
                 torch, tokens=tokens, kv_heads=kv_heads, seq_len=seq_len,
                 dsa_topk=dsa_topk, int32_dt=int32_dt, device=device,
             )
-            seq_q = device_values(torch, [tokens], dtype=int32_dt, device=device)
-            seq_kv = device_values(torch, [seq_len], dtype=int32_dt, device=device)
+            seq_q = device_values(torch, list(geom.actual_seq_q_tnd), dtype=int32_dt, device=device)
+            seq_kv = device_values(torch, list(geom.actual_seq_kv_tnd), dtype=int32_dt, device=device)
             q_rope_ring = (
                 slice_ring_tensors(torch, context, num_slots=slots, dims=(tokens, heads, rope_dim), dtype=dtype, dtype_name=dtype_name, device=device)
                 if rope_dim > 0 else ()
             )
             k_rope_ring = (
-                slice_ring_tensors(torch, context, num_slots=slots, dims=(seq_len, kv_heads, rope_dim), dtype=dtype, dtype_name=dtype_name, device=device)
+                slice_ring_tensors(torch, context, num_slots=slots, dims=(total_kv, kv_heads, rope_dim), dtype=dtype, dtype_name=dtype_name, device=device)
                 if rope_dim > 0 else ()
             )
             return wrap_ring_step(
@@ -450,10 +453,12 @@ def build_sparse_attention(
                 ),
                 retain_outputs=True,
             )
-        topk = int(OP_CFG["topk_gating_default"])
+        topk, topk_key = resolve_topk_dim(shape, int(OP_CFG["topk_gating_default"]))
+        if topk_key and topk_key != "top_k":
+            extra_kv[topk_key] = topk
         record_actual_shape(
-            context, tokens=tokens, sequences=1, q_len=tokens, seq_len=seq_len,
-            heads=heads, kv_heads=kv_heads, head_dim=head_dim, top_k=topk, dtype=dtype_name,
+            context, tokens=tokens, sequences=geom.sequences, q_len=geom.max_q, seq_len=seq_len,
+            heads=heads, kv_heads=kv_heads, head_dim=head_dim, top_k=topk, dtype=dtype_name, **extra_kv,
         )
         indices = zeros(torch, tokens, topk, dtype=int32_dt, device=device)
         return wrap_ring_step(
@@ -478,14 +483,12 @@ def _mla_prolog_builder(
         heads = dim_int(shape, "heads", 1)
         kv_heads = dim_int(shape, "kv_heads", 1)
         latent = int(OP_CFG["mla_latent_dim"])
-        rope = int(OP_CFG["mla_rope_dim"])
+        rope = dim_int(shape, "qk_rope_head_dim", dim_int(shape, "rope", int(OP_CFG["mla_rope_dim"])))
         qk_nope = dim_int(shape, "qk_nope_head_dim", int(OP_CFG["attention_head_dim"]))
         head_dim = dim_int(shape, "head_dim", qk_nope + rope)
         q_lora = dim_int(shape, "q_lora_rank", latent)
         kv_lora = dim_int(shape, "kv_lora_rank", latent)
-        block_size = max(
-            1, dim_int(shape, "block_size", int(OP_CFG["paged_block_size_default"]))
-        )
+        block_size = resolve_kv_block_size(case, shape)
         num_blocks = max(1, -(-tokens // block_size))
         dtype = resolve_case_dtype(torch, case)
         dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
@@ -548,18 +551,29 @@ def _indexer_or_cache_builder(
         )
         shape, device = shape_of(case), device_of(context)
         tokens, width = dims_2d(case)
-        seq_len = max(tokens, dim_int(shape, "seq_len", tokens))
+        geom = resolve_kv_sequence_geometry(
+            case, context, tokens_override=tokens, default_sequences_mode="one"
+        )
+        seq_len = geom.max_kv
+        cache_rows = geom.total_kv_tokens
         dtype = resolve_case_dtype(torch, case)
         dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
-        record_actual_shape(context, tokens=tokens, width=width, seq_len=seq_len, dtype=dtype_name)
+        extra_actual: dict[str, Any] = {"total_kv_tokens": cache_rows}
+        if shape.get("kv_len") is not None:
+            extra_actual["kv_len"] = seq_len
+        if shape.get("sequences") is not None:
+            extra_actual["sequences"] = geom.sequences
+        record_actual_shape(
+            context, tokens=tokens, width=width, seq_len=seq_len, dtype=dtype_name, **extra_actual
+        )
         eb = element_bytes(dtype_name)
-        slots = cold_ring_slot_count(case, context, (tokens + seq_len) * width * eb)
+        slots = cold_ring_slot_count(case, context, (tokens + cache_rows) * width * eb)
         src_ring = slice_ring_tensors(
             torch, context, num_slots=slots, dims=(tokens, width), dtype=dtype,
             dtype_name=dtype_name, device=device,
         )
         cache_ring = slice_ring_tensors(
-            torch, context, num_slots=slots, dims=(seq_len, width), dtype=dtype,
+            torch, context, num_slots=slots, dims=(cache_rows, width), dtype=dtype,
             dtype_name=dtype_name, device=device,
         )
 
@@ -589,11 +603,11 @@ def build_pool_key_indexer(
     )
     shape, device = shape_of(case), device_of(context)
     tokens, width = dims_2d(case)
-    heads = max(1, dim_int(shape, "heads", 1))
-    head_dim = max(1, dim_int(shape, "head_dim", width))
-    seq_len = max(tokens, dim_int(shape, "seq_len", tokens))
-    pool_size = int(OP_CFG["pool_key_size_default"])
-    pool_tokens = max(1, (seq_len + pool_size - 1) // pool_size)
+    heads, head_dim = resolve_indexer_head_dims(case, shape, width)
+    geom = resolve_kv_sequence_geometry(
+        case, context, tokens_override=tokens, default_sequences_mode="phase_aware"
+    )
+    pool_size = dim_int(shape, "pool_size", int(OP_CFG["pool_key_size_default"]))
     dtype_name = str(case.get("dtype") or BFLOAT16).strip().lower() or BFLOAT16
     dtype = resolve_case_dtype(torch, case)
     fp32 = getattr(torch, FLOAT32, dtype)
@@ -603,34 +617,43 @@ def build_pool_key_indexer(
     int64_dt = getattr(torch, INT64, None)
     is_fp8 = dtype_name in {"fp8", "fp8_e4m3", "fp8_e5m2", "float8_e4m3fn", "float8_e5m2"}
     is_int8 = dtype_name == INT8
-    topk_key = next((k for k in ("top_k", "topk", "sparse_count") if shape.get(k) is not None), None)
-    if topk_key is not None:
-        topk = dim_int(shape, topk_key, min(seq_len, int(OP_CFG["dsa_index_topk"])))
+    topk, topk_key = resolve_topk_dim(shape, min(geom.max_kv, int(OP_CFG["dsa_index_topk"])))
+    if topk_key is None:
+        topk = max(pool_size, ((topk + pool_size - 1) // pool_size) * pool_size)
+        eff_kv_lens = [max(kvl, topk) for kvl in geom.kv_lens]
     else:
-        raw_topk = min(seq_len, int(OP_CFG["dsa_index_topk"]))
-        topk = max(pool_size, ((raw_topk + pool_size - 1) // pool_size) * pool_size)
-        if seq_len < topk:
-            seq_len = topk
-            pool_tokens = max(1, (seq_len + pool_size - 1) // pool_size)
+        eff_kv_lens = list(geom.kv_lens)
+    seq_len = max(eff_kv_lens)
+    pool_counts = [max(1, (kvl + pool_size - 1) // pool_size) for kvl in eff_kv_lens]
+    total_pool_tokens = sum(pool_counts)
+    cu_pool_k = [sum(pool_counts[: idx + 1]) for idx in range(len(pool_counts))]
     eb = element_bytes(dtype_name)
+    extra_actual: dict[str, Any] = {"total_kv_tokens": sum(eff_kv_lens)}
+    if shape.get("kv_len") is not None:
+        extra_actual["kv_len"] = seq_len
+    if topk_key and topk_key != "top_k":
+        extra_actual[topk_key] = topk
     record_actual_shape(
-        context, tokens=tokens, width=width, seq_len=seq_len,
+        context, tokens=tokens, width=dim_int(shape, "width", heads * head_dim),
+        sequences=geom.sequences, q_len=geom.max_q, seq_len=seq_len,
         heads=heads, head_dim=head_dim, top_k=topk, dtype=dtype_name,
-        **({topk_key: topk} if topk_key and topk_key != "top_k" else {}),
+        **extra_actual,
     )
-    slots = cold_ring_slot_count(case, context, (tokens * heads + pool_tokens) * head_dim * eb)
+    slots = cold_ring_slot_count(case, context, (tokens * heads + total_pool_tokens) * head_dim * eb)
     q_ring = slice_ring_tensors(
         torch, context, num_slots=slots, dims=(tokens, heads, head_dim), dtype=dtype,
         dtype_name=dtype_name, device=device,
     )
     k_ring = slice_ring_tensors(
-        torch, context, num_slots=slots, dims=(pool_tokens, 1, head_dim), dtype=dtype,
+        torch, context, num_slots=slots, dims=(total_pool_tokens, 1, head_dim), dtype=dtype,
         dtype_name=dtype_name, device=device,
     )
     weights = ones(torch, tokens, heads, dtype=fp16 if is_int8 else bf16, device=device)
-    pool_tail_k = device_values(torch, [seq_len % pool_size], dtype=int64_dt, device=device)
-    actual_seq_q = device_values(torch, [tokens], dtype=int32_dt, device=device)
-    actual_seq_k = device_values(torch, [pool_tokens], dtype=int32_dt, device=device)
+    pool_tail_k = device_values(
+        torch, [kvl % pool_size for kvl in eff_kv_lens], dtype=int64_dt, device=device
+    )
+    actual_seq_q = device_values(torch, list(geom.actual_seq_q_tnd), dtype=int32_dt, device=device)
+    actual_seq_k = device_values(torch, cu_pool_k, dtype=int32_dt, device=device)
     extra_kw: dict[str, Any] = {
         "actual_seq_q": actual_seq_q,
         "actual_seq_k": actual_seq_k,
@@ -643,13 +666,13 @@ def build_pool_key_indexer(
     if is_fp8:
         extra_kw.update(
             q_descale=ones(torch, tokens, heads, dtype=fp32, device=device),
-            k_descale=ones(torch, pool_tokens, 1, dtype=fp32, device=device),
+            k_descale=ones(torch, total_pool_tokens, 1, dtype=fp32, device=device),
             quant_mode=0,
         )
     elif is_int8:
         extra_kw.update(
             q_descale=ones(torch, tokens, heads, dtype=fp16, device=device),
-            k_descale=ones(torch, pool_tokens, 1, dtype=fp16, device=device),
+            k_descale=ones(torch, total_pool_tokens, 1, dtype=fp16, device=device),
             quant_mode=2,
         )
     return wrap_ring_step(
@@ -669,7 +692,11 @@ def build_scatter_index_cache(
     )
     shape, device = shape_of(case), device_of(context)
     tokens, width = dims_2d(case)
-    seq_len = max(tokens, dim_int(shape, "seq_len", tokens))
+    geom = resolve_kv_sequence_geometry(
+        case, context, tokens_override=tokens, default_sequences_mode="one"
+    )
+    seq_len = geom.max_kv
+    cache_rows = geom.total_kv_tokens
     dtype_name = str(case.get("dtype") or "bf16").strip().lower() or "bf16"
     dtype = resolve_case_dtype(torch, case)
     # CANN npu_scatter_nd_update supports fp32/fp16/bf16/int8/int64/bool; use 1-byte int8
@@ -680,19 +707,26 @@ def build_scatter_index_cache(
     else:
         store_dtype = dtype
         store_name = dtype_name
-    record_actual_shape(context, tokens=tokens, width=width, seq_len=seq_len, dtype=dtype_name)
+    extra_actual: dict[str, Any] = {"total_kv_tokens": cache_rows}
+    if shape.get("kv_len") is not None:
+        extra_actual["kv_len"] = seq_len
+    if shape.get("sequences") is not None:
+        extra_actual["sequences"] = geom.sequences
+    record_actual_shape(
+        context, tokens=tokens, width=width, seq_len=seq_len, dtype=dtype_name, **extra_actual
+    )
     eb = element_bytes(store_name)
-    slots = cold_ring_slot_count(case, context, (tokens + seq_len) * width * eb)
+    slots = cold_ring_slot_count(case, context, (tokens + cache_rows) * width * eb)
     updates_ring = slice_ring_tensors(
         torch, context, num_slots=slots, dims=(tokens, width), dtype=store_dtype,
         dtype_name=store_name, device=device,
     )
     cache_ring = slice_ring_tensors(
-        torch, context, num_slots=slots, dims=(seq_len, width), dtype=store_dtype,
+        torch, context, num_slots=slots, dims=(cache_rows, width), dtype=store_dtype,
         dtype_name=store_name, device=device,
     )
     indices = device_values(
-        torch, [[idx % seq_len] for idx in range(tokens)],
+        torch, [[idx % cache_rows] for idx in range(tokens)],
         dtype=getattr(torch, INT32, None), device=device,
     )
 
@@ -772,14 +806,18 @@ def build_mixed_quant_sparse_mla(
     rope_dim = dim_int(
         shape, "qk_rope_head_dim", dim_int(shape, "rope", int(OP_CFG["mla_rope_dim"]))
     )
-    sequences = max(1, min(tokens, dim_int(shape, "sequences", 1)))
-    q_len = dim_int(shape, "q_len", max(1, tokens // sequences))
+    geom = resolve_kv_sequence_geometry(
+        case,
+        context,
+        default_sequences_mode="one",
+        default_block_size=int(OP_CFG["smla_block_size"]),
+    )
+    sequences = geom.sequences
+    q_len = dim_int(shape, "q_len", geom.max_q)
     raw_kv = shape.get("kv_len")
-    seq_len = max(tokens, dim_int(shape, "seq_len", dim_int(shape, "kv_len", tokens)))
-    sparse_count = dim_int(
-        shape,
-        "sparse_count",
-        dim_int(shape, "top_k", int(OP_CFG["dsa_index_topk"])),
+    seq_len = geom.max_kv
+    sparse_count, _ = resolve_topk_dim(
+        shape, int(OP_CFG["dsa_index_topk"]), keys=("sparse_count", "top_k", "topk")
     )
     q_dtype = torch_dtype(torch, BFLOAT16) or resolve_case_dtype(torch, case)
     scale_dt = getattr(torch, FLOAT32, q_dtype)
@@ -788,6 +826,7 @@ def build_mixed_quant_sparse_mla(
     extra_actual: dict[str, Any] = {
         "sequences": sequences,
         "q_len": q_len,
+        "total_kv_tokens": geom.total_kv_tokens,
     }
     if "width" in shape:
         extra_actual["width"] = dim_int(shape, "width")
@@ -798,18 +837,16 @@ def build_mixed_quant_sparse_mla(
     if "rope" in shape:
         extra_actual["rope"] = rope_dim
     if raw_kv is not None:
-        extra_actual["kv_len"] = int(raw_kv)
+        extra_actual["kv_len"] = seq_len
     if "is_prefill" in shape:
         extra_actual["is_prefill"] = int(shape["is_prefill"])
-    block_size = dim_int(shape, "block_size", int(OP_CFG["smla_block_size"]))
-    kv_per_seq = max(1, (seq_len + sequences - 1) // sequences)
-    pages_per_seq = max(1, (kv_per_seq + block_size - 1) // block_size)
-    total_blocks = sequences * pages_per_seq
-    base_q, rem_q = divmod(tokens, sequences)
-    q_lens = [base_q + (1 if idx < rem_q else 0) for idx in range(sequences)]
-    cu_q_vals = [0]
-    for ql in q_lens:
-        cu_q_vals.append(cu_q_vals[-1] + ql)
+    block_size = geom.block_size
+    kv_per_seq = geom.max_kv
+    pages_per_seq = geom.pages_per_seq
+    total_blocks = geom.total_blocks
+    q_lens = list(geom.q_lens)
+    cu_q_vals = list(geom.cu_q_lens)
+    kv_lens = list(geom.kv_lens)
     if resolved_name == "npu_sparse_flash_mla":
         if quant_requested:
             req_kv = raw_kv_dtype or (q_dtype_name if q_dtype_name not in bf16_aliases else INT8)
@@ -848,7 +885,7 @@ def build_mixed_quant_sparse_mla(
             dtype=q_dtype, dtype_name=BFLOAT16, device=device,
         )
         cu_q = device_values(torch, cu_q_vals, dtype=int32_dt, device=device)
-        seq_ori = device_values(torch, [kv_per_seq] * sequences, dtype=int32_dt, device=device)
+        seq_ori = device_values(torch, kv_lens, dtype=int32_dt, device=device)
         block_table = device_values(
             torch,
             [list(range(idx * pages_per_seq, (idx + 1) * pages_per_seq)) for idx in range(sequences)],
@@ -951,7 +988,7 @@ def build_mixed_quant_sparse_mla(
         dtype=kv_dtype, dtype_name=kv_name, device=device,
     )
     cu_q = device_values(torch, cu_q_vals, dtype=int32_dt, device=device)
-    seq_ori = device_values(torch, [kv_per_seq] * sequences, dtype=int32_dt, device=device)
+    seq_ori = device_values(torch, kv_lens, dtype=int32_dt, device=device)
     block_table = device_values(
         torch,
         [list(range(idx * pages_per_seq, (idx + 1) * pages_per_seq)) for idx in range(sequences)],
@@ -1124,9 +1161,15 @@ def build_dcp_lse_attention_merge(
     tokens, heads, kv_heads, _default_hd = _attention_dims(shape)
     head_dim = dim_int(shape, "head_dim", dim_int(shape, "width", _default_hd))
     partial_count = max(2, dim_int(shape, "partial_count", 2))
+    geom = resolve_kv_sequence_geometry(
+        case, context, tokens_override=tokens, default_sequences_mode="one"
+    )
     case_dtype = str(case.get("dtype", "bf16"))
-    record_actual_shape(context, tokens=tokens, heads=heads, kv_heads=kv_heads, head_dim=head_dim,
-                        width=heads * head_dim, sequences=1, q_len=tokens, partial_count=partial_count, dtype=case_dtype)
+    record_actual_shape(
+        context, tokens=tokens, heads=heads, kv_heads=kv_heads, head_dim=head_dim,
+        width=heads * head_dim, sequences=geom.sequences, q_len=geom.max_q,
+        partial_count=partial_count, dtype=case_dtype,
+    )
     dtype = resolve_case_dtype(torch, case)
     fp32 = getattr(torch, FLOAT32, dtype)
     eb = element_bytes(case_dtype)
@@ -1150,7 +1193,7 @@ def build_dcp_lse_attention_merge(
         if callable(getattr(sums[idx], "fill_", None)):
             sums[idx].fill_(idx + 1)
     actual_seq_qlen = device_values(
-        torch, [0, tokens], dtype=getattr(torch, INT64, None), device=device
+        torch, list(geom.cu_q_lens), dtype=getattr(torch, INT64, None), device=device
     )
 
     def _merge(s: int) -> Any:
@@ -1298,9 +1341,25 @@ def build_indexer_topk(
             upstream_abi="aclnnTopkV2",
         )
     shape, device = shape_of(case), device_of(context)
-    tokens, width = dims_2d(case)
-    top_k = max(1, min(width, dim_int(shape, "top_k", int(OP_CFG["topk_gating_default"]))))
-    record_actual_shape(context, tokens=tokens, width=width, top_k=top_k)
+    local = case.get("local_shape")
+    has_1d_local = isinstance(local, (list, tuple)) and len(local) == 1
+    if "width" not in shape and not has_1d_local and (
+        shape.get("kv_len") is not None or shape.get("seq_len") is not None
+    ):
+        geom = resolve_kv_sequence_geometry(case, context, default_sequences_mode="one")
+        tokens, width = geom.tokens, geom.max_kv
+    else:
+        tokens, width = dims_2d(case)
+    raw_topk, topk_key = resolve_topk_dim(shape, int(OP_CFG["topk_gating_default"]))
+    top_k = max(1, min(width, raw_topk))
+    extra_actual: dict[str, Any] = {}
+    if topk_key and topk_key != "top_k":
+        extra_actual[topk_key] = top_k
+    if shape.get("kv_len") is not None:
+        extra_actual["kv_len"] = dim_int(shape, "kv_len", width)
+    if shape.get("seq_len") is not None:
+        extra_actual["seq_len"] = dim_int(shape, "seq_len", width)
+    record_actual_shape(context, tokens=tokens, width=width, top_k=top_k, **extra_actual)
     dtype = resolve_case_dtype(torch, case)
     eb = element_bytes(case.get("dtype", "bf16"))
     slots = cold_ring_slot_count(case, context, tokens * width * eb)
@@ -1318,7 +1377,7 @@ def build_lightning_indexer(
     quant = dtype_name in {"fp8_e4m3", "float8_e4m3fn", "fp8", "int8", "hif8", "mxfp8", "mxfp4"}
     candidates = (
         ("npu_quant_lightning_indexer_v2", "npu_quant_lightning_indexer_v3",
-         "npu_quant_lightning_indexer", "npu_lightning_indexer", "lightning_indexer")
+         "npu_quant_lightning_indexer", "lightning_indexer")
         if quant else
         ("npu_lightning_indexer", "npu_quant_lightning_indexer_v3",
          "npu_quant_lightning_indexer", "lightning_indexer")
@@ -1329,23 +1388,34 @@ def build_lightning_indexer(
     )
     shape, device = shape_of(case), device_of(context)
     tokens, width = dims_2d(case)
-    heads, head_dim = max(1, dim_int(shape, "heads", 1)), max(1, dim_int(shape, "head_dim", width))
-    seq_len = max(tokens, dim_int(shape, "seq_len", tokens))
+    heads, head_dim = resolve_indexer_head_dims(case, shape, width)
+    geom = resolve_kv_sequence_geometry(
+        case,
+        context,
+        tokens_override=tokens,
+        default_sequences_mode="phase_aware",
+        default_block_size=int(OP_CFG["qli_v2_block_size"]),
+    )
+    seq_len = geom.max_kv
+    total_kv = geom.total_kv_tokens
     dtype = resolve_case_dtype(torch, case)
     fp32 = getattr(torch, FLOAT32, dtype)
     scale_name = "fp16" if dtype_name == "int8" else "fp32"
     scale_dt = getattr(torch, "float16", fp32) if scale_name == "fp16" else fp32
     eb = element_bytes(dtype_name)
     topk_limit = int(OP_CFG["dsa_index_topk"])
-    explicit_topk_key = next(
-        (key for key in ("sparse_count", "top_k", "topk") if shape.get(key) is not None), None,
+    block_topk, explicit_topk_key = resolve_topk_dim(
+        shape, min(seq_len, topk_limit), keys=("sparse_count", "top_k", "topk")
     )
-    block_topk = dim_int(shape, explicit_topk_key, topk_limit) if explicit_topk_key else min(seq_len, topk_limit)
-    actual_extra: dict[str, Any] = {explicit_topk_key: block_topk} if explicit_topk_key in {"sparse_count", "topk"} else {}
+    actual_extra: dict[str, Any] = {"total_kv_tokens": total_kv}
+    if explicit_topk_key in {"sparse_count", "topk"}:
+        actual_extra[explicit_topk_key] = block_topk
+    if shape.get("kv_len") is not None:
+        actual_extra["kv_len"] = seq_len
     if quant:
         actual_extra.update(query_dequant_scale_dtype=scale_name, key_dequant_scale_dtype=scale_name)
     record_actual_shape(
-        context, tokens=tokens, sequences=1, q_len=tokens, seq_len=seq_len,
+        context, tokens=tokens, sequences=geom.sequences, q_len=geom.max_q, seq_len=seq_len,
         heads=heads, kv_heads=1, head_dim=head_dim, width=dim_int(shape, "width", heads * head_dim),
         top_k=block_topk, query_dtype=dtype_name, cache_dtype=dtype_name, **actual_extra,
     )
@@ -1354,16 +1424,17 @@ def build_lightning_indexer(
     if kname in {"npu_quant_lightning_indexer_v2", "npu_quant_lightning_indexer_v3"}:
         q_mode = int(OP_CFG["qli_v2_int8_quant_mode"] if dtype_name == "int8" else OP_CFG["qli_v2_fp8_quant_mode"])
         mask_mode = int(OP_CFG["qli_v2_mask_mode_causal"])
-        cu_q = device_values(torch, [0, tokens], dtype=int32_dt, device=device)
-        seq_k = device_values(torch, [seq_len], dtype=int32_dt, device=device)
+        cu_q = device_values(torch, list(geom.cu_q_lens), dtype=int32_dt, device=device)
+        seq_k = device_values(torch, list(geom.kv_lens), dtype=int32_dt, device=device)
         meta_op = resolve_op(
             torch, "npu_quant_lightning_indexer_v2_metadata", context=context, allow_torch_attr=False
         )
         weights = ones(torch, tokens, heads, dtype=scale_dt, device=device)
         q_scale = ones(torch, tokens, heads, dtype=scale_dt, device=device)
         if callable(meta_op):
-            block_size = dim_int(shape, "block_size", int(OP_CFG["qli_v2_block_size"]))
-            num_blocks = max(1, (seq_len + block_size - 1) // block_size)
+            block_size = geom.block_size
+            pages_per_seq = geom.pages_per_seq
+            num_blocks = geom.total_blocks
             slots = cold_ring_slot_count(
                 case, context, (tokens * heads + num_blocks * block_size) * head_dim * eb
             )
@@ -1376,11 +1447,15 @@ def build_lightning_indexer(
                 dtype_name=dtype_name, device=device,
             )
             k_scale = ones(torch, num_blocks, block_size, 1, dtype=scale_dt, device=device)
-            block_table = device_values(torch, [list(range(num_blocks))], dtype=int32_dt, device=device)
+            block_table = device_values(
+                torch,
+                [list(range(idx * pages_per_seq, (idx + 1) * pages_per_seq)) for idx in range(geom.sequences)],
+                dtype=int32_dt, device=device,
+            )
             qli_meta = meta_op(
                 heads, 1, head_dim, block_topk, q_mode,
-                cu_seqlens_q=cu_q, seqused_k=seq_k, batch_size=1,
-                max_seqlen_q=tokens, max_seqlen_k=seq_len,
+                cu_seqlens_q=cu_q, seqused_k=seq_k, batch_size=geom.sequences,
+                max_seqlen_q=geom.max_q, max_seqlen_k=seq_len,
                 layout_q="TND", layout_k="PA_BBND", mask_mode=mask_mode, cmp_ratio=1,
             )
             return wrap_ring_step(
@@ -1395,16 +1470,16 @@ def build_lightning_indexer(
                 ),
                 retain_outputs=True,
             )
-        slots = cold_ring_slot_count(case, context, (tokens * heads + seq_len) * head_dim * eb)
+        slots = cold_ring_slot_count(case, context, (tokens * heads + total_kv) * head_dim * eb)
         src_ring = slice_ring_tensors(
             torch, context, num_slots=slots, dims=(tokens, heads, head_dim), dtype=dtype,
             dtype_name=dtype_name, device=device,
         )
         cache_ring = slice_ring_tensors(
-            torch, context, num_slots=slots, dims=(seq_len, 1, head_dim), dtype=dtype,
+            torch, context, num_slots=slots, dims=(total_kv, 1, head_dim), dtype=dtype,
             dtype_name=dtype_name, device=device,
         )
-        k_scale = ones(torch, seq_len, 1, dtype=scale_dt, device=device)
+        k_scale = ones(torch, total_kv, 1, dtype=scale_dt, device=device)
         return wrap_ring_step(
             slots,
             lambda s: op(
@@ -1416,24 +1491,24 @@ def build_lightning_indexer(
             ),
             retain_outputs=True,
         )
-    slots = cold_ring_slot_count(case, context, (tokens * heads + seq_len) * head_dim * eb)
+    slots = cold_ring_slot_count(case, context, (tokens * heads + total_kv) * head_dim * eb)
     src_ring = slice_ring_tensors(
         torch, context, num_slots=slots, dims=(tokens, heads, head_dim), dtype=dtype,
         dtype_name=dtype_name, device=device,
     )
     cache_ring = slice_ring_tensors(
-        torch, context, num_slots=slots, dims=(seq_len, 1, head_dim), dtype=dtype,
+        torch, context, num_slots=slots, dims=(total_kv, 1, head_dim), dtype=dtype,
         dtype_name=dtype_name, device=device,
     )
     # CANN aclnnLightningIndexer requires weights dtype to match query/key (bf16/fp16).
     weights = ones(torch, tokens, heads, dtype=scale_dt if quant else dtype, device=device)
     if kname.startswith("npu_"):
-        seq_q = device_values(torch, [tokens], dtype=int32_dt, device=device)
-        seq_k = device_values(torch, [seq_len], dtype=int32_dt, device=device)
+        seq_q = device_values(torch, list(geom.actual_seq_q_tnd), dtype=int32_dt, device=device)
+        seq_k = device_values(torch, list(geom.actual_seq_kv_tnd), dtype=int32_dt, device=device)
         extra_kw: dict[str, Any] = {}
         if quant or kname.startswith("npu_quant_lightning_indexer"):
             extra_kw["query_dequant_scale"] = ones(torch, tokens, heads, dtype=scale_dt, device=device)
-            extra_kw["key_dequant_scale"] = ones(torch, seq_len, 1, dtype=scale_dt, device=device)
+            extra_kw["key_dequant_scale"] = ones(torch, total_kv, 1, dtype=scale_dt, device=device)
             if kname == "npu_quant_lightning_indexer":
                 extra_kw["query_quant_mode"] = 0
                 extra_kw["key_quant_mode"] = 0

@@ -403,6 +403,8 @@ def recurrent_builder(
             rec_extra["sequences"] = batch
         if has_q:
             rec_extra["q_len"] = max_q
+        if "seq_len" in shape:
+            rec_extra["seq_len"] = max_q
         record_actual_shape(context, tokens=tokens, heads=heads, head_dim=head_dim, **rec_extra)
         qkv_name = BFLOAT16 if (chunk_tnd or recurrent_op) else str(case.get("dtype", "bf16"))
         qkv_dt = getattr(torch, BFLOAT16, dtype) if (chunk_tnd or recurrent_op) else dtype
