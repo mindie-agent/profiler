@@ -30,6 +30,7 @@ from mindie_profiler.bench.operators_common import (
     shape_evidence_problem,
 )
 from mindie_profiler.bench.timing_ring import build_admitted_context
+from mindie_profiler.events import ProfilerUsageError
 
 
 class _FakeTensor:
@@ -69,7 +70,7 @@ class _FakeTensor:
         return strides[dim]
 
     def view(self, *dims: int) -> "_FakeTensor":
-        return _FakeTensor(tuple(dims), dtype=self.dtype, device=self.device)
+        return type(self)(tuple(dims), dtype=self.dtype, device=self.device, values=self.values)
 
     def narrow(self, dim: int, start: int, length: int) -> "_FakeTensor":
         out = list(self.shape)
@@ -296,6 +297,50 @@ def test_attn_res_prefix_explicit_block_write_idx_clamps_valid_and_avoids_aliasi
     ops.build_operator_enqueue(torch_obj, case, ctx)()
     assert calls[0]["block_write_idx"] == 2
     assert calls[0]["num_valid_blocks"] == 2
+
+
+def test_attn_res_prefix_writable_block_ring_charges_budget_and_enforces_s0_cap() -> None:
+    calls: list[dict[str, Any]] = []
+    alloc_shapes: list[tuple[int, ...]] = []
+
+    class _TrackingFakeTorch(_FakeTorch):
+        def zeros(self, *shape: Any, dtype: Any = None, device: str = "npu:0") -> _FakeTensor:
+            dims = self._dims(shape)
+            alloc_shapes.append(dims)
+            return super().zeros(*shape, dtype=dtype, device=device)
+
+    torch_obj = _TrackingFakeTorch(
+        c_ascend_ns=types.SimpleNamespace(attn_res_fwd=_strict_attn_res_fwd_stub(calls))
+    )
+    tokens, width, blocks, eb = 16, 512, 8, 2
+    prefix_bytes = tokens * width * eb
+    block_bytes = tokens * blocks * width * eb
+    case = {
+        "builder": "attn_res_prefix",
+        "dtype": "bf16",
+        "shape": {"tokens": tokens, "width": width, "blocks": blocks, "num_valid_blocks": blocks},
+        "block_write_idx": 2,
+    }
+
+    # Single-slot writable bank charges both prefix_ring and standalone block_ring.
+    ctx = _base_ctx(torch_obj)
+    ops.build_operator_enqueue(torch_obj, case, ctx)()
+    assert ctx["_byte_ledger"]["persistent_bytes"] == prefix_bytes + block_bytes
+    assert ctx["_byte_ledger"]["peak_bytes"] == prefix_bytes + block_bytes
+
+    # Multi-slot cold_ring charges all slots of the standalone block_ring.
+    cold_case = {**case, "cold_ring": True, "cold_ring_bytes": 3 * (prefix_bytes + block_bytes)}
+    cold_ctx = _base_ctx(torch_obj)
+    ops.build_operator_enqueue(torch_obj, cold_case, cold_ctx)()
+    assert cold_ctx["_byte_ledger"]["persistent_bytes"] == 3 * (prefix_bytes + block_bytes)
+
+    # S0 cap allowing prefix_ring but not writable block_ring must refuse BEFORE allocating block_ring.
+    alloc_shapes.clear()
+    tight_ctx = _base_ctx(torch_obj)
+    tight_ctx["budget"] = {"cap_bytes": prefix_bytes + block_bytes - 1}
+    with pytest.raises(ProfilerUsageError, match="bench_vram_budget_exceeded"):
+        ops.build_operator_enqueue(torch_obj, case, tight_ctx)
+    assert (tokens, blocks, width) not in alloc_shapes
 
 
 # ---------------------------------------------------------------------------
@@ -682,6 +727,109 @@ def test_rotary_pos_emb_alias_and_all_four_rope_abis_init_triton_properties() ->
         ((16, 8, 128), (16, 2, 128), (16, 128), (16,)),
         {"rope_dim": 128, "is_neox_style": True},
     )
+
+
+@pytest.mark.parametrize(
+    ("req_op", "expected_q_shape"),
+    [
+        ("npu_rotary_embedding", (16, 1024)),
+        ("rope_forward_triton", (16, 8, 128)),
+    ],
+)
+def test_rotary_embedding_triton_and_vllm_branches_bind_and_validate_upstream_query(
+    req_op: str,
+    expected_q_shape: tuple[int, ...],
+) -> None:
+    class _ReshapeFakeTensor(_FakeTensor):
+        def reshape(self, *dims: int) -> "_ReshapeFakeTensor":
+            return _ReshapeFakeTensor(tuple(dims), dtype=self.dtype, device=self.device, values=self.values)
+
+    _, triton_mod = _make_stateful_triton_utils()
+    received: list[_FakeTensor] = []
+
+    def npu_rotary_embedding(
+        positions: _FakeTensor,
+        q: _FakeTensor,
+        k: _FakeTensor,
+        cos_sin_cache: _FakeTensor,
+        head_size: int,
+        rotary_dim: int,
+        is_neox_style: bool,
+    ) -> tuple[_FakeTensor, _FakeTensor]:
+        assert positions.shape == (16,) and cos_sin_cache.shape == (16, 128)
+        assert head_size == 128 and rotary_dim == 128 and is_neox_style is True
+        received.append(q)
+        return q, k
+
+    def rope_forward_triton(
+        q: _FakeTensor,
+        k: _FakeTensor,
+        *,
+        cos_sin_cache: _FakeTensor,
+        positions: _FakeTensor,
+        rope_dim: int,
+        is_neox_style: bool,
+    ) -> tuple[_FakeTensor, _FakeTensor]:
+        assert positions.shape == (16,) and cos_sin_cache.shape == (16, 128)
+        assert rope_dim == 128 and is_neox_style is True
+        received.append(q)
+        return q, k
+
+    torch_obj = _FakeTorch(
+        vllm_ns=types.SimpleNamespace(npu_rotary_embedding=npu_rotary_embedding),
+    )
+    extra_mods = {
+        "vllm_ascend.ops.triton.triton_utils": triton_mod,
+        "vllm_ascend.ops.triton.rope": types.SimpleNamespace(rope_forward_triton=rope_forward_triton),
+    }
+    case = {
+        "op": req_op,
+        "builder": "rotary_embedding",
+        "dtype": "bf16",
+        "shape": {"tokens": 16, "heads": 8, "kv_heads": 2, "head_dim": 128},
+    }
+    # 1) Static _node_inputs passed in context binds compatible upstream tensors via .view & .reshape.
+    for tensor_cls, tag_prefix in ((_FakeTensor, "view"), (_ReshapeFakeTensor, "reshape")):
+        for src_shape in ((16, 1024), (16, 8, 128), (1, 16, 8, 128)):
+            tag = f"{tag_prefix}:{src_shape}"
+            ctx = _base_ctx(torch_obj, extra_modules=extra_mods)
+            ctx["_node_inputs"] = [tensor_cls(src_shape, dtype="bfloat16", values=tag)]
+            ops.build_operator_enqueue(torch_obj, case, ctx)()
+            assert received[-1].shape == expected_q_shape
+            assert received[-1].values == tag
+
+    # 2) Dynamic _live_inputs rebinds cleanly across cached-builder invocations (subgraph_runtime path).
+    live_inputs: dict[str, Any] = {"tensors": ()}
+    live_ctx = _base_ctx(torch_obj, extra_modules=extra_mods)
+    live_ctx["_live_inputs"] = live_inputs
+    cached_step = ops.build_operator_enqueue(torch_obj, case, live_ctx)
+    live_inputs["tensors"] = (_FakeTensor((16, 1024), dtype="bfloat16", values="live:1"),)
+    cached_step()
+    assert received[-1].shape == expected_q_shape and received[-1].values == "live:1"
+    live_inputs["tensors"] = (_ReshapeFakeTensor((1, 16, 8, 128), dtype="bfloat16", values="live:2"),)
+    cached_step()
+    assert received[-1].shape == expected_q_shape and received[-1].values == "live:2"
+
+    before_reject = len(received)
+    # 3) Incompatible upstream shape fails closed with bench_rotary_query_shape_mismatch.
+    bad_shape_ctx = _base_ctx(torch_obj, extra_modules=extra_mods)
+    bad_shape_ctx["_node_inputs"] = [_FakeTensor((16, 512), dtype="bfloat16", values="bad-shape")]
+    with pytest.raises(ProfilerUsageError, match="^bench_rotary_query_shape_mismatch$"):
+        ops.build_operator_enqueue(torch_obj, case, bad_shape_ctx)()
+    # 4) Incompatible upstream dtype also fails closed.
+    bad_dtype_ctx = _base_ctx(torch_obj, extra_modules=extra_mods)
+    bad_dtype_ctx["_node_inputs"] = [_FakeTensor((16, 1024), dtype="float32", values="bad-dtype")]
+    with pytest.raises(ProfilerUsageError, match="^bench_rotary_query_shape_mismatch$"):
+        ops.build_operator_enqueue(torch_obj, case, bad_dtype_ctx)()
+    # 5) Multiple upstream inputs fail closed with count mismatch.
+    bad_count_ctx = _base_ctx(torch_obj, extra_modules=extra_mods)
+    bad_count_ctx["_node_inputs"] = [
+        _FakeTensor((16, 1024), dtype="bfloat16"),
+        _FakeTensor((16, 1024), dtype="bfloat16"),
+    ]
+    with pytest.raises(ProfilerUsageError, match="^bench_rotary_query_count_mismatch$"):
+        ops.build_operator_enqueue(torch_obj, case, bad_count_ctx)()
+    assert len(received) == before_reject
 
 
 def test_triton_backed_builders_init_device_properties_before_kernel_dispatch() -> None:

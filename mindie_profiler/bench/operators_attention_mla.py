@@ -1216,6 +1216,22 @@ def build_dcp_lse_attention_merge(
     return wrap_ring_step(slots, _merge, retain_outputs=True)
 
 
+def _reshape_rotary_query(
+    context: Mapping[str, Any],
+    fallback: Any,
+    query_shape: tuple[int, int, int, int],
+    target_shape: tuple[int, ...],
+    *,
+    dtype: Any,
+) -> Any:
+    """Bind and validate an upstream RoPE query tensor, reshaping to the kernel ABI."""
+    query = rotary_query_input(context, fallback, query_shape, dtype=dtype)
+    if query is fallback or tuple(query.shape) == target_shape:
+        return query
+    reshape = getattr(query, "reshape", None)
+    return reshape(*target_shape) if callable(reshape) else query.view(*target_shape)
+
+
 def build_rotary_embedding(
     torch: Any, case: Mapping[str, Any], context: Mapping[str, Any]
 ) -> Callable[[], Any]:
@@ -1264,12 +1280,14 @@ def build_rotary_embedding(
     )
     dtype = resolve_case_dtype(torch, case)
     eb = element_bytes(dtype_name)
+    query_shape = (1, eff_tokens, heads, eff_head_dim)
     if resolved == "npu_rotary_embedding":
+        target_q_shape = (eff_tokens, heads * eff_head_dim)
         slots = cold_ring_slot_count(
             case, context, eff_tokens * (heads + kv_heads) * eff_head_dim * eb * 2
         )
         q_ring = slice_ring_tensors(
-            torch, context, num_slots=slots, dims=(eff_tokens, heads * eff_head_dim),
+            torch, context, num_slots=slots, dims=target_q_shape,
             dtype=dtype, dtype_name=dtype_name, device=device,
         )
         k_ring = slice_ring_tensors(
@@ -1283,17 +1301,20 @@ def build_rotary_embedding(
         return wrap_ring_step(
             slots,
             lambda s: op(
-                positions, q_ring[s], k_ring[s], cos_sin_cache,
+                positions,
+                _reshape_rotary_query(context, q_ring[s], query_shape, target_q_shape, dtype=dtype),
+                k_ring[s], cos_sin_cache,
                 eff_head_dim, eff_head_dim, True,
             ),
             retain_outputs=True,
         )
     if resolved == "rope_forward_triton":
+        target_q_shape = (eff_tokens, heads, eff_head_dim)
         slots = cold_ring_slot_count(
             case, context, eff_tokens * (heads + kv_heads) * eff_head_dim * eb * 2
         )
         q_ring = slice_ring_tensors(
-            torch, context, num_slots=slots, dims=(eff_tokens, heads, eff_head_dim),
+            torch, context, num_slots=slots, dims=target_q_shape,
             dtype=dtype, dtype_name=dtype_name, device=device,
         )
         k_ring = slice_ring_tensors(
@@ -1307,13 +1328,13 @@ def build_rotary_embedding(
         return wrap_ring_step(
             slots,
             lambda s: op(
-                q_ring[s], k_ring[s], cos_sin_cache=cos_sin_cache, positions=positions,
+                _reshape_rotary_query(context, q_ring[s], query_shape, target_q_shape, dtype=dtype),
+                k_ring[s], cos_sin_cache=cos_sin_cache, positions=positions,
                 rope_dim=eff_head_dim, is_neox_style=True,
             ),
             retain_outputs=True,
         )
     slots = cold_ring_slot_count(case, context, eff_tokens * heads * eff_head_dim * eb * 2)
-    query_shape = (1, eff_tokens, heads, eff_head_dim)
     q_ring = slice_ring_tensors(
         torch, context, num_slots=slots, dims=query_shape, dtype=dtype,
         dtype_name=dtype_name, device=device,

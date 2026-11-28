@@ -30,6 +30,7 @@ from .operators_common import (
     INT64,
     OP_CFG,
     UINT8,
+    charge_alloc_bytes,
     cold_ring_slot_count,
     device_of,
     device_values,
@@ -322,6 +323,11 @@ def build_attn_res_prefix(
         dtype=bf16_dt, dtype_name=BFLOAT16, device=device,
     )
     if write_idx >= 0:
+        charge_alloc_bytes(
+            context,
+            slots * eff_tokens * blocks * eff_width * eb,
+            reason="attn_res_prefix writable block bank",
+        )
         block_ring = [
             zeros(torch, eff_tokens, blocks, eff_width, dtype=bf16_dt, device=device)
             for _ in range(slots)
