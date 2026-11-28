@@ -268,6 +268,14 @@ def test_npugraph_resets_and_flushes_on_capture_oom_retry_replay_and_timeout_err
     assert torch_a.npu.graphs_created == 1 and torch_a.npu.graphs_reset == 1
     assert torch_a.npu.empty_cache_calls >= 1 and torch_a.npu.empty_virt_addr_cache_calls >= 1
     assert cleaned == [True]
+    # Non-OOM capture failure (e.g. CANN capture_end error 107025) must also clear
+    # `_graph_pool` so the next capture allocates a fresh pool instead of cascading
+    # `beginAllocateToPool: already recording to mempool_id`.
+    assert rt_a._graph_pool is None
+    cap_a2, rcpt_a2 = rt_a.capture(lambda: torch_a.npu.track_output((4, 8)), "c-after-fail")
+    assert cap_a2 is not None and rcpt_a2["status"] == "captured"
+    assert torch_a.npu.pool_handles_created == 2
+    rt_a.release_graph(cap_a2[0], reclaim_virt_addr=True, full_gc=True)
 
     # (b) Transient capture OOM rotates pool handle, flushes cache, clears partial outputs, and retries cleanly
     torch_b = _PoolTrackingTorch()

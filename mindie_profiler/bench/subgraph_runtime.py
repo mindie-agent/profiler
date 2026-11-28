@@ -332,6 +332,7 @@ class TorchJointRuntime:
                 if callable(on_before_retry):
                     on_before_retry()
                 self.release_graph(graph, reclaim_virt_addr=True, full_gc=True)
+                self._graph_pool = None
                 del graph
                 raise
             except Exception as exc:
@@ -347,8 +348,12 @@ class TorchJointRuntime:
                     on_before_retry()
                 self.release_graph(graph, reclaim_virt_addr=True, full_gc=True)
                 del graph
+                # Clear the cached graph pool after ANY failed capture (not only OOM):
+                # a non-OOM capture_end failure (e.g. CANN error 107025) can leave the
+                # mempool wedged in recording state so subsequent aclgraph captures fail
+                # with `beginAllocateToPool: already recording to mempool_id`.
+                self._graph_pool = None
                 if attempt + 1 < attempts and is_oom:
-                    self._graph_pool = None
                     gc.collect()
                     _empty_device_cache(self.torch, reclaim_virt_addr=True)
                     continue
