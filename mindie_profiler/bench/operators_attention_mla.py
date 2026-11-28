@@ -44,6 +44,7 @@ from .operators_common import (
     dim_int,
     dims_2d,
     element_bytes,
+    ensure_triton_device_properties,
     ones,
     raise_unmodeled,
     randn,
@@ -1218,17 +1219,38 @@ def build_dcp_lse_attention_merge(
 def build_rotary_embedding(
     torch: Any, case: Mapping[str, Any], context: Mapping[str, Any]
 ) -> Callable[[], Any]:
+    base_candidates = (
+        "npu_rotary_mul",
+        "npu_apply_rotary_pos_emb",
+        "npu_rotary_embedding",
+        "rope_forward_triton",
+        "rotary_embedding",
+    )
+    req_op = str(case.get("op") or "").strip()
+    candidates = (
+        (req_op, *(c for c in base_candidates if c != req_op))
+        if req_op in {"npu_rotary_mul", "npu_apply_rotary_pos_emb", "npu_rotary_embedding", "rope_forward_triton"}
+        else base_candidates
+    )
+    extra_mods = ("vllm_ascend.ops.triton.rope",)
     op = require_kernel(
         torch,
         case,
         context,
-        ("npu_rotary_mul", "npu_apply_rotary_pos_emb", "rotary_embedding"),
+        candidates,
         builder="rotary_embedding",
         upstream_abi="aclnnApplyRotaryPosEmbV2",
+        extra_modules=extra_mods,
     )
+    resolved = resolved_kernel_name(torch, op, candidates, context, extra_modules=extra_mods)
+    if resolved in {"npu_rotary_embedding", "rope_forward_triton"} or str(
+        getattr(op, "__module__", "") or ""
+    ).startswith("vllm_ascend"):
+        ensure_triton_device_properties(torch, context)
     shape, device = shape_of(case), device_of(context)
     tokens = dim_int(shape, "tokens")
     heads = dim_int(shape, "heads", 1)
+    kv_heads = dim_int(shape, "kv_heads", heads)
     head_dim = dim_int(shape, "head_dim", dim_int(shape, "width", int(OP_CFG["mla_rope_dim"])))
     eff_tokens, eff_head_dim = tokens, head_dim
     rope_align = int(OP_CFG["mla_rope_dim"])
@@ -1238,9 +1260,58 @@ def build_rotary_embedding(
     record_actual_shape(
         context, tokens=tokens, heads=heads, head_dim=head_dim,
         width=dim_int(shape, "width", heads * head_dim), dtype=dtype_name,
+        **({"kv_heads": kv_heads} if "kv_heads" in shape else {}),
     )
     dtype = resolve_case_dtype(torch, case)
     eb = element_bytes(dtype_name)
+    if resolved == "npu_rotary_embedding":
+        slots = cold_ring_slot_count(
+            case, context, eff_tokens * (heads + kv_heads) * eff_head_dim * eb * 2
+        )
+        q_ring = slice_ring_tensors(
+            torch, context, num_slots=slots, dims=(eff_tokens, heads * eff_head_dim),
+            dtype=dtype, dtype_name=dtype_name, device=device,
+        )
+        k_ring = slice_ring_tensors(
+            torch, context, num_slots=slots, dims=(eff_tokens, kv_heads * eff_head_dim),
+            dtype=dtype, dtype_name=dtype_name, device=device,
+        )
+        positions = device_values(
+            torch, list(range(eff_tokens)), dtype=getattr(torch, INT64, None), device=device,
+        )
+        cos_sin_cache = ones(torch, eff_tokens, eff_head_dim, dtype=dtype, device=device)
+        return wrap_ring_step(
+            slots,
+            lambda s: op(
+                positions, q_ring[s], k_ring[s], cos_sin_cache,
+                eff_head_dim, eff_head_dim, True,
+            ),
+            retain_outputs=True,
+        )
+    if resolved == "rope_forward_triton":
+        slots = cold_ring_slot_count(
+            case, context, eff_tokens * (heads + kv_heads) * eff_head_dim * eb * 2
+        )
+        q_ring = slice_ring_tensors(
+            torch, context, num_slots=slots, dims=(eff_tokens, heads, eff_head_dim),
+            dtype=dtype, dtype_name=dtype_name, device=device,
+        )
+        k_ring = slice_ring_tensors(
+            torch, context, num_slots=slots, dims=(eff_tokens, kv_heads, eff_head_dim),
+            dtype=dtype, dtype_name=dtype_name, device=device,
+        )
+        positions = device_values(
+            torch, list(range(eff_tokens)), dtype=getattr(torch, INT64, None), device=device,
+        )
+        cos_sin_cache = ones(torch, eff_tokens, eff_head_dim, dtype=dtype, device=device)
+        return wrap_ring_step(
+            slots,
+            lambda s: op(
+                q_ring[s], k_ring[s], cos_sin_cache=cos_sin_cache, positions=positions,
+                rope_dim=eff_head_dim, is_neox_style=True,
+            ),
+            retain_outputs=True,
+        )
     slots = cold_ring_slot_count(case, context, eff_tokens * heads * eff_head_dim * eb * 2)
     query_shape = (1, eff_tokens, heads, eff_head_dim)
     q_ring = slice_ring_tensors(
@@ -1249,6 +1320,20 @@ def build_rotary_embedding(
     )
     cos = ones(torch, 1, eff_tokens, 1, eff_head_dim, dtype=dtype, device=device)
     sin = zeros(torch, 1, eff_tokens, 1, eff_head_dim, dtype=dtype, device=device)
+    if resolved == "npu_apply_rotary_pos_emb":
+        key_shape = (1, eff_tokens, kv_heads, eff_head_dim)
+        k_ring = slice_ring_tensors(
+            torch, context, num_slots=slots, dims=key_shape, dtype=dtype,
+            dtype_name=dtype_name, device=device,
+        )
+        return wrap_ring_step(
+            slots,
+            lambda s: op(
+                rotary_query_input(context, q_ring[s], query_shape, dtype=dtype),
+                k_ring[s], cos, sin,
+            ),
+            retain_outputs=True,
+        )
     return wrap_ring_step(
         slots, lambda s: op(rotary_query_input(context, q_ring[s], query_shape, dtype=dtype), cos, sin),
         retain_outputs=True,
@@ -1276,10 +1361,8 @@ def build_split_qkv_rmsnorm_rope(
         upstream_abi="split_qkv_rmsnorm_mrope_kernel",
         extra_modules=extra_mods,
     )
-    resolved = next(
-        (c for c in candidates if resolve_op(torch, c, context=context, extra_modules=extra_mods, allow_torch_attr=False) is op),
-        str(getattr(op, "__name__", "")),
-    )
+    ensure_triton_device_properties(torch, context)
+    resolved = resolved_kernel_name(torch, op, candidates, context, extra_modules=extra_mods)
     device = device_of(context)
     tokens, width = dims_2d(case)
     head_dim = int(OP_CFG["attention_head_dim"])

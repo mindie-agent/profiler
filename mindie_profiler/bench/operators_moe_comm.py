@@ -41,6 +41,7 @@ from .operators_common import (
     dim_int,
     dims_2d,
     element_bytes,
+    ensure_triton_device_properties,
     materialize_contiguous_zero_offset,
     ones,
     raise_unmodeled,
@@ -1587,14 +1588,18 @@ def _matmul_collective_builder(*, builder: str, upstream_abi: str, candidates: S
     return build
 
 def build_muls_add(torch: Any, case: Mapping[str, Any], context: Mapping[str, Any]) -> Callable[[], Any]:
+    candidates = ("muls_add", "muls_add_triton", "npu_muls_add", "muls_add_kernel", "addcmul")
+    extra_mods = ("vllm_ascend.ops.triton.muls_add",)
     op = require_kernel(
         torch,
         case,
         context,
-        ("muls_add", "npu_muls_add", "muls_add_kernel", "addcmul"),
+        candidates,
         builder="muls_add",
         upstream_abi="muls_add_kernel",
+        extra_modules=extra_mods,
     )
+    resolved = resolved_kernel_name(torch, op, candidates, context, extra_modules=extra_mods)
     device = device_of(context)
     tokens, width = dims_2d(case)
     dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
@@ -1606,15 +1611,21 @@ def build_muls_add(torch: Any, case: Mapping[str, Any], context: Mapping[str, An
     )
     a_ring = slice_ring_tensors(
         torch, context, num_slots=slots, dims=(tokens, width), dtype=dtype,
-        dtype_name=str(case.get("dtype", "bf16")), device=device,
+        dtype_name=dtype_name, device=device,
     )
     b_ring = slice_ring_tensors(
         torch, context, num_slots=slots, dims=(tokens, width), dtype=dtype,
-        dtype_name=str(case.get("dtype", "bf16")), device=device,
+        dtype_name=dtype_name, device=device,
     )
+    if resolved in {"muls_add", "muls_add_triton"}:
+        ensure_triton_device_properties(torch, context)
+        scale = float(case.get("scale", OP_CFG["muls_add_scale_default"]))
+        return wrap_ring_step(
+            slots, lambda s: op(a_ring[s], b_ring[s], scale), retain_outputs=True
+        )
     c_ring = slice_ring_tensors(
         torch, context, num_slots=slots, dims=(tokens, width), dtype=dtype,
-        dtype_name=str(case.get("dtype", "bf16")), device=device,
+        dtype_name=dtype_name, device=device,
     )
     return wrap_ring_step(
         slots, lambda s: op(a_ring[s], b_ring[s], c_ring[s]), retain_outputs=True

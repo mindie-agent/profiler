@@ -25,7 +25,11 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from ..events import ProfilerUsageError
 from .abi import bind_device, measure_memory, vram_budget
-from .operators_common import _account_alloc_bytes
+from .operators_common import (
+    _account_alloc_bytes,
+    ensure_triton_device_properties,
+    ensure_vllm_ascend_custom_ops,
+)
 from .profiles import profile_section
 
 CONTEXT_SCHEMA = "mindie-bench-context/1"
@@ -443,6 +447,14 @@ def build_admitted_context(
         resolver=resolver,
         sparse_visible_devices=sparse_visible_devices,
     )
+    if not allow_cpu_smoke:
+        bootstrap_ctx = {
+            "torch": torch,
+            "torch_npu": torch_npu,
+            "allow_cpu_smoke": False,
+        }
+        ensure_vllm_ascend_custom_ops(torch, bootstrap_ctx)
+        ensure_triton_device_properties(torch, bootstrap_ctx)
     memory = measure_memory(torch_npu, binding["ordinal"], torch=torch)
     if free_bytes is not None:
         memory = {

@@ -178,6 +178,8 @@ _OP_ALIASES: dict[str, str] = {
     "mte2_aiv": "mte2_transfer",
     "npu_rms_norm": "rms_norm",
     "npu_add_rms_norm": "add_rms_norm",
+    "rotary_pos_emb": "rotary_embedding",
+    "npu_rotary_mul": "rotary_embedding",
     "npu_swiglu": "swiglu",
     "npu_geglu": "geglu",
     "npu_moe_gating_top_k_softmax": "moe_gating_topk",

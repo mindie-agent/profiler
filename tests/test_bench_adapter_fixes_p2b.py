@@ -1,0 +1,801 @@
+"""Deterministic unit tests for Wave P2b live-silicon bench adapter fixes.
+
+Covers all 3 concrete failure signatures isolated on live Ascend A3 + A5 silicon
+plus sibling adapters and runtime bootstrap paths:
+  1. ``attn_res_prefix`` (``_C_ascend.attn_res_fwd`` requiring ``block_residual``
+     and full BF16 prefix/bank/weight/epsilon ABI).
+  2. ``hc_pre`` / ``hc_post`` / ``hc_combine_norm`` / ``engram_ngram_hash``
+     (strict ``npu_hc_pre_v2`` / ``v3`` / ``npu_hc_post`` ABIs without subscripting
+     plain callables or falling back to 2-arg ``op(x, mix)``, DeepSeek-V4.1
+     ``28672 x 1`` factoring, and ``_C_ascend`` lazy bootstrap).
+  3. ``rotary_pos_emb`` / ``rotary_embedding`` and all Triton-backed builders
+     (idempotent ``init_device_properties_triton()`` before kernel dispatch,
+     ``npu_rotary_mul`` / ``npu_apply_rotary_pos_emb`` / ``npu_rotary_embedding``
+     / ``rope_forward_triton`` / ``split_qkv_rmsnorm_rope`` / ``fused_gdn_gating``
+     / ``muls_add``, plus ``DEV-ZERO-CTX`` guard in ``build_admitted_context``).
+"""
+
+from __future__ import annotations
+
+import math
+import types
+from typing import Any
+
+import pytest
+
+from mindie_profiler.bench import operators as ops
+from mindie_profiler.bench import operators_common as oc
+from mindie_profiler.bench.operators_common import (
+    BenchUnmodeledOperatorError,
+    shape_evidence_problem,
+)
+from mindie_profiler.bench.timing_ring import build_admitted_context
+
+
+class _FakeTensor:
+    """Minimal pure-CPU tensor stub with shape, dtype, device, strides & contiguity."""
+
+    def __init__(
+        self,
+        dims: tuple[int, ...],
+        *,
+        dtype: str = "bfloat16",
+        device: str = "npu:0",
+        values: Any = None,
+    ) -> None:
+        self.shape = tuple(int(d) for d in dims)
+        self.dtype = dtype
+        self.device = device
+        self.values = values
+
+    def dim(self) -> int:
+        return len(self.shape)
+
+    def numel(self) -> int:
+        return math.prod(self.shape) if self.shape else 1
+
+    def is_contiguous(self) -> bool:
+        return True
+
+    def stride(self, dim: int | None = None) -> int | tuple[int, ...]:
+        strides: list[int] = []
+        acc = 1
+        for size in reversed(self.shape):
+            strides.append(acc)
+            acc *= max(1, size)
+        strides.reverse()
+        if dim is None:
+            return tuple(strides)
+        return strides[dim]
+
+    def view(self, *dims: int) -> "_FakeTensor":
+        return _FakeTensor(tuple(dims), dtype=self.dtype, device=self.device)
+
+    def narrow(self, dim: int, start: int, length: int) -> "_FakeTensor":
+        out = list(self.shape)
+        out[dim] = length
+        return _FakeTensor(tuple(out), dtype=self.dtype, device=self.device)
+
+    def contiguous(self) -> "_FakeTensor":
+        return self
+
+    def fill_(self, _value: Any) -> "_FakeTensor":
+        return self
+
+
+class _FakeTorch:
+    """Pure-CPU torch stub exercising real builder dispatch without NPU init."""
+
+    bfloat16 = "bfloat16"
+    float16 = "float16"
+    float32 = "float32"
+    int8 = "int8"
+    int32 = "int32"
+    int64 = "int64"
+    uint8 = "uint8"
+    bool = "bool"
+
+    def __init__(self, *, npu_ns: Any = None, c_ascend_ns: Any = None, vllm_ns: Any = None) -> None:
+        self.npu = npu_ns or types.SimpleNamespace(synchronize=lambda: None)
+        self.ops = types.SimpleNamespace(
+            npu=self.npu,
+            _C_ascend=c_ascend_ns or types.SimpleNamespace(),
+            vllm=vllm_ns or types.SimpleNamespace(),
+            cann_ops_transformer=types.SimpleNamespace(),
+        )
+
+    def _dims(self, args: tuple[Any, ...]) -> tuple[int, ...]:
+        if len(args) == 1 and isinstance(args[0], (tuple, list)):
+            return tuple(int(v) for v in args[0])
+        return tuple(int(v) for v in args)
+
+    def zeros(self, *shape: Any, dtype: Any = None, device: str = "npu:0") -> _FakeTensor:
+        return _FakeTensor(self._dims(shape), dtype=str(dtype or self.bfloat16), device=device)
+
+    def ones(self, *shape: Any, dtype: Any = None, device: str = "npu:0") -> _FakeTensor:
+        return _FakeTensor(self._dims(shape), dtype=str(dtype or self.bfloat16), device=device)
+
+    def empty(self, *shape: Any, dtype: Any = None, device: str = "npu:0") -> _FakeTensor:
+        return _FakeTensor(self._dims(shape), dtype=str(dtype or self.bfloat16), device=device)
+
+    def tensor(self, data: Any, dtype: Any = None, device: str = "npu:0") -> _FakeTensor:
+        if isinstance(data, list) and data and isinstance(data[0], list):
+            dims = (len(data), len(data[0]))
+        elif isinstance(data, list):
+            dims = (len(data),)
+        else:
+            dims = (1,)
+        return _FakeTensor(dims, dtype=str(dtype or self.int64), device=device, values=data)
+
+
+def _base_ctx(torch_obj: _FakeTorch, extra_modules: dict[str, Any] | None = None) -> dict[str, Any]:
+    return {
+        "torch_npu": torch_obj.npu,
+        "device": {"ordinal": 0},
+        "soc_arch": "A5",
+        "_actual_shape": {},
+        **({"extra_modules": extra_modules} if extra_modules is not None else {}),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Bug 1: attn_res_prefix (_C_ascend.attn_res_fwd requiring block_residual)
+# ---------------------------------------------------------------------------
+
+
+def _strict_attn_res_fwd_stub(calls: list[dict[str, Any]]):
+    """Exact schema & TORCH_CHECK mirror of ``vllm_ascend::attn_res_fwd``."""
+
+    def attn_res_fwd(
+        prefix_sum: _FakeTensor,
+        addend: _FakeTensor | None,
+        block_residual: _FakeTensor,
+        proj_weight: _FakeTensor,
+        norm_weight: _FakeTensor,
+        norm_eps: float,
+        num_valid_blocks: int,
+        output_norm_weight: _FakeTensor | None = None,
+        output_norm_eps: float = 1e-5,
+        block_write_idx: int = -1,
+        return_materialized: bool = False,
+        mix: bool = True,
+        optimize_prefill: bool = False,
+    ) -> tuple[_FakeTensor, _FakeTensor, _FakeTensor]:
+        assert isinstance(norm_eps, float) and math.isfinite(norm_eps) and norm_eps > 0.0
+        assert prefix_sum.dim() == 2 and block_residual.dim() == 3
+        t, h = prefix_sum.shape
+        bt, cap, bh = block_residual.shape
+        assert bt == t and bh == h
+        assert proj_weight.shape == (1, h) and norm_weight.shape == (h,)
+        assert 0 <= num_valid_blocks <= cap
+        assert block_write_idx == -1 or (num_valid_blocks <= block_write_idx < cap)
+        for tensor in (prefix_sum, block_residual, proj_weight, norm_weight):
+            assert tensor.dtype == "bfloat16", f"expected bfloat16, got {tensor.dtype}"
+            assert tensor.is_contiguous()
+        if addend is not None:
+            assert addend.shape == prefix_sum.shape and addend.dtype == "bfloat16"
+        if output_norm_weight is not None:
+            assert output_norm_weight.shape == (h,) and output_norm_weight.dtype == "bfloat16"
+            assert output_norm_eps > 0.0
+        calls.append(
+            {
+                "prefix_shape": prefix_sum.shape,
+                "addend": addend,
+                "block_shape": block_residual.shape,
+                "proj_shape": proj_weight.shape,
+                "norm_shape": norm_weight.shape,
+                "norm_eps": norm_eps,
+                "num_valid_blocks": num_valid_blocks,
+                "output_norm_weight": output_norm_weight,
+                "output_norm_eps": output_norm_eps,
+                "block_write_idx": block_write_idx,
+                "return_materialized": return_materialized,
+                "mix": mix,
+                "optimize_prefill": optimize_prefill,
+            }
+        )
+        return (prefix_sum, prefix_sum, prefix_sum)
+
+    return attn_res_fwd
+
+
+@pytest.mark.parametrize(
+    ("case", "exp_prefix", "exp_blocks", "exp_valid"),
+    [
+        (
+            {"builder": "attn_res_prefix", "dtype": "bf16", "shape": {"tokens": 64, "width": 4096}},
+            (64, 4096),
+            (64, 8, 4096),
+            8,
+        ),
+        (
+            {
+                "builder": "attn_res_prefix",
+                "dtype": "fp16",
+                "shape": {"tokens": 32, "width": 7168, "blocks": 6, "num_valid_blocks": 4},
+            },
+            (32, 7168),
+            (32, 6, 7168),
+            4,
+        ),
+        (
+            {
+                "builder": "attn_res_prefix",
+                "dtype": "bf16",
+                "shape": {"tokens": 262144, "width": 1, "streams": 4},
+            },
+            (64, 4096),
+            (64, 4, 4096),
+            4,
+        ),
+        (
+            {
+                "builder": "attn_res_prefix",
+                "dtype": "bf16",
+                "shape": {"tokens": 7168, "width": 1},
+            },
+            (1, 7168),
+            (1, 8, 7168),
+            8,
+        ),
+        (
+            {
+                "builder": "attn_res_prefix",
+                "dtype": "bf16",
+                "shape": {"tokens": 16, "width": 2048, "blocks": 8, "num_valid_blocks": 0},
+                "fuse_add": True,
+                "with_output_norm": True,
+                "return_materialized": True,
+                "optimize_prefill": True,
+            },
+            (16, 2048),
+            (16, 8, 2048),
+            0,
+        ),
+    ],
+)
+def test_attn_res_prefix_passes_exact_c_ascend_block_residual_abi(
+    case: dict[str, Any],
+    exp_prefix: tuple[int, int],
+    exp_blocks: tuple[int, int, int],
+    exp_valid: int,
+) -> None:
+    calls: list[dict[str, Any]] = []
+    torch_obj = _FakeTorch(
+        c_ascend_ns=types.SimpleNamespace(attn_res_fwd=_strict_attn_res_fwd_stub(calls))
+    )
+    ctx = _base_ctx(torch_obj)
+    step = ops.build_operator_enqueue(torch_obj, case, ctx)
+    out = step()
+    assert isinstance(out, tuple) and len(out) == 3
+    assert len(calls) == 1
+    rec = calls[0]
+    assert rec["prefix_shape"] == exp_prefix
+    assert rec["block_shape"] == exp_blocks
+    assert rec["proj_shape"] == (1, exp_prefix[1])
+    assert rec["norm_shape"] == (exp_prefix[1],)
+    assert rec["num_valid_blocks"] == exp_valid
+    assert rec["block_write_idx"] == -1
+    assert (rec["addend"] is not None) is bool(case.get("fuse_add"))
+    assert (rec["output_norm_weight"] is not None) is bool(case.get("with_output_norm"))
+    assert shape_evidence_problem(case["shape"], ctx["_actual_shape"]) is None
+
+
+def test_attn_res_prefix_explicit_block_write_idx_clamps_valid_and_avoids_aliasing() -> None:
+    calls: list[dict[str, Any]] = []
+    torch_obj = _FakeTorch(
+        c_ascend_ns=types.SimpleNamespace(attn_res_fwd=_strict_attn_res_fwd_stub(calls))
+    )
+    ctx = _base_ctx(torch_obj)
+    case = {
+        "builder": "attn_res_prefix",
+        "dtype": "bf16",
+        "shape": {"tokens": 8, "width": 512, "blocks": 4, "num_valid_blocks": 4},
+        "block_write_idx": 2,
+    }
+    ops.build_operator_enqueue(torch_obj, case, ctx)()
+    assert calls[0]["block_write_idx"] == 2
+    assert calls[0]["num_valid_blocks"] == 2
+
+
+# ---------------------------------------------------------------------------
+# Bug 2: hc_pre / hc_post / hc_combine_norm / engram_ngram_hash
+# ---------------------------------------------------------------------------
+
+
+def _strict_npu_hc_pre_v2_stub(calls: list[dict[str, Any]]):
+    def npu_hc_pre_v2(
+        x: _FakeTensor,
+        hc_fn: _FakeTensor,
+        hc_scale: _FakeTensor,
+        hc_base: _FakeTensor,
+        hc_mult: int,
+        hc_sinkhorn_iters: int,
+        norm_eps: float,
+        hc_eps: float,
+    ) -> tuple[_FakeTensor, _FakeTensor, _FakeTensor]:
+        assert x.dim() == 3 and x.dtype == "bfloat16"
+        t, mult, d = x.shape
+        assert mult == hc_mult == 4
+        assert hc_fn.shape == (24, 4 * d) and hc_fn.dtype == "float32"
+        assert hc_scale.shape == (3,) and hc_scale.dtype == "float32"
+        assert hc_base.shape == (24,) and hc_base.dtype == "float32"
+        assert hc_sinkhorn_iters >= 1 and norm_eps > 0.0 and hc_eps > 0.0
+        calls.append({"fn": "npu_hc_pre_v2", "x_shape": x.shape, "hc_fn_shape": hc_fn.shape})
+        return (
+            _FakeTensor((t, d), dtype="bfloat16"),
+            _FakeTensor((t, mult), dtype="float32"),
+            _FakeTensor((t, mult, mult), dtype="float32"),
+        )
+
+    return npu_hc_pre_v2
+
+
+def _strict_npu_hc_pre_v3_stub(calls: list[dict[str, Any]]):
+    def npu_hc_pre_v3(
+        x: _FakeTensor,
+        hc_fn: _FakeTensor,
+        hc_scale: _FakeTensor,
+        hc_base: _FakeTensor,
+        pre_mix: Any = None,
+        *,
+        hc_mult: int = 4,
+        hc_sinkhorn_iters: int = 20,
+        norm_eps: float = 1e-6,
+        hc_eps: float = 1e-6,
+    ) -> tuple[_FakeTensor, _FakeTensor, _FakeTensor, _FakeTensor]:
+        assert x.dim() == 3 and x.dtype == "bfloat16"
+        t, mult, d = x.shape
+        assert mult == hc_mult == 4 and pre_mix is None
+        assert hc_fn.shape == (24, 4 * d) and hc_fn.dtype == "float32"
+        assert hc_scale.shape == (3,) and hc_base.shape == (24,)
+        assert hc_sinkhorn_iters >= 1 and norm_eps > 0.0 and hc_eps > 0.0
+        calls.append({"fn": "npu_hc_pre_v3", "x_shape": x.shape})
+        return (
+            _FakeTensor((t, d), dtype="bfloat16"),
+            _FakeTensor((t, mult), dtype="float32"),
+            _FakeTensor((t, mult, mult), dtype="float32"),
+            _FakeTensor((t, mult), dtype="float32"),
+        )
+
+    return npu_hc_pre_v3
+
+
+def _strict_npu_hc_post_stub(calls: list[dict[str, Any]]):
+    def npu_hc_post(
+        x: _FakeTensor,
+        residual: _FakeTensor,
+        post: _FakeTensor,
+        comb: _FakeTensor,
+    ) -> _FakeTensor:
+        assert x.dim() == 3 and residual.dim() == 4
+        assert x.dtype in {"bfloat16", "float16", "float32"}
+        assert residual.dtype == x.dtype
+        b, t, d = x.shape
+        rb, rt, s, rd = residual.shape
+        assert (rb, rt, rd) == (b, t, d)
+        assert post.shape == (b, t, s) and post.dtype == "float32"
+        assert comb.shape == (b, t, s, s) and comb.dtype == "float32"
+        calls.append({"fn": "npu_hc_post", "x_shape": x.shape, "res_shape": residual.shape, "dtype": x.dtype})
+        return residual
+
+    return npu_hc_post
+
+
+def test_hc_pre_v2_v3_and_override_never_subscript_or_fallback_to_2arg() -> None:
+    calls: list[dict[str, Any]] = []
+    # Plain Python functions are NOT subscriptable; any op[...] triggers TypeError.
+    torch_obj = _FakeTorch(
+        c_ascend_ns=types.SimpleNamespace(
+            npu_hc_pre_v2=_strict_npu_hc_pre_v2_stub(calls),
+            npu_hc_pre_v3=_strict_npu_hc_pre_v3_stub(calls),
+        )
+    )
+    # DeepSeek-V4.1 flattened shape (28672, 1) MUST factor to (1, 4, 7168) not (7, 4, 1024)!
+    case_v2 = {"builder": "hc_pre", "dtype": "bf16", "shape": {"tokens": 28672, "width": 1}}
+    ctx_v2 = _base_ctx(torch_obj)
+    out_v2 = ops.build_operator_enqueue(torch_obj, case_v2, ctx_v2)()
+    assert isinstance(out_v2, tuple) and len(out_v2) == 3
+    assert calls[-1] == {"fn": "npu_hc_pre_v2", "x_shape": (1, 4, 7168), "hc_fn_shape": (24, 28672)}
+    assert shape_evidence_problem(case_v2["shape"], ctx_v2["_actual_shape"]) is None
+
+    # Explicit v3 dispatch when both v2 and v3 exist.
+    case_v3 = {"builder": "hc_pre", "op": "npu_hc_pre_v3", "dtype": "bf16", "shape": {"tokens": 8, "width": 6144}}
+    out_v3 = ops.build_operator_enqueue(torch_obj, case_v3, _base_ctx(torch_obj))()
+    assert isinstance(out_v3, tuple) and len(out_v3) == 4
+    assert calls[-1] == {"fn": "npu_hc_pre_v3", "x_shape": (8, 4, 6144)}
+
+    # Custom op_overrides["hc_pre"] plain function still receives the full 8-arg v2 ABI (not 2-arg).
+    override_calls: list[dict[str, Any]] = []
+    ov_ctx = _base_ctx(torch_obj)
+    ov_ctx["op_overrides"] = {"hc_pre": _strict_npu_hc_pre_v2_stub(override_calls)}
+    ops.build_operator_enqueue(torch_obj, {"builder": "hc_pre", "dtype": None, "shape": {"tokens": 4, "width": 128}}, ov_ctx)()
+    assert len(override_calls) == 1 and override_calls[0]["x_shape"] == (4, 4, 128)
+
+
+def test_hc_post_strict_4arg_abi_and_non_float_dtype_coercion() -> None:
+    calls: list[dict[str, Any]] = []
+    torch_obj = _FakeTorch(
+        c_ascend_ns=types.SimpleNamespace(npu_hc_post=_strict_npu_hc_post_stub(calls))
+    )
+    for case, exp_x, exp_res, exp_dt in (
+        (
+            {"builder": "hc_post", "dtype": "bf16", "shape": {"tokens": 28672, "width": 1, "streams": 4}},
+            (1, 1, 7168),
+            (1, 1, 4, 7168),
+            "bfloat16",
+        ),
+        (
+            {"builder": "hc_post", "dtype": "int8", "shape": {"tokens": 16, "width": 256, "streams": 4}},
+            (1, 16, 256),
+            (1, 16, 4, 256),
+            "bfloat16",
+        ),
+        (
+            {"builder": "hc_post", "dtype": "fp32", "shape": {"tokens": 8, "width": 128, "streams": 2}},
+            (1, 8, 128),
+            (1, 8, 2, 128),
+            "float32",
+        ),
+    ):
+        ctx = _base_ctx(torch_obj)
+        out = ops.build_operator_enqueue(torch_obj, case, ctx)()
+        assert isinstance(out, _FakeTensor)
+        assert calls[-1] == {"fn": "npu_hc_post", "x_shape": exp_x, "res_shape": exp_res, "dtype": exp_dt}
+        assert shape_evidence_problem(case["shape"], ctx["_actual_shape"]) is None
+
+
+def test_hc_combine_norm_6arg_abi_and_raw_triton_kernel_refusal() -> None:
+    triton_state = {"inited": False}
+
+    def init_props() -> None:
+        triton_state["inited"] = True
+
+    calls: list[tuple[Any, ...]] = []
+
+    def hc_combine_norm(
+        residual: _FakeTensor,
+        block_output: _FakeTensor,
+        injection_logits: Any,
+        norm_weight: _FakeTensor,
+        eps: float,
+        hc_count: int,
+    ) -> tuple[_FakeTensor, _FakeTensor]:
+        assert triton_state["inited"], "Device properties not initialized. Please call init_device_properties_triton() first."
+        assert injection_logits is None
+        assert residual.shape[0] == block_output.shape[0]
+        assert residual.shape[1] == block_output.shape[1] * hc_count
+        assert norm_weight.shape == (block_output.shape[1],)
+        assert eps > 0.0
+        calls.append((residual.shape, block_output.shape, hc_count))
+        return residual, block_output
+
+    torch_obj = _FakeTorch()
+    ctx = _base_ctx(
+        torch_obj,
+        extra_modules={
+            "vllm_ascend.ops.triton.triton_utils": types.SimpleNamespace(
+                init_device_properties_triton=init_props
+            ),
+            "vllm_ascend.ops.triton.qwen4_exp.hc": types.SimpleNamespace(
+                hc_combine_norm=hc_combine_norm
+            ),
+        },
+    )
+    case = {"builder": "hc_combine_norm", "dtype": "bf16", "shape": {"tokens": 16, "width": 2048, "streams": 4}}
+    ops.build_operator_enqueue(torch_obj, case, ctx)()
+    assert calls == [((16, 2048), (16, 512), 4)]
+    assert shape_evidence_problem(case["shape"], ctx["_actual_shape"]) is None
+
+    # Raw _hc_combine_norm_kernel must raise BenchUnmodeledOperatorError instead of crashing.
+    bad_ctx = _base_ctx(
+        torch_obj,
+        extra_modules={
+            "vllm_ascend.ops.triton.triton_utils": types.SimpleNamespace(
+                init_device_properties_triton=init_props
+            ),
+            "vllm_ascend.ops.triton.qwen4_exp.hc": types.SimpleNamespace(
+                _hc_combine_norm_kernel=lambda *a, **k: None
+            ),
+        },
+    )
+    with pytest.raises(BenchUnmodeledOperatorError) as exc_info:
+        ops.build_operator_enqueue(torch_obj, case, bad_ctx)
+    assert exc_info.value.payload["reason"] == "triton_jit_kernel_wrapper_required"
+
+
+def test_engram_ngram_hash_rejects_non_subscriptable_function_cleanly() -> None:
+    torch_obj = _FakeTorch()
+
+    def _plain_hash_ids_kernel(*_a: Any, **_k: Any) -> None:
+        return None
+
+    _plain_hash_ids_kernel.__name__ = "_hash_ids_kernel"
+    ctx = _base_ctx(
+        torch_obj,
+        extra_modules={
+            "vllm_ascend.ops.triton.engram_hash": types.SimpleNamespace(
+                _hash_ids_kernel=_plain_hash_ids_kernel
+            ),
+        },
+    )
+    case = {"builder": "engram_ngram_hash", "dtype": "fp32", "shape": {"tokens": 32, "width": 24}}
+    with pytest.raises(BenchUnmodeledOperatorError) as exc_info:
+        ops.build_operator_enqueue(torch_obj, case, ctx)
+    assert exc_info.value.payload["reason"] == "triton_jit_kernel_not_subscriptable"
+
+
+def test_require_kernel_lazy_bootstraps_vllm_ascend_custom_ops() -> None:
+    calls: list[dict[str, Any]] = []
+    c_ascend_ns = types.SimpleNamespace()
+    torch_obj = _FakeTorch(c_ascend_ns=c_ascend_ns)
+    booted = {"count": 0}
+
+    def bootstrap_custom_op_env() -> None:
+        booted["count"] += 1
+        c_ascend_ns.attn_res_fwd = _strict_attn_res_fwd_stub(calls)
+
+    ctx = _base_ctx(
+        torch_obj,
+        extra_modules={
+            "vllm_ascend.utils": types.SimpleNamespace(bootstrap_custom_op_env=bootstrap_custom_op_env),
+        },
+    )
+    case = {"builder": "attn_res_prefix", "dtype": "bf16", "shape": {"tokens": 4, "width": 256}}
+    ops.build_operator_enqueue(torch_obj, case, ctx)()
+    assert booted["count"] >= 1
+    assert len(calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# Bug 3: rotary_pos_emb / rotary_embedding & global Triton device-props init
+# ---------------------------------------------------------------------------
+
+
+def _make_stateful_triton_utils():
+    state = {"initialized": False, "init_calls": 0}
+
+    def init_device_properties_triton() -> None:
+        state["initialized"] = True
+        state["init_calls"] += 1
+
+    def get_vectorcore_num() -> int:
+        assert state["initialized"], (
+            "Device properties not initialized. Please call init_device_properties_triton() first."
+        )
+        return 48
+
+    mod = types.SimpleNamespace(
+        init_device_properties_triton=init_device_properties_triton,
+        get_vectorcore_num=get_vectorcore_num,
+    )
+    return state, mod
+
+
+def test_rotary_pos_emb_alias_and_all_four_rope_abis_init_triton_properties() -> None:
+    assert ops.resolve_builder({"op": "rotary_pos_emb"}) == "rotary_embedding"
+    assert ops.resolve_builder({"op": "npu_rotary_mul"}) == "rotary_embedding"
+
+    # 1) CANN npu_rotary_mul (3-arg)
+    state, triton_mod = _make_stateful_triton_utils()
+    seen: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+
+    def npu_rotary_mul(q: _FakeTensor, cos: _FakeTensor, sin: _FakeTensor) -> _FakeTensor:
+        seen.append(("npu_rotary_mul", (q.shape, cos.shape, sin.shape), {}))
+        return q
+
+    def npu_apply_rotary_pos_emb(
+        q: _FakeTensor, k: _FakeTensor, cos: _FakeTensor, sin: _FakeTensor
+    ) -> tuple[_FakeTensor, _FakeTensor]:
+        seen.append(("npu_apply_rotary_pos_emb", (q.shape, k.shape, cos.shape, sin.shape), {}))
+        return q, k
+
+    def npu_rotary_embedding(
+        positions: _FakeTensor,
+        q: _FakeTensor,
+        k: _FakeTensor,
+        cos_sin_cache: _FakeTensor,
+        head_size: int,
+        rotary_dim: int,
+        is_neox_style: bool,
+    ) -> tuple[_FakeTensor, _FakeTensor]:
+        assert triton_mod.get_vectorcore_num() == 48
+        seen.append(
+            (
+                "npu_rotary_embedding",
+                (positions.shape, q.shape, k.shape, cos_sin_cache.shape, head_size, rotary_dim, is_neox_style),
+                {},
+            )
+        )
+        return q, k
+
+    def rope_forward_triton(
+        q: _FakeTensor,
+        k: _FakeTensor,
+        *,
+        cos_sin_cache: _FakeTensor,
+        positions: _FakeTensor,
+        rope_dim: int,
+        is_neox_style: bool,
+    ) -> tuple[_FakeTensor, _FakeTensor]:
+        assert triton_mod.get_vectorcore_num() == 48
+        seen.append(
+            (
+                "rope_forward_triton",
+                (q.shape, k.shape, cos_sin_cache.shape, positions.shape),
+                {"rope_dim": rope_dim, "is_neox_style": is_neox_style},
+            )
+        )
+        return q, k
+
+    torch_obj = _FakeTorch(
+        npu_ns=types.SimpleNamespace(
+            synchronize=lambda: None,
+            npu_rotary_mul=npu_rotary_mul,
+            npu_apply_rotary_pos_emb=npu_apply_rotary_pos_emb,
+        ),
+        vllm_ns=types.SimpleNamespace(npu_rotary_embedding=npu_rotary_embedding),
+    )
+    extra_mods = {
+        "vllm_ascend.ops.triton.triton_utils": triton_mod,
+        "vllm_ascend.ops.triton.rope": types.SimpleNamespace(rope_forward_triton=rope_forward_triton),
+    }
+
+    shape = {"tokens": 16, "heads": 8, "kv_heads": 2, "head_dim": 128}
+    # Default rotary_pos_emb dispatches to CANN npu_rotary_mul (3-arg)
+    ctx1 = _base_ctx(torch_obj, extra_modules=extra_mods)
+    ops.build_operator_enqueue(torch_obj, {"op": "rotary_pos_emb", "dtype": "bf16", "shape": shape}, ctx1)()
+    assert seen[-1][0] == "npu_rotary_mul"
+    assert seen[-1][1] == ((1, 16, 8, 128), (1, 16, 1, 128), (1, 16, 1, 128))
+    assert shape_evidence_problem(shape, ctx1["_actual_shape"]) is None
+
+    # Explicit npu_apply_rotary_pos_emb dispatches 4-arg (q, k, cos, sin)
+    ops.build_operator_enqueue(
+        torch_obj, {"op": "npu_apply_rotary_pos_emb", "builder": "rotary_embedding", "dtype": "bf16", "shape": shape},
+        _base_ctx(torch_obj, extra_modules=extra_mods),
+    )()
+    assert seen[-1][0] == "npu_apply_rotary_pos_emb"
+    assert seen[-1][1] == ((1, 16, 8, 128), (1, 16, 2, 128), (1, 16, 1, 128), (1, 16, 1, 128))
+
+    # Triton-backed torch.ops.vllm.npu_rotary_embedding initializes Triton props BEFORE dispatch
+    state["initialized"] = False
+    ops.build_operator_enqueue(
+        torch_obj, {"op": "npu_rotary_embedding", "builder": "rotary_embedding", "dtype": "bf16", "shape": shape},
+        _base_ctx(torch_obj, extra_modules=extra_mods),
+    )()
+    assert state["initialized"] is True
+    assert seen[-1] == (
+        "npu_rotary_embedding",
+        ((16,), (16, 1024), (16, 256), (16, 128), 128, 128, True),
+        {},
+    )
+
+    # Triton-backed rope_forward_triton initializes Triton props BEFORE dispatch
+    state["initialized"] = False
+    ops.build_operator_enqueue(
+        torch_obj, {"op": "rope_forward_triton", "builder": "rotary_embedding", "dtype": "bf16", "shape": shape},
+        _base_ctx(torch_obj, extra_modules=extra_mods),
+    )()
+    assert state["initialized"] is True
+    assert seen[-1] == (
+        "rope_forward_triton",
+        ((16, 8, 128), (16, 2, 128), (16, 128), (16,)),
+        {"rope_dim": 128, "is_neox_style": True},
+    )
+
+
+def test_triton_backed_builders_init_device_properties_before_kernel_dispatch() -> None:
+    state, triton_mod = _make_stateful_triton_utils()
+    seen: list[str] = []
+
+    def split_qkv_rmsnorm_rope_impl(*args: Any) -> Any:
+        assert triton_mod.get_vectorcore_num() == 48
+        seen.append("split_qkv_rmsnorm_rope_impl")
+        return args[0]
+
+    def fused_gdn_gating_patch(*args: Any) -> Any:
+        assert triton_mod.get_vectorcore_num() == 48
+        seen.append("fused_gdn_gating_patch")
+        return args[1]
+
+    def muls_add(x: _FakeTensor, y: _FakeTensor, scale: float) -> _FakeTensor:
+        assert triton_mod.get_vectorcore_num() == 48
+        assert isinstance(scale, float)
+        assert x.shape == y.shape
+        seen.append("muls_add")
+        return x
+
+    def npu_muls_add(a: _FakeTensor, b: _FakeTensor, c: _FakeTensor) -> _FakeTensor:
+        assert a.shape == b.shape == c.shape
+        seen.append("npu_muls_add")
+        return a
+
+    torch_obj = _FakeTorch(vllm_ns=types.SimpleNamespace(muls_add=muls_add))
+    extra_mods = {
+        "vllm_ascend.ops.triton.triton_utils": triton_mod,
+        "vllm_ascend.ops.triton.linearnorm.split_qkv_rmsnorm_rope": types.SimpleNamespace(
+            split_qkv_rmsnorm_rope_impl=split_qkv_rmsnorm_rope_impl
+        ),
+        "vllm_ascend.ops.triton.fused_gdn_gating": types.SimpleNamespace(
+            fused_gdn_gating_patch=fused_gdn_gating_patch
+        ),
+        "vllm_ascend.ops.triton.muls_add": types.SimpleNamespace(muls_add_triton=muls_add),
+    }
+
+    for case in (
+        {"builder": "split_qkv_rmsnorm_rope", "dtype": "bf16", "shape": {"tokens": 16, "width": 768}},
+        {"builder": "fused_gdn_gating", "dtype": "bf16", "shape": {"tokens": 32, "width": 32}},
+        {"builder": "muls_add", "dtype": "bf16", "shape": {"tokens": 16, "width": 256}},
+    ):
+        state["initialized"] = False
+        ctx = _base_ctx(torch_obj, extra_modules=extra_mods)
+        ops.build_operator_enqueue(torch_obj, case, ctx)()
+        assert state["initialized"] is True, case
+        assert shape_evidence_problem(case["shape"], ctx["_actual_shape"]) is None
+    assert seen == ["split_qkv_rmsnorm_rope_impl", "fused_gdn_gating_patch", "muls_add"]
+
+    # Sibling npu_muls_add keeps 3-tensor call signature.
+    torch_npu_only = _FakeTorch(
+        npu_ns=types.SimpleNamespace(synchronize=lambda: None, npu_muls_add=npu_muls_add)
+    )
+    ops.build_operator_enqueue(
+        torch_npu_only,
+        {"builder": "muls_add", "dtype": "bf16", "shape": {"tokens": 8, "width": 64}},
+        _base_ctx(torch_npu_only),
+    )()
+    assert seen[-1] == "npu_muls_add"
+
+
+def test_build_admitted_context_inits_triton_on_live_npu_and_skips_cpu_smoke(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    class _FakeRuntime:
+        source = "fake_npu"
+
+        def __init__(self, _torch: Any, *, allow_cpu_smoke: bool = False) -> None:
+            self.allow_cpu_smoke = allow_cpu_smoke
+
+        def require_device_timing(self) -> None:
+            return None
+
+    class _FakeProtocol:
+        def __init__(self, runtime: Any) -> None:
+            self.runtime = runtime
+
+    monkeypatch.setattr(
+        "mindie_profiler.bench.timing_ring.bind_device",
+        lambda **_kw: {"device": "npu:0", "ordinal": 0},
+    )
+    monkeypatch.setattr(
+        "mindie_profiler.bench.timing_ring.ensure_vllm_ascend_custom_ops",
+        lambda _torch, _ctx: calls.append("custom_ops") or True,
+    )
+    monkeypatch.setattr(
+        "mindie_profiler.bench.timing_ring.ensure_triton_device_properties",
+        lambda _torch, _ctx: calls.append("triton_props") or True,
+    )
+    torch_obj = _FakeTorch()
+    # DEV-ZERO-CTX: allow_cpu_smoke=True must NOT trigger NPU custom-op or Triton init.
+    build_admitted_context(
+        _FakeRuntime,
+        _FakeProtocol,
+        torch=torch_obj,
+        free_bytes=8 * 1024 * 1024 * 1024,
+        lock=False,
+        allow_cpu_smoke=True,
+    )
+    assert calls == []
+
+    # Live NPU context admission initializes both custom ops and Triton device properties.
+    build_admitted_context(
+        _FakeRuntime,
+        _FakeProtocol,
+        torch=torch_obj,
+        free_bytes=8 * 1024 * 1024 * 1024,
+        lock=False,
+        allow_cpu_smoke=False,
+    )
+    assert calls == ["custom_ops", "triton_props"]
+    assert oc.ensure_triton_device_properties(torch_obj, {"allow_cpu_smoke": True}) is False

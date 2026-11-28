@@ -30,6 +30,7 @@ import importlib
 import json
 import math
 import sys
+import types
 from typing import Any, Callable, Mapping, Sequence
 
 from ..events import ProfilerUsageError
@@ -263,15 +264,138 @@ def require_npu_surface(
         )
 
 
+_TRITON_PROPS_READY = False
+_VLLM_ASCEND_CUSTOM_OPS_READY = False
+_TRITON_UTILS_MODULE = "vllm_ascend.ops.triton.triton_utils"
+_VLLM_ASCEND_UTILS_MODULE = "vllm_ascend.utils"
+_VLLM_ASCEND_C_MODULE = "vllm_ascend.vllm_ascend_C"
+
+
+def _is_live_torch_npu_runtime(torch: Any, context: Mapping[str, Any] | None) -> bool:
+    """True only when a real ``torch``/``torch_npu`` runtime (not CPU smoke/stub) is active."""
+    ctx = context or {}
+    if ctx.get("allow_cpu_smoke"):
+        return False
+    if not isinstance(torch, types.ModuleType):
+        return False
+    explicit_npu = ctx.get("torch_npu")
+    if isinstance(explicit_npu, types.ModuleType) or isinstance(getattr(torch, "npu", None), types.ModuleType):
+        return True
+    return isinstance(sys.modules.get("torch_npu"), types.ModuleType)
+
+
+def ensure_vllm_ascend_custom_ops(
+    torch: Any, context: Mapping[str, Any] | None = None
+) -> bool:
+    """Idempotently bootstrap ``vllm_ascend.vllm_ascend_C`` (``torch.ops._C_ascend``) on live NPU.
+
+    On Ascend A5, ``vllm_ascend.utils.enable_custom_op()`` is a no-op because
+    ``RUNTIME_CUSTOM_OPS`` is disabled; calling ``bootstrap_custom_op_env()`` and
+    importing ``vllm_ascend.vllm_ascend_C`` directly registers ``_C_ascend`` ops
+    (``attn_res_fwd``, ``npu_hc_pre_v2``, ``npu_hc_pre_v3``, ``npu_hc_post``) across
+    both A3 and A5 without importing anything on pure-CPU paths (``DEV-ZERO-CTX``).
+    """
+    global _VLLM_ASCEND_CUSTOM_OPS_READY
+    ctx = context or {}
+    modules = ctx.get("extra_modules")
+    if isinstance(modules, Mapping) and (
+        _VLLM_ASCEND_UTILS_MODULE in modules or _VLLM_ASCEND_C_MODULE in modules
+    ):
+        utils_mod = modules.get(_VLLM_ASCEND_UTILS_MODULE)
+        boot = getattr(utils_mod, "bootstrap_custom_op_env", None) if utils_mod is not None else None
+        if callable(boot):
+            boot()
+        return True
+    if _VLLM_ASCEND_CUSTOM_OPS_READY:
+        return True
+    if not _is_live_torch_npu_runtime(torch, ctx):
+        return False
+    try:
+        utils_mod = importlib.import_module(_VLLM_ASCEND_UTILS_MODULE)
+        boot = getattr(utils_mod, "bootstrap_custom_op_env", None)
+        if callable(boot):
+            boot()
+        try:
+            importlib.import_module(_VLLM_ASCEND_C_MODULE)
+        except ImportError as exc:
+            if "libcust_opapi.so" in str(exc) and callable(boot):
+                boot(include_vendor_lib=True)
+                importlib.import_module(_VLLM_ASCEND_C_MODULE)
+            else:
+                raise
+    except TimeoutError:
+        raise
+    except Exception:
+        return False
+    _VLLM_ASCEND_CUSTOM_OPS_READY = True
+    return True
+
+
+def ensure_triton_device_properties(
+    torch: Any, context: Mapping[str, Any] | None = None
+) -> bool:
+    """Idempotently call ``vllm_ascend.ops.triton.triton_utils.init_device_properties_triton()``.
+
+    Standalone ``mindie-profiler`` bench workers never instantiate ``NPUWorker``,
+    so Triton kernels relying on ``get_vectorcore_num()`` / ``get_aicore_num()`` /
+    ``get_ub_size_bytes()`` (e.g. RoPE, ``split_qkv_rmsnorm_rope``, ``fused_gdn_gating``,
+    ``muls_add``) otherwise fail with ``Device properties not initialized``.
+    """
+    global _TRITON_PROPS_READY
+    ctx = context or {}
+    modules = ctx.get("extra_modules")
+    if isinstance(modules, Mapping) and _TRITON_UTILS_MODULE in modules:
+        triton_utils = modules[_TRITON_UTILS_MODULE]
+        init_fn = getattr(triton_utils, "init_device_properties_triton", None)
+        if callable(init_fn):
+            init_fn()
+            return True
+        return False
+    if _TRITON_PROPS_READY:
+        return True
+    if not _is_live_torch_npu_runtime(torch, ctx):
+        return False
+    try:
+        triton_utils = importlib.import_module(_TRITON_UTILS_MODULE)
+        init_fn = getattr(triton_utils, "init_device_properties_triton", None)
+        if not callable(init_fn):
+            return False
+        init_fn()
+    except TimeoutError:
+        raise
+    except Exception:
+        return False
+    _TRITON_PROPS_READY = True
+    return True
+
+
+def _needs_triton_device_properties(op: Any, extra_modules: Sequence[str]) -> bool:
+    if any(
+        str(mod).startswith(("vllm_ascend.ops.triton", "vllm_ascend.models."))
+        for mod in extra_modules
+    ):
+        return True
+    mod_name = str(getattr(op, "__module__", "") or "")
+    if mod_name.startswith(("vllm_ascend.ops.triton", "vllm_ascend.ops.rotary_embedding", "triton")):
+        return True
+    qual = str(getattr(op, "_qualified_op_name", "") or "")
+    if qual.startswith("vllm::"):
+        return True
+    return False
+
+
 def _lazy_module(name: str, context: Mapping[str, Any] | None) -> Any:
     ctx = context or {}
     modules = ctx.get("extra_modules")
     if isinstance(modules, Mapping) and name in modules:
         return modules[name]
+    torch_obj = ctx.get("torch")
+    if torch_obj is not None and not isinstance(torch_obj, types.ModuleType):
+        return None
     cached = sys.modules.get(name)
     if cached is not None:
         return cached
-    if not has_npu_surface(ctx.get("torch"), ctx):
+    if not has_npu_surface(torch_obj, ctx):
         return None
     try:
         return importlib.import_module(name)
@@ -299,7 +423,11 @@ def resolve_op(
     npu_holders = (
         (explicit_npu, getattr(torch, "npu", None))
         if explicit_npu is not None
-        else (sys.modules.get("torch_npu"), getattr(torch, "npu", None))
+        else (
+            (sys.modules.get("torch_npu"), getattr(torch, "npu", None))
+            if isinstance(torch, types.ModuleType)
+            else (getattr(torch, "npu", None),)
+        )
     )
     for holder in npu_holders:
         candidate = getattr(holder, name, None) if holder is not None else None
@@ -324,14 +452,21 @@ def resolve_op(
 
 
 def resolved_kernel_name(
-    torch: Any, op: Any, candidates: Sequence[str], context: Mapping[str, Any]
+    torch: Any,
+    op: Any,
+    candidates: Sequence[str],
+    context: Mapping[str, Any],
+    *,
+    extra_modules: Sequence[str] = (),
 ) -> str:
     """Resolve the candidate alias that produced the kernel."""
     declared = str(getattr(op, "__name__", "") or "")
     if declared.startswith("npu_") or declared in candidates:
         return declared
     for name in candidates:
-        if resolve_op(torch, name, context=context, allow_torch_attr=False) is op:
+        if resolve_op(
+            torch, name, context=context, extra_modules=extra_modules, allow_torch_attr=False
+        ) is op:
             return name
     return declared
 
@@ -352,13 +487,22 @@ def require_kernel(
     for table_key in ("op_overrides", "extra_ops"):
         overrides = ctx.get(table_key)
         if isinstance(overrides, Mapping) and callable(overrides.get(builder)):
-            return overrides[builder]
-    for name in candidates:
-        op = resolve_op(
-            torch, name, context=context, extra_modules=extra_modules, allow_torch_attr=False
-        )
-        if callable(op):
+            op = overrides[builder]
+            if _needs_triton_device_properties(op, extra_modules):
+                ensure_triton_device_properties(torch, context)
             return op
+    for attempt in range(2):
+        for name in candidates:
+            op = resolve_op(
+                torch, name, context=context, extra_modules=extra_modules, allow_torch_attr=False
+            )
+            if callable(op):
+                if _needs_triton_device_properties(op, extra_modules):
+                    ensure_triton_device_properties(torch, context)
+                return op
+        if attempt == 0 and ensure_vllm_ascend_custom_ops(torch, context):
+            continue
+        break
     raise_unmodeled(
         case,
         builder=builder,
@@ -1177,6 +1321,7 @@ __all__ = [
     "UNMODELED_HINT_SCHEMA", "UnmodeledCapabilityError", "cast_weight_nz",
     "causal_attention_pairs", "charge_alloc_bytes", "cold_ring_slot_count", "device_of", "device_values",
     "dim_int", "dims_2d", "element_bytes",
+    "ensure_triton_device_properties", "ensure_vllm_ascend_custom_ops",
     "has_npu_surface", "materialize_contiguous_zero_offset", "ones", "raise_unmodeled", "randn",
     "record_actual_shape", "require_kernel",
     "require_npu_surface", "resolve_case_dtype", "resolve_indexer_head_dims",
