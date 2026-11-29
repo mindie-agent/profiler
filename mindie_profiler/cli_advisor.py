@@ -63,6 +63,21 @@ def _catalog_facts() -> dict[str, Any]:
         return {"present": False, "operator_count": 0, "builder_count": 0, "error": type(exc).__name__}
 
 
+def _has_submodule(search_locations: Any, fullname: str) -> bool:
+    if sys.modules.get(fullname) is not None:
+        return True
+    if not search_locations:
+        return False
+    import importlib.machinery
+
+    try:
+        return importlib.machinery.PathFinder.find_spec(fullname, list(search_locations)) is not None
+    except TimeoutError:
+        raise
+    except (ImportError, OSError, ValueError):
+        return False
+
+
 def _sim_facts() -> dict[str, Any]:
     import importlib.util
 
@@ -86,12 +101,13 @@ def _sim_facts() -> dict[str, Any]:
         raise
     except Exception:
         ver = None
+    locs = spec.submodule_search_locations
     return {
         "installed": True,
         "optional": True,
         "version": ver,
-        "structure_api_ready": importlib.util.find_spec("mindie_sim.structure") is not None,
-        "cohort_comparison_ready": importlib.util.find_spec("mindie_sim.cohort_accuracy") is not None,
+        "structure_api_ready": _has_submodule(locs, "mindie_sim.structure"),
+        "cohort_comparison_ready": _has_submodule(locs, "mindie_sim.cohort_accuracy"),
     }
 
 

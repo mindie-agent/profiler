@@ -81,6 +81,9 @@ def test_catalog_schema_and_counts():
     assert set(summary["padding_modes"]) == {
         "masked_varlen", "grouped_prefix", "full_padded_tensor"}
     assert len(operator_names()) == 53
+    op_abi_ids = {name: catalog_entry(name)["abi_id"] for name in operator_names()}
+    assert len(set(op_abi_ids.values())) == 53
+    assert len({op_abi_ids["HcPre"], op_abi_ids["HcPost"], op_abi_ids["AttnResFwd"]}) == 3
 
 def test_exact_versioned_lookup_and_alias():
     match = catalog_operator("aclnnGroupedMatmulV4", cann_version="9.0")

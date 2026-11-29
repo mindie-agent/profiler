@@ -355,3 +355,126 @@ def test_repro_op_abi_id_lookup_and_repro_recipe_resolution(capsys):
         repro_op.generate_single_op_reproducer(
             {**raw_by_abi, "op_type": "aclnnApplyRotaryPosEmbV2", "abi_id": "sha256:deadbeef"}
         )
+
+
+def test_rc4_unique_abi_ids_and_duplicate_rejection(tmp_path):
+    doc = registry.load_catalog()
+    hc_ids = {}
+    for op_name in ("HcPre", "HcPost", "AttnResFwd"):
+        abi_id = doc["operators"][op_name]["abi_id"]
+        hc_ids[op_name] = abi_id
+        resolved = registry.lookup_by_abi_id(abi_id)
+        assert resolved is not None
+        assert resolved["kind"] == "operator"
+        assert resolved["name"] == op_name
+    assert len(set(hc_ids.values())) == 3
+
+    # All 180 operator + builder abi_ids are globally unique
+    all_ids = [e["abi_id"].lower() for e in doc["operators"].values()] + [
+        e["abi_id"].lower() for e in doc["builders"].values()
+    ]
+    assert len(all_ids) == 180
+    assert len(set(all_ids)) == 180
+
+    # Duplicate abi_id in a registry file fails closed in both load_catalog and lookup_by_abi_id
+    dup_doc = json.loads(REGISTRY_FILE.read_text(encoding="utf-8"))
+    dup_doc["operators"]["HcPost"]["abi_id"] = dup_doc["operators"]["HcPre"]["abi_id"]
+    dup_doc["builders"]["hc_post"]["catalog_abi_id"] = dup_doc["operators"]["HcPre"]["abi_id"]
+    dup_path = tmp_path / "dup_registry.json"
+    dup_path.write_text(json.dumps(dup_doc), encoding="utf-8")
+    with pytest.raises(ProfilerUsageError, match="duplicate abi_id"):
+        registry.load_catalog(dup_path)
+    with pytest.raises(ProfilerUsageError, match="duplicate abi_id"):
+        registry.lookup_by_abi_id(dup_doc["operators"]["HcPre"]["abi_id"], path=dup_path)
+
+    # Duplicate across operator and builder also fails closed
+    cross_doc = json.loads(REGISTRY_FILE.read_text(encoding="utf-8"))
+    cross_doc["builders"]["rms_norm"]["abi_id"] = cross_doc["operators"]["aclnnRmsNorm"]["abi_id"]
+    cross_path = tmp_path / "cross_dup_registry.json"
+    cross_path.write_text(json.dumps(cross_doc), encoding="utf-8")
+    with pytest.raises(ProfilerUsageError, match="duplicate abi_id"):
+        registry.load_catalog(cross_path)
+
+
+def test_rc4_cann_version_gating_repro_commands_and_ssot_dispatch(capsys, tmp_path):
+    import ast
+    import shlex
+
+    # (b) resolve_repro_recipe and repro-op --abi-id enforce cann_version gating matching inspect-op-abi
+    fa_abi = registry.catalog_entry("aclnnFlashAttentionVarLenScore")["abi_id"]
+    assert profiler_main(["inspect-op-abi", "--op", "aclnnFlashAttentionVarLenScore", "--version", "9.0"]) == 2
+    capsys.readouterr()
+    assert profiler_main(["repro-op", "--abi-id", fa_abi, "--version", "9.0", "--dry-run"]) == 2
+    assert "not declared for CANN 9.0" in capsys.readouterr().err
+    assert profiler_main(["repro-op", "--abi-id", fa_abi, "--version", "8.0", "--dry-run"]) == 0
+    capsys.readouterr()
+
+    # Builder linked to CANN 9.2-only operator also gates on --version
+    assert profiler_main(["repro-op", "--abi-id", "builder.mc2_dispatch_v3", "--version", "9.0", "--dry-run"]) == 2
+    capsys.readouterr()
+    assert profiler_main(["repro-op", "--abi-id", "builder.mc2_dispatch_v3", "--version", "9.2", "--dry-run"]) == 0
+    capsys.readouterr()
+
+    # Synthetic CANN 9.3-only operator fails on --version 9.0 and succeeds on --version 9.3
+    custom_doc = json.loads(REGISTRY_FILE.read_text(encoding="utf-8"))
+    custom_doc["operators"]["aclnnMatmul"]["cann_versions"] = ["9.3"]
+    custom_path = tmp_path / "cann93_only.json"
+    custom_path.write_text(json.dumps(custom_doc), encoding="utf-8")
+    mm_abi = custom_doc["operators"]["aclnnMatmul"]["abi_id"]
+    with pytest.raises(ProfilerUsageError, match="not declared for CANN 9.0"):
+        registry.resolve_repro_recipe(mm_abi, cann_version="9.0", path=custom_path)
+    ok_93 = registry.resolve_repro_recipe(mm_abi, cann_version="9.3", path=custom_path)
+    assert ok_93 is not None and ok_93["name"] == "aclnnMatmul"
+
+    # (c) All 127 builder repro_recipe.command strings use --abi-id and execute with --dry-run -> exit 0
+    doc = registry.load_catalog()
+    for b_id, b_entry in sorted(doc["builders"].items()):
+        cmd = b_entry["repro_recipe"]["command"]
+        assert f"--abi-id builder.{b_id}" in cmd, (b_id, cmd)
+        assert "--row " not in cmd, (b_id, cmd)
+        argv = shlex.split(cmd)[1:] + ["--dry-run"]
+        assert profiler_main(argv) == 0, (b_id, cmd)
+        out = json.loads(capsys.readouterr().out)
+        assert out["abi_id"] == f"builder.{b_id}"
+
+    # (d) Rule #0 SSOT: duplicate override tables deleted, zero placeholder upstream_abis, 100% strict dispatch parity
+    for deleted_attr in ("_default_spec", "_NON_CANN_BACKEND_OVERRIDES", "_BUILDER_CANDIDATE_OVERRIDES"):
+        assert not hasattr(bench_operators, deleted_attr), deleted_attr
+    exported_by_id = bench_operators.export_builder_catalog()["builders_by_id"]
+    for b_id, item in exported_by_id.items():
+        assert not item["upstream_abi"].startswith(("aclnn_", "hccl_")), (b_id, item["upstream_abi"])
+    ops_tree = ast.parse((PKG_ROOT / "bench" / "operators.py").read_text(encoding="utf-8"))
+    checked_branches = 0
+    for node in ast.walk(ops_tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "resolve_builder_strict":
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Return) and sub.value is not None:
+                    tuples = []
+                    if isinstance(sub.value, ast.Tuple) and len(sub.value.elts) == 2:
+                        tuples.append(sub.value)
+                    elif isinstance(sub.value, ast.IfExp):
+                        for branch in (sub.value.body, sub.value.orelse):
+                            if isinstance(branch, ast.Tuple) and len(branch.elts) == 2:
+                                tuples.append(branch)
+                    for tup in tuples:
+                        b_node, a_node = tup.elts
+                        if isinstance(b_node, ast.Constant) and isinstance(a_node, ast.Constant):
+                            checked_branches += 1
+                            assert exported_by_id[b_node.value]["upstream_abi"] == a_node.value, (
+                                b_node.value, exported_by_id[b_node.value]["upstream_abi"], a_node.value,
+                            )
+    assert checked_branches >= 100
+
+
+def test_rc15_zero_width_span_returns_empty_and_nonempty_rounds_whole_record(capsys):
+    for expr, expected_span in (("0:0", [0, 0]), ("50:50", [50, 50])):
+        assert profiler_main(["inspect-op-abi", "--span", expr]) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["span"] == expected_span
+        assert payload["items"] == []
+        assert payload["receipt"]["within_budget"] is True
+
+    assert profiler_main(["inspect-op-abi", "--span", "0:10"]) == 0
+    nonempty = json.loads(capsys.readouterr().out)
+    assert nonempty["span"][0] == 0 and nonempty["span"][1] > 10
+    assert len(nonempty["items"]) == 1

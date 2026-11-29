@@ -210,7 +210,13 @@ def _registry_tables(path_str: str, mtime_ns: int, size: int) -> dict[str, Any]:
             continue
         abi_val = _text(entry.get("abi_id"))
         if abi_val:
-            abi_map[abi_val.lower()] = ("operator", str(name))
+            abi_key = abi_val.lower()
+            if abi_key in abi_map:
+                prev_kind, prev_name = abi_map[abi_key]
+                raise ProfilerUsageError(
+                    f"duplicate abi_id {abi_val!r}: operator:{name} collides with {prev_kind}:{prev_name}"
+                )
+            abi_map[abi_key] = ("operator", str(name))
         ndjson_rows.append({
             "op": str(name),
             "family": str(entry.get("family") or ""),
@@ -222,7 +228,13 @@ def _registry_tables(path_str: str, mtime_ns: int, size: int) -> dict[str, Any]:
             continue
         abi_val = _text(entry.get("abi_id"))
         if abi_val:
-            abi_map[abi_val.lower()] = ("builder", str(b_id))
+            abi_key = abi_val.lower()
+            if abi_key in abi_map:
+                prev_kind, prev_name = abi_map[abi_key]
+                raise ProfilerUsageError(
+                    f"duplicate abi_id {abi_val!r}: builder:{b_id} collides with {prev_kind}:{prev_name}"
+                )
+            abi_map[abi_key] = ("builder", str(b_id))
         ndjson_rows.append({
             "op": str(b_id),
             "family": str(entry.get("family") or ""),
@@ -275,6 +287,10 @@ def _builder(index: Mapping[str, Any], builder_id: str) -> dict[str, Any]:
 
 
 def _validate_entry(name: str, entry: Mapping[str, Any], versions: set[str]) -> None:
+    if not isinstance(entry, dict):
+        raise ProfilerUsageError(f"{name}: operator entry must be an object")
+    if not isinstance(entry.get("abi_id"), str) or not str(entry["abi_id"]).strip():
+        raise ProfilerUsageError(f"{name}: missing non-empty abi_id")
     padding = entry.get("padding_semantics")
     if not isinstance(padding, dict) or padding.get("mode") not in PADDING_MODES:
         raise ProfilerUsageError(f"{name}: invalid padding_semantics")
@@ -302,6 +318,29 @@ def _validate_builder(name: str, entry: Mapping[str, Any], operators: Mapping[st
     linked = entry.get("catalog_operator")
     if linked is not None and linked not in operators:
         raise ProfilerUsageError(f"builder {name}: linked catalog_operator {linked!r} missing")
+    linked_abi = entry.get("catalog_abi_id")
+    if linked is not None and linked_abi is not None and linked_abi != operators[linked].get("abi_id"):
+        raise ProfilerUsageError(
+            f"builder {name}: catalog_abi_id {linked_abi!r} disagrees with {linked!r}"
+        )
+
+
+def _assert_unique_abi_ids(
+    operators: Mapping[str, Any], builders: Mapping[str, Any]
+) -> None:
+    seen: dict[str, str] = {}
+    for kind, section in (("operator", operators), ("builder", builders)):
+        for name, entry in section.items():
+            abi_val = _text(entry.get("abi_id")) if isinstance(entry, Mapping) else ""
+            if not abi_val:
+                raise ProfilerUsageError(f"{kind} {name}: missing non-empty abi_id")
+            abi_key = abi_val.lower()
+            owner = f"{kind}:{name}"
+            if abi_key in seen:
+                raise ProfilerUsageError(
+                    f"duplicate abi_id {abi_val!r}: {owner} collides with {seen[abi_key]}"
+                )
+            seen[abi_key] = owner
 
 
 def load_catalog(path: str | Path | None = None) -> dict[str, Any]:
@@ -320,6 +359,7 @@ def load_catalog(path: str | Path | None = None) -> dict[str, Any]:
         raise ProfilerUsageError("registry needs cann_versions[], operators{}, and builders{}")
     for name, entry in operators.items():
         _validate_entry(str(name), entry, versions)
+    _assert_unique_abi_ids(operators, builders)
     for b_id, entry in builders.items():
         _validate_builder(str(b_id), entry, operators)
     if len(operators) != len(index["spans"]):
@@ -544,6 +584,25 @@ def _repro_recipe_payload(
     }
 
 
+def _require_supported_cann_version(
+    op_name: str,
+    *,
+    cann_version: str | None,
+    path: str | Path | None = None,
+    context_label: str | None = None,
+) -> dict[str, Any] | None:
+    match = catalog_operator(op_name, cann_version=cann_version, path=path)
+    if match is None:
+        return None
+    if cann_version is not None and not match["version_supported"]:
+        label = context_label or match["name"]
+        raise ProfilerUsageError(
+            f"{label} is not declared for CANN {cann_version}; "
+            f"declared: {', '.join(match['versions']) or 'none'}"
+        )
+    return match
+
+
 def resolve_repro_recipe(
     selector: str,
     *,
@@ -556,10 +615,23 @@ def resolve_repro_recipe(
         return None
     by_abi = lookup_by_abi_id(raw, path=path)
     if by_abi is not None:
+        if by_abi["kind"] == "operator":
+            _require_supported_cann_version(
+                by_abi["name"], cann_version=cann_version, path=path
+            )
+        elif by_abi.get("linked_operator"):
+            _require_supported_cann_version(
+                str(by_abi["linked_operator"]),
+                cann_version=cann_version,
+                path=path,
+                context_label=f"{by_abi['name']} ({by_abi['linked_operator']})",
+            )
         return _repro_recipe_payload(
             by_abi["kind"], by_abi["name"], by_abi["entry"], by_abi["linked_entry"]
         )
-    op_match = catalog_operator(raw, cann_version=cann_version, path=path)
+    op_match = _require_supported_cann_version(
+        raw, cann_version=cann_version, path=path
+    )
     if op_match is not None:
         return _repro_recipe_payload("operator", op_match["name"], op_match["entry"])
     index = _index(path)
@@ -568,6 +640,13 @@ def resolve_repro_recipe(
         return None
     entry = _builder(index, b_name)
     linked_op = entry.get("catalog_operator")
+    if linked_op:
+        _require_supported_cann_version(
+            str(linked_op),
+            cann_version=cann_version,
+            path=path,
+            context_label=f"{b_name} ({linked_op})",
+        )
     linked_entry = _entry(index, linked_op) if linked_op and linked_op in index["spans"] else None
     return _repro_recipe_payload("builder", b_name, entry, linked_entry)
 
@@ -870,6 +949,17 @@ def inspect_op_abi(op_name: str | None = None, *,
     if b_name is None:
         raise ProfilerUsageError(f"operator not catalogued: {op_name!r}")
     entry = _builder(index, b_name)
+    linked_op = entry.get("catalog_operator")
+    linked_match = (
+        _require_supported_cann_version(
+            str(linked_op),
+            cann_version=cann_version,
+            path=path,
+            context_label=f"{b_name} ({linked_op})",
+        )
+        if linked_op
+        else None
+    )
     payload = {
         "schema": CARD_SCHEMA,
         "card": _builder_card(b_name, entry, index),
@@ -877,7 +967,11 @@ def inspect_op_abi(op_name: str | None = None, *,
             "match": "builder",
             "source_sha256": [],
             "requested_version": cann_version,
-            "version_supported": cann_version is None,
+            "version_supported": (
+                True
+                if cann_version is None
+                else bool(linked_match is not None and linked_match["version_supported"])
+            ),
         },
         "artifact": _catalog_reference(index, b_name),
     }

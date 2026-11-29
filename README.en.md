@@ -283,7 +283,7 @@ Use the main CLI for zero-tensor-I/O weight inspection, single-shot 0-retry onli
 
 ```bash
 # 1. Inspect .safetensors headers (8-byte length + JSON only; zero tensor I/O) and run P0-P4 attribution
-mindie-profiler memory weights --path /srv/models/qwen2.5-72b
+mindie-profiler memory weights /srv/models/qwen2.5-72b
 mindie-profiler memory attribute --manifest /tmp/memory-manifest.json
 
 # 2. Single-shot 0-retry 3-state online HTTP capture control (completed=0, failed=1, post-dispatch unknown=11)

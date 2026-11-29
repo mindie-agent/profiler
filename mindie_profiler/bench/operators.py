@@ -60,7 +60,6 @@ HARDWARE_USABLE_ABI_BACKENDS: tuple[str, ...] = (
 )
 _ALL_ARCHS = ("A2", "A3", "A5")
 _BASE_DTYPES = ("bf16", "fp16", "int8", "w4a8")
-_A5_QUANT_DTYPES = (*_BASE_DTYPES, "fp8_e4m3", "fp8_e5m2", "mxfp8", "mxfp4", "hif8")
 
 
 @dataclass(frozen=True, slots=True)
@@ -315,11 +314,11 @@ def resolve_builder_strict(
     if fam == "attention_merge":
         return ("dcp_lse_attention_merge", "aclnnRingAttentionUpdate")
     if fam == "dcp_query_pack" or rec == "dcp_query_pack":
-        return ("dcp_query_pack", "dcp_query_pack_kernel")
+        return ("dcp_query_pack", "aclnnDcpQueryPack")
     if fam == "dcp_output_pack" or rec == "dcp_output_pack":
-        return ("dcp_output_pack", "dcp_output_pack_kernel")
+        return ("dcp_output_pack", "aclnnDcpOutputPack")
     if fam == "moe_ffn":
-        return ("moe_ffn", "aclnnMegaMoe")
+        return ("moe_ffn", "aclnnGroupedMatmulV5")
     if fam == "attention":
         if rec == "aclnn_mixed_quant_sparse_flash_mla" or imp == "aclnnMixedQuantSparseFlashMla":
             return ("mixed_quant_sparse_mla", "aclnnMixedQuantSparseFlashMla")
@@ -383,7 +382,7 @@ def resolve_builder_strict(
         if rec == "route_pack":
             return ("moe_token_permute", "aclnnMoeTokenPermute")
         if rec == "router_weight_gather":
-            return ("strided_gather", "aclnnGatherElements")
+            return ("strided_gather", "aclnnIndexSelect")
         if rec == "route_unpack":
             if int(meta_map.get("mc2_mode") or 0) == _MEGAMOE_UNPERMUTE:
                 return ("megamoe_fused_mc2", "aclnnMegaMoe")
@@ -719,106 +718,28 @@ def build_operator_enqueue(
     return enqueue
 
 
-_NON_CANN_BACKEND_OVERRIDES: dict[str, tuple[str, str, tuple[str, ...]]] = {
-    "chunk_kda_fwd": ("triton", "aclnnChunkKdaFwd", ("vllm_ascend.ops.triton.kda", "fla_npu", "fla.ops.kda")),
-    "fused_recurrent_kda": ("triton", "aclnnRecurrentKda", ("vllm_ascend.ops.triton.kda", "fla_npu", "fla.ops.kda")),
-    "kda_chunk_products": ("triton", "aclnnChunkKdaFwdPrepare", ("fla.ops.kda.chunk_intra",)),
-    "kda_chunk_output": ("triton", "aclnnChunkKdaFwdFinalize", ("fla.ops.kda",)),
-    "kda_triangular_solve": ("triton", "solve_tril_16x16_kernel", ("fla.ops.utils.solve_tril",)),
-    "kda_wy_transform": ("triton", "recompute_w_u_fwd_kernel", ("fla.ops.kda.wy_fast",)),
-    "fused_gdn_gating": ("triton", "fused_gdn_gating_kernel", ("vllm_ascend.ops.triton.gdn", "fla.ops.gated_delta_rule")),
-    "rms_norm_gated": ("third_party_wheel", "_layer_norm_fwd_1pass_kernel_npu", ("fla.modules.layernorm_gated",)),
-    "l2_norm": ("third_party_wheel", "l2norm_fwd_kernel2", ("fla.modules.l2norm",)),
-    "split_qkv_rmsnorm_rope": ("vllm_ascend_csrc", "split_qkv_rmsnorm_mrope_kernel", ("vllm_ascend.ops",)),
-    "dcp_query_pack": ("vllm_ascend_csrc", "dcp_query_pack_kernel", ("vllm_ascend.ops.context_parallel",)),
-    "dcp_output_pack": ("vllm_ascend_csrc", "dcp_output_pack_kernel", ("vllm_ascend.ops.context_parallel",)),
-    "situ_activation": ("vllm_ascend_csrc", "aclnnSitu", ("vllm_ascend.ops.activation",)),
-    "dequant_situ_quant": ("vllm_ascend_csrc", "aclnnDequantSituQuant", ("vllm_ascend.ops.activation",)),
-    "hc_combine_norm": ("vllm_ascend_csrc", "_hc_combine_norm_kernel", ("vllm_ascend.ops",)),
-    "mhc_stream_mix": ("vllm_ascend_csrc", "mhc_hc_combine_kernel", ("vllm_ascend.ops",)),
-    "ssm_state_gather": ("vllm_ascend_csrc", "_gather_ssm_states_kernel", ("vllm_ascend.ops",)),
-    "ssm_state_scatter": ("vllm_ascend_csrc", "_scatter_ssm_states_kernel", ("vllm_ascend.ops",)),
-    "engram_ngram_hash": ("vllm_ascend_csrc", "engram_ngram_ids_kernel", ("vllm_ascend.ops",)),
-    "rejection_sampler": ("vllm_ascend_csrc", "rejection_sample_kernel", ("vllm_ascend.ops",)),
-    "categorical_sampler": ("vllm_ascend_csrc", "_categorical_sample_kernel", ("vllm_ascend.ops",)),
-    "muls_add": ("vllm_ascend_csrc", "muls_add_kernel", ("vllm_ascend.ops",)),
-}
-_MC2_HCCL_BUILDERS = frozenset({
-    "mc2_dispatch", "mc2_combine", "mc2_dispatch_v3", "mc2_combine_v3",
-    "megamoe_fused_mc2", "moe_ffn", "matmul_reduce_scatter", "all_gather_matmul",
-    "quantized_all_reduce", "p2p_send_recv", "send_recv", *COLLECTIVE_OPS, *COLLECTIVE_ALIASES.keys(),
-})
-_A5_QUANT_CAPABLE_BUILDERS = frozenset({
-    "matmul", "quant_matmul", "grouped_matmul", "grouped_matmul_swiglu_quant",
-    "absorbed_mla", "mixed_quant_sparse_mla", "lightning_indexer",
-    "fusion_attention", "fused_infer_attention", "dynamic_quant",
-    "rms_norm_quant", "add_rms_norm_quant", "swiglu_dynamic_quant",
-    "dequant_swiglu_quant", "dequant_situ_quant", "megamoe_fused_mc2", "moe_ffn",
-})
-_NON_ACLGRAPH_BUILDERS = frozenset({
-    "empty_event_pair", "empty_launch", "pinned_copy", "engram_uva_h2d",
-})
+def _load_builder_specs() -> dict[str, BuilderSpec]:
+    from ..op_api_registry import export_registry_builders
+
+    exported = export_registry_builders()
+    specs: dict[str, BuilderSpec] = {}
+    for name, entry in exported["builders_by_id"].items():
+        specs[name] = BuilderSpec(
+            builder_id=str(entry["builder_id"]),
+            backend_kind=str(entry["backend_kind"]),
+            upstream_abi=str(entry["upstream_abi"]),
+            candidates=tuple(str(item) for item in entry["candidates"]),
+            extra_modules=tuple(str(item) for item in entry["extra_modules"]),
+            supported_archs=tuple(str(item) for item in entry["supported_archs"]),
+            supported_dtypes=tuple(str(item) for item in entry["supported_dtypes"]),
+            supports_cold_ring=bool(entry["supports_cold_ring"]),
+            supports_aclgraph=bool(entry["supports_aclgraph"]),
+            fn=OPERATOR_BUILDERS.get(name),
+        )
+    return specs
 
 
-_BUILDER_CANDIDATE_OVERRIDES: dict[str, tuple[str, str, tuple[str, ...], tuple[str, ...]]] = {
-    "mixed_quant_sparse_mla": (
-        "cann_aclnn",
-        "aclnnMixedQuantSparseFlashMla",
-        ("npu_mixed_quant_sparse_flash_mla", "npu_sparse_flash_mla", "mixed_quant_sparse_mla"),
-        ("vllm_ascend.ops", "vllm_ascend.ops.attention", "cann_ops_transformer"),
-    ),
-    "dcp_query_pack": (
-        "vllm_ascend_csrc",
-        "aclnnDcpQueryPack",
-        ("npu_dcp_query_pack", "dcp_query_pack", "pack_dcp_query"),
-        ("vllm_ascend.ops", "vllm_ascend.ops.context_parallel"),
-    ),
-    "dcp_output_pack": (
-        "vllm_ascend_csrc",
-        "aclnnDcpOutputPack",
-        ("npu_dcp_output_pack", "dcp_output_pack", "pack_dcp_output"),
-        ("vllm_ascend.ops", "vllm_ascend.ops.context_parallel"),
-    ),
-    "moe_ffn": (
-        "cann_aclnn",
-        "aclnnGroupedMatmulV5",
-        ("npu_moe_ffn", "npu_fused_moe_ffn", "moe_ffn", "npu_grouped_matmul"),
-        (),
-    ),
-}
-
-
-def _default_spec(builder_id: str, fn: Callable[..., Callable[[], Any]] | None) -> BuilderSpec:
-    cands: tuple[str, ...] = (builder_id,)
-    if builder_id in _BUILDER_CANDIDATE_OVERRIDES:
-        backend, abi_sym, cands, mods = _BUILDER_CANDIDATE_OVERRIDES[builder_id]
-    elif builder_id in _NON_CANN_BACKEND_OVERRIDES:
-        backend, abi_sym, mods = _NON_CANN_BACKEND_OVERRIDES[builder_id]
-    elif builder_id in _MC2_HCCL_BUILDERS:
-        backend, abi_sym, mods = ("hccl_mc2", f"hccl_{builder_id}", ())
-    elif builder_id in {"tensor_copy", "tensor_fill", "tensor_pad", "dtype_cast", "strided_gather", "index_add", "vector_add", "vector_mul_gate"}:
-        backend, abi_sym, mods = ("torch_npu", f"aclnn_{builder_id}", ())
-    else:
-        backend, abi_sym, mods = ("cann_aclnn", f"aclnn_{builder_id}", ())
-    dtypes = _A5_QUANT_DTYPES if builder_id in _A5_QUANT_CAPABLE_BUILDERS else _BASE_DTYPES
-    return BuilderSpec(
-        builder_id=builder_id,
-        backend_kind=backend,
-        upstream_abi=abi_sym,
-        candidates=cands,
-        extra_modules=mods,
-        supported_archs=_ALL_ARCHS,
-        supported_dtypes=dtypes,
-        supports_cold_ring=(builder_id in RING_BUILDERS),
-        supports_aclgraph=(builder_id not in _NON_ACLGRAPH_BUILDERS),
-        fn=fn,
-    )
-
-
-BUILDER_SPECS: dict[str, BuilderSpec] = {
-    name: _default_spec(name, OPERATOR_BUILDERS.get(name))
-    for name in sorted(set(OPERATOR_BUILDERS) | set(COLLECTIVE_OPS))
-}
+BUILDER_SPECS: dict[str, BuilderSpec] = _load_builder_specs()
 
 
 def export_builder_catalog() -> dict[str, Any]:

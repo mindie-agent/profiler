@@ -80,3 +80,35 @@ def test_version_consistency_matches_pyproject(capsys):
     assert main(["version", "--json"]) == 0
     ver_payload = json.loads(capsys.readouterr().out)
     assert ver_payload["version"] == expected
+
+
+def test_doctor_report_does_not_import_mindie_sim_into_sys_modules(tmp_path, monkeypatch):
+    import sys
+    from mindie_profiler.cli_advisor import doctor_report
+
+    pkg = tmp_path / "mindie_sim"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("raise RuntimeError('doctor must never import mindie_sim')\n", encoding="utf-8")
+    (pkg / "structure.py").write_text("X = 1\n", encoding="utf-8")
+    monkeypatch.delitem(sys.modules, "mindie_sim", raising=False)
+    monkeypatch.delitem(sys.modules, "mindie_sim.structure", raising=False)
+    monkeypatch.delitem(sys.modules, "mindie_sim.cohort_accuracy", raising=False)
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    report = doctor_report()
+    bridge = report["mindie_sim_bridge"]
+    assert bridge["installed"] is True
+    assert bridge["structure_api_ready"] is True
+    assert bridge["cohort_comparison_ready"] is False
+    assert "mindie_sim" not in sys.modules
+    assert "mindie_sim.structure" not in sys.modules
+
+
+def test_readme_memory_weights_examples_use_positional_path():
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[1]
+    for name in ("README.md", "README.en.md"):
+        text = (repo_root / name).read_text(encoding="utf-8")
+        assert "mindie-profiler memory weights --path" not in text
+        assert "mindie-profiler memory weights /srv/models/qwen2.5-72b" in text

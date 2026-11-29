@@ -283,7 +283,7 @@ mindie-profiler compare \
 
 ```bash
 # 1. 仅读 8 字节头与 JSON 元数据检查 .safetensors 权重（零张量 I/O），并执行 P0-P4 显存归因
-mindie-profiler memory weights --path /srv/models/qwen2.5-72b
+mindie-profiler memory weights /srv/models/qwen2.5-72b
 mindie-profiler memory attribute --manifest /tmp/memory-manifest.json
 
 # 2. 单次零重试三态在线 HTTP 采集控制（completed=0, failed=1, post-dispatch unknown=11）

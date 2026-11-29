@@ -17105,7 +17105,7 @@
           "sha256": null
         }
       ],
-      "abi_id": "sha256:51ae97b49374b42e5ac94a9ceaeecc7b3052d05bdb51806d47bea3425470e0dd",
+      "abi_id": "sha256:1db80e6e442196d77a6a4781d37e3463d511f08f8273f471b6b6133afb80fb78",
       "c_abi_slots": {
         "kind": "torch_schema",
         "symbol": null,
@@ -17284,7 +17284,7 @@
           "sha256": null
         }
       ],
-      "abi_id": "sha256:51ae97b49374b42e5ac94a9ceaeecc7b3052d05bdb51806d47bea3425470e0dd",
+      "abi_id": "sha256:1663f38e8c4052ff61a2a315fd87c9556a481a61e7d526f14e7fd8a24486752d",
       "c_abi_slots": {
         "kind": "torch_schema",
         "symbol": null,
@@ -17463,7 +17463,7 @@
           "sha256": null
         }
       ],
-      "abi_id": "sha256:51ae97b49374b42e5ac94a9ceaeecc7b3052d05bdb51806d47bea3425470e0dd",
+      "abi_id": "sha256:993c06481c0ba875316f92a7d4f6aebf7c70f34012cc4134d11a60984907fd6f",
       "c_abi_slots": {
         "kind": "torch_schema",
         "symbol": null,
@@ -18312,7 +18312,7 @@
       "surface": "aclnn_c_api",
       "pipe": "mixed",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_absorbed_mla",
+      "upstream_abi": "aclnnFusedInferAttentionScoreV4",
       "candidates": [
         "absorbed_mla"
       ],
@@ -18341,7 +18341,7 @@
       "catalog_abi_id": "sha256:6cd6004c5a565551170f5e7e86885b2590c4ed4d6e0c69b9f774d6a746d8d3d8",
       "c_abi_slots": {
         "kind": "torch_schema",
-        "symbol": "aclnn_absorbed_mla",
+        "symbol": "aclnnFusedInferAttentionScoreV4",
         "linked_operator": "PaMlaAttention",
         "parameters": []
       },
@@ -18349,7 +18349,7 @@
         "kind": "bench_builder",
         "builder_id": "absorbed_mla",
         "catalog_operator": "PaMlaAttention",
-        "command": "mindie-profiler repro-op --row PaMlaAttention --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.absorbed_mla --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -18362,7 +18362,7 @@
       "surface": "aclnn_c_api",
       "pipe": "vector",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_add_rms_norm",
+      "upstream_abi": "aclnnAddRmsNorm",
       "candidates": [
         "add_rms_norm"
       ],
@@ -18386,7 +18386,7 @@
       "catalog_abi_id": "sha256:febc9da5127835e820a4c012043908a039dd9e41ea29a7506dbe8bc20aa8473a",
       "c_abi_slots": {
         "kind": "torch_schema",
-        "symbol": "aclnn_add_rms_norm",
+        "symbol": "aclnnAddRmsNorm",
         "linked_operator": "aclnnAddRmsNorm",
         "parameters": []
       },
@@ -18394,7 +18394,7 @@
         "kind": "bench_builder",
         "builder_id": "add_rms_norm",
         "catalog_operator": "aclnnAddRmsNorm",
-        "command": "mindie-profiler repro-op --row aclnnAddRmsNorm --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.add_rms_norm --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": true
       }
@@ -18407,7 +18407,7 @@
       "surface": "aclnn_c_api",
       "pipe": "vector",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_add_rms_norm_quant",
+      "upstream_abi": "aclnnAddRmsNormDynamicQuantV2",
       "candidates": [
         "add_rms_norm_quant"
       ],
@@ -18436,7 +18436,7 @@
       "catalog_abi_id": "sha256:2bd6b652f37a04f6866dc54e36af29c758015550b0c1f5a7f6c05a238649fc6d",
       "c_abi_slots": {
         "kind": "torch_schema",
-        "symbol": "aclnn_add_rms_norm_quant",
+        "symbol": "aclnnAddRmsNormDynamicQuantV2",
         "linked_operator": "aclnnAddRmsNormDynamicQuant",
         "parameters": []
       },
@@ -18444,7 +18444,7 @@
         "kind": "bench_builder",
         "builder_id": "add_rms_norm_quant",
         "catalog_operator": "aclnnAddRmsNormDynamicQuant",
-        "command": "mindie-profiler repro-op --row aclnnAddRmsNormDynamicQuant --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.add_rms_norm_quant --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -18457,7 +18457,7 @@
       "surface": "hccl_collective",
       "pipe": "comm",
       "backend_kind": "hccl_mc2",
-      "upstream_abi": "hccl_all_gather",
+      "upstream_abi": "hcclAllGather",
       "candidates": [
         "all_gather"
       ],
@@ -18481,7 +18481,7 @@
       "catalog_abi_id": "sha256:d7e68419fdb9b8cbeb78847720c5260cd87adaca9dbb363502a8336f560d5167",
       "c_abi_slots": {
         "kind": "torch_schema",
-        "symbol": "hccl_all_gather",
+        "symbol": "hcclAllGather",
         "linked_operator": "HcclAllGather",
         "parameters": []
       },
@@ -18489,7 +18489,7 @@
         "kind": "bench_builder",
         "builder_id": "all_gather",
         "catalog_operator": "HcclAllGather",
-        "command": "mindie-profiler repro-op --row HcclAllGather --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.all_gather --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -18502,7 +18502,7 @@
       "surface": "hccl_collective",
       "pipe": "comm",
       "backend_kind": "hccl_mc2",
-      "upstream_abi": "hccl_all_gather_into_tensor",
+      "upstream_abi": "hcclAllGather",
       "candidates": [
         "all_gather_into_tensor"
       ],
@@ -18526,7 +18526,7 @@
       "catalog_abi_id": "sha256:d7e68419fdb9b8cbeb78847720c5260cd87adaca9dbb363502a8336f560d5167",
       "c_abi_slots": {
         "kind": "torch_schema",
-        "symbol": "hccl_all_gather_into_tensor",
+        "symbol": "hcclAllGather",
         "linked_operator": "HcclAllGather",
         "parameters": []
       },
@@ -18534,7 +18534,7 @@
         "kind": "bench_builder",
         "builder_id": "all_gather_into_tensor",
         "catalog_operator": "HcclAllGather",
-        "command": "mindie-profiler repro-op --row HcclAllGather --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.all_gather_into_tensor --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -18547,7 +18547,7 @@
       "surface": "hccl_collective",
       "pipe": "comm",
       "backend_kind": "hccl_mc2",
-      "upstream_abi": "hccl_all_gather_matmul",
+      "upstream_abi": "aclnnAllGatherMatmul",
       "candidates": [
         "all_gather_matmul"
       ],
@@ -18571,7 +18571,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "hccl_all_gather_matmul",
+        "symbol": "aclnnAllGatherMatmul",
         "linked_operator": null,
         "parameters": []
       },
@@ -18579,7 +18579,7 @@
         "kind": "bench_builder",
         "builder_id": "all_gather_matmul",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row all_gather_matmul --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.all_gather_matmul --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -18592,7 +18592,7 @@
       "surface": "hccl_collective",
       "pipe": "comm",
       "backend_kind": "hccl_mc2",
-      "upstream_abi": "hccl_all_reduce",
+      "upstream_abi": "hcclAllReduce",
       "candidates": [
         "all_reduce"
       ],
@@ -18616,7 +18616,7 @@
       "catalog_abi_id": "sha256:6071d9a7cf7f737afed646569cefc7b105d4aa91d0bcbd526226d2f9f0247948",
       "c_abi_slots": {
         "kind": "torch_schema",
-        "symbol": "hccl_all_reduce",
+        "symbol": "hcclAllReduce",
         "linked_operator": "HcclAllReduce",
         "parameters": []
       },
@@ -18624,7 +18624,7 @@
         "kind": "bench_builder",
         "builder_id": "all_reduce",
         "catalog_operator": "HcclAllReduce",
-        "command": "mindie-profiler repro-op --row HcclAllReduce --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.all_reduce --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -18637,7 +18637,7 @@
       "surface": "hccl_collective",
       "pipe": "comm",
       "backend_kind": "hccl_mc2",
-      "upstream_abi": "hccl_all_to_all",
+      "upstream_abi": "hcclAlltoAll",
       "candidates": [
         "all_to_all"
       ],
@@ -18661,7 +18661,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "hccl_all_to_all",
+        "symbol": "hcclAlltoAll",
         "linked_operator": null,
         "parameters": []
       },
@@ -18669,7 +18669,7 @@
         "kind": "bench_builder",
         "builder_id": "all_to_all",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row all_to_all --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.all_to_all --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -18682,7 +18682,7 @@
       "surface": "hccl_collective",
       "pipe": "comm",
       "backend_kind": "hccl_mc2",
-      "upstream_abi": "hccl_all_to_all_single",
+      "upstream_abi": "hcclAlltoAll",
       "candidates": [
         "all_to_all_single"
       ],
@@ -18706,7 +18706,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "hccl_all_to_all_single",
+        "symbol": "hcclAlltoAll",
         "linked_operator": null,
         "parameters": []
       },
@@ -18714,7 +18714,7 @@
         "kind": "bench_builder",
         "builder_id": "all_to_all_single",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row all_to_all_single --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.all_to_all_single --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -18727,7 +18727,7 @@
       "surface": "hccl_collective",
       "pipe": "comm",
       "backend_kind": "hccl_mc2",
-      "upstream_abi": "hccl_all_to_all_v",
+      "upstream_abi": "hcclAlltoAllV",
       "candidates": [
         "all_to_all_v"
       ],
@@ -18751,7 +18751,7 @@
       "catalog_abi_id": "sha256:5de552e3245bd6bc76509116baa1ed793edab12194f40b5be2c108604008a91a",
       "c_abi_slots": {
         "kind": "torch_schema",
-        "symbol": "hccl_all_to_all_v",
+        "symbol": "hcclAlltoAllV",
         "linked_operator": "HcclAlltoAllV",
         "parameters": []
       },
@@ -18759,7 +18759,7 @@
         "kind": "bench_builder",
         "builder_id": "all_to_all_v",
         "catalog_operator": "HcclAlltoAllV",
-        "command": "mindie-profiler repro-op --row HcclAlltoAllV --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.all_to_all_v --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -18772,7 +18772,7 @@
       "surface": "hccl_collective",
       "pipe": "comm",
       "backend_kind": "hccl_mc2",
-      "upstream_abi": "hccl_allgather",
+      "upstream_abi": "hcclAllGather",
       "candidates": [
         "allgather"
       ],
@@ -18796,7 +18796,7 @@
       "catalog_abi_id": "sha256:d7e68419fdb9b8cbeb78847720c5260cd87adaca9dbb363502a8336f560d5167",
       "c_abi_slots": {
         "kind": "torch_schema",
-        "symbol": "hccl_allgather",
+        "symbol": "hcclAllGather",
         "linked_operator": "HcclAllGather",
         "parameters": []
       },
@@ -18804,7 +18804,7 @@
         "kind": "bench_builder",
         "builder_id": "allgather",
         "catalog_operator": "HcclAllGather",
-        "command": "mindie-profiler repro-op --row HcclAllGather --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.allgather --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -18817,7 +18817,7 @@
       "surface": "hccl_collective",
       "pipe": "comm",
       "backend_kind": "hccl_mc2",
-      "upstream_abi": "hccl_allreduce",
+      "upstream_abi": "hcclAllReduce",
       "candidates": [
         "allreduce"
       ],
@@ -18841,7 +18841,7 @@
       "catalog_abi_id": "sha256:6071d9a7cf7f737afed646569cefc7b105d4aa91d0bcbd526226d2f9f0247948",
       "c_abi_slots": {
         "kind": "torch_schema",
-        "symbol": "hccl_allreduce",
+        "symbol": "hcclAllReduce",
         "linked_operator": "HcclAllReduce",
         "parameters": []
       },
@@ -18849,7 +18849,7 @@
         "kind": "bench_builder",
         "builder_id": "allreduce",
         "catalog_operator": "HcclAllReduce",
-        "command": "mindie-profiler repro-op --row HcclAllReduce --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.allreduce --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -18862,7 +18862,7 @@
       "surface": "hccl_collective",
       "pipe": "comm",
       "backend_kind": "hccl_mc2",
-      "upstream_abi": "hccl_alltoall",
+      "upstream_abi": "hcclAlltoAll",
       "candidates": [
         "alltoall"
       ],
@@ -18886,7 +18886,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "hccl_alltoall",
+        "symbol": "hcclAlltoAll",
         "linked_operator": null,
         "parameters": []
       },
@@ -18894,7 +18894,7 @@
         "kind": "bench_builder",
         "builder_id": "alltoall",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row alltoall --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.alltoall --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -18907,7 +18907,7 @@
       "surface": "hccl_collective",
       "pipe": "comm",
       "backend_kind": "hccl_mc2",
-      "upstream_abi": "hccl_alltoallv",
+      "upstream_abi": "hcclAlltoAllV",
       "candidates": [
         "alltoallv"
       ],
@@ -18931,7 +18931,7 @@
       "catalog_abi_id": "sha256:5de552e3245bd6bc76509116baa1ed793edab12194f40b5be2c108604008a91a",
       "c_abi_slots": {
         "kind": "torch_schema",
-        "symbol": "hccl_alltoallv",
+        "symbol": "hcclAlltoAllV",
         "linked_operator": "HcclAlltoAllV",
         "parameters": []
       },
@@ -18939,7 +18939,7 @@
         "kind": "bench_builder",
         "builder_id": "alltoallv",
         "catalog_operator": "HcclAlltoAllV",
-        "command": "mindie-profiler repro-op --row HcclAlltoAllV --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.alltoallv --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -18952,7 +18952,7 @@
       "surface": "aclnn_c_api",
       "pipe": "vector",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_attn_res_prefix",
+      "upstream_abi": "aclnnAttnResFwd",
       "candidates": [
         "attn_res_prefix"
       ],
@@ -18973,10 +18973,10 @@
       "canonical": true,
       "collective": false,
       "catalog_operator": "AttnResFwd",
-      "catalog_abi_id": "sha256:51ae97b49374b42e5ac94a9ceaeecc7b3052d05bdb51806d47bea3425470e0dd",
+      "catalog_abi_id": "sha256:993c06481c0ba875316f92a7d4f6aebf7c70f34012cc4134d11a60984907fd6f",
       "c_abi_slots": {
         "kind": "torch_schema",
-        "symbol": "aclnn_attn_res_prefix",
+        "symbol": "aclnnAttnResFwd",
         "linked_operator": "AttnResFwd",
         "parameters": []
       },
@@ -18984,7 +18984,7 @@
         "kind": "bench_builder",
         "builder_id": "attn_res_prefix",
         "catalog_operator": "AttnResFwd",
-        "command": "mindie-profiler repro-op --row AttnResFwd --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.attn_res_prefix --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -18997,7 +18997,7 @@
       "surface": "aclnn_c_api",
       "pipe": "mixed",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_block_sparse_attention_c8",
+      "upstream_abi": "aclnnGenericBlockSparseAttention",
       "candidates": [
         "block_sparse_attention_c8"
       ],
@@ -19021,7 +19021,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_block_sparse_attention_c8",
+        "symbol": "aclnnGenericBlockSparseAttention",
         "linked_operator": null,
         "parameters": []
       },
@@ -19029,7 +19029,7 @@
         "kind": "bench_builder",
         "builder_id": "block_sparse_attention_c8",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row block_sparse_attention_c8 --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.block_sparse_attention_c8 --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -19076,7 +19076,7 @@
         "kind": "bench_builder",
         "builder_id": "categorical_sampler",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row categorical_sampler --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.categorical_sampler --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -19089,7 +19089,7 @@
       "surface": "aclnn_c_api",
       "pipe": "vector",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_causal_conv1d_fn",
+      "upstream_abi": "aclnnCausalConv1d",
       "candidates": [
         "causal_conv1d_fn"
       ],
@@ -19113,7 +19113,7 @@
       "catalog_abi_id": "sha256:f3fffb98afcdc5234cec819820962d004b687a18f57eb6df12c41a4c1f4be224",
       "c_abi_slots": {
         "kind": "torch_schema",
-        "symbol": "aclnn_causal_conv1d_fn",
+        "symbol": "aclnnCausalConv1d",
         "linked_operator": "CausalConv1d",
         "parameters": []
       },
@@ -19121,7 +19121,7 @@
         "kind": "bench_builder",
         "builder_id": "causal_conv1d_fn",
         "catalog_operator": "CausalConv1d",
-        "command": "mindie-profiler repro-op --row CausalConv1d --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.causal_conv1d_fn --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -19134,7 +19134,7 @@
       "surface": "aclnn_c_api",
       "pipe": "vector",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_causal_conv1d_update",
+      "upstream_abi": "aclnnCausalConv1dUpdate",
       "candidates": [
         "causal_conv1d_update"
       ],
@@ -19158,7 +19158,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_causal_conv1d_update",
+        "symbol": "aclnnCausalConv1dUpdate",
         "linked_operator": null,
         "parameters": []
       },
@@ -19166,7 +19166,7 @@
         "kind": "bench_builder",
         "builder_id": "causal_conv1d_update",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row causal_conv1d_update --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.causal_conv1d_update --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -19179,7 +19179,7 @@
       "surface": "aclnn_c_api",
       "pipe": "mixed",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_chunk_gated_delta_rule",
+      "upstream_abi": "aclnnChunkGatedDeltaRuleFwd",
       "candidates": [
         "chunk_gated_delta_rule"
       ],
@@ -19203,7 +19203,7 @@
       "catalog_abi_id": "sha256:24dcb1fcc7a897587c362e2ff8ee610750e176382693afd9fc8c7d1c2f02f3cc",
       "c_abi_slots": {
         "kind": "torch_schema",
-        "symbol": "aclnn_chunk_gated_delta_rule",
+        "symbol": "aclnnChunkGatedDeltaRuleFwd",
         "linked_operator": "ChunkGatedDeltaRule",
         "parameters": []
       },
@@ -19211,7 +19211,7 @@
         "kind": "bench_builder",
         "builder_id": "chunk_gated_delta_rule",
         "catalog_operator": "ChunkGatedDeltaRule",
-        "command": "mindie-profiler repro-op --row ChunkGatedDeltaRule --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.chunk_gated_delta_rule --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": true
       }
@@ -19224,7 +19224,7 @@
       "surface": "aclnn_c_api",
       "pipe": "mixed",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_chunk_gdn_fwd_h",
+      "upstream_abi": "aclnnChunkFwdH",
       "candidates": [
         "chunk_gdn_fwd_h"
       ],
@@ -19248,7 +19248,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_chunk_gdn_fwd_h",
+        "symbol": "aclnnChunkFwdH",
         "linked_operator": null,
         "parameters": []
       },
@@ -19256,7 +19256,7 @@
         "kind": "bench_builder",
         "builder_id": "chunk_gdn_fwd_h",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row chunk_gdn_fwd_h --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.chunk_gdn_fwd_h --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -19269,7 +19269,7 @@
       "surface": "aclnn_c_api",
       "pipe": "mixed",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_chunk_gdn_fwd_o",
+      "upstream_abi": "aclnnChunkFwdO",
       "candidates": [
         "chunk_gdn_fwd_o"
       ],
@@ -19293,7 +19293,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_chunk_gdn_fwd_o",
+        "symbol": "aclnnChunkFwdO",
         "linked_operator": null,
         "parameters": []
       },
@@ -19301,7 +19301,7 @@
         "kind": "bench_builder",
         "builder_id": "chunk_gdn_fwd_o",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row chunk_gdn_fwd_o --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.chunk_gdn_fwd_o --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -19314,7 +19314,7 @@
       "surface": "aclnn_c_api",
       "pipe": "vector",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_chunk_gdn_fwd_prepare",
+      "upstream_abi": "aclnnChunkGatedDeltaRuleFwdPrepare",
       "candidates": [
         "chunk_gdn_fwd_prepare"
       ],
@@ -19338,7 +19338,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_chunk_gdn_fwd_prepare",
+        "symbol": "aclnnChunkGatedDeltaRuleFwdPrepare",
         "linked_operator": null,
         "parameters": []
       },
@@ -19346,7 +19346,7 @@
         "kind": "bench_builder",
         "builder_id": "chunk_gdn_fwd_prepare",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row chunk_gdn_fwd_prepare --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.chunk_gdn_fwd_prepare --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -19395,7 +19395,7 @@
         "kind": "bench_builder",
         "builder_id": "chunk_kda_fwd",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row chunk_kda_fwd --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.chunk_kda_fwd --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -19408,7 +19408,7 @@
       "surface": "aclnn_c_api",
       "pipe": "vector",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_dcp_lse_attention_merge",
+      "upstream_abi": "aclnnRingAttentionUpdate",
       "candidates": [
         "dcp_lse_attention_merge"
       ],
@@ -19432,7 +19432,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_dcp_lse_attention_merge",
+        "symbol": "aclnnRingAttentionUpdate",
         "linked_operator": null,
         "parameters": []
       },
@@ -19440,7 +19440,7 @@
         "kind": "bench_builder",
         "builder_id": "dcp_lse_attention_merge",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row dcp_lse_attention_merge --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.dcp_lse_attention_merge --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -19490,7 +19490,7 @@
         "kind": "bench_builder",
         "builder_id": "dcp_output_pack",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row dcp_output_pack --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.dcp_output_pack --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -19540,7 +19540,7 @@
         "kind": "bench_builder",
         "builder_id": "dcp_query_pack",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row dcp_query_pack --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.dcp_query_pack --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -19592,7 +19592,7 @@
         "kind": "bench_builder",
         "builder_id": "dequant_situ_quant",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row dequant_situ_quant --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.dequant_situ_quant --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -19605,7 +19605,7 @@
       "surface": "aclnn_c_api",
       "pipe": "vector",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_dequant_swiglu_quant",
+      "upstream_abi": "aclnnDequantSwigluQuant",
       "candidates": [
         "dequant_swiglu_quant"
       ],
@@ -19634,7 +19634,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_dequant_swiglu_quant",
+        "symbol": "aclnnDequantSwigluQuant",
         "linked_operator": null,
         "parameters": []
       },
@@ -19642,7 +19642,7 @@
         "kind": "bench_builder",
         "builder_id": "dequant_swiglu_quant",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row dequant_swiglu_quant --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.dequant_swiglu_quant --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -19655,7 +19655,7 @@
       "surface": "torch_npu_op",
       "pipe": "vector",
       "backend_kind": "torch_npu",
-      "upstream_abi": "aclnn_dtype_cast",
+      "upstream_abi": "aclnnCast",
       "candidates": [
         "dtype_cast"
       ],
@@ -19679,7 +19679,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_dtype_cast",
+        "symbol": "aclnnCast",
         "linked_operator": null,
         "parameters": []
       },
@@ -19687,7 +19687,7 @@
         "kind": "bench_builder",
         "builder_id": "dtype_cast",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row dtype_cast --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.dtype_cast --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -19700,7 +19700,7 @@
       "surface": "aclnn_c_api",
       "pipe": "vector",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_dynamic_quant",
+      "upstream_abi": "aclnnDynamicQuantV2",
       "candidates": [
         "dynamic_quant"
       ],
@@ -19729,7 +19729,7 @@
       "catalog_abi_id": "sha256:300575ac501edf40e7c3b561e7c5961a44824bd95292881b1bb93d9b565781f4",
       "c_abi_slots": {
         "kind": "torch_schema",
-        "symbol": "aclnn_dynamic_quant",
+        "symbol": "aclnnDynamicQuantV2",
         "linked_operator": "aclnnDynamicQuant",
         "parameters": []
       },
@@ -19737,7 +19737,7 @@
         "kind": "bench_builder",
         "builder_id": "dynamic_quant",
         "catalog_operator": "aclnnDynamicQuant",
-        "command": "mindie-profiler repro-op --row aclnnDynamicQuant --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.dynamic_quant --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": true
       }
@@ -19750,7 +19750,7 @@
       "surface": "aclnn_c_api",
       "pipe": "host",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_empty_event_pair",
+      "upstream_abi": "empty_event_pair",
       "candidates": [
         "empty_event_pair"
       ],
@@ -19774,7 +19774,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_empty_event_pair",
+        "symbol": "empty_event_pair",
         "linked_operator": null,
         "parameters": []
       },
@@ -19782,7 +19782,7 @@
         "kind": "bench_builder",
         "builder_id": "empty_event_pair",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row empty_event_pair --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.empty_event_pair --flush-mb 256",
         "supports_cold_ring": false,
         "catalog_repro_supported": false
       }
@@ -19795,7 +19795,7 @@
       "surface": "aclnn_c_api",
       "pipe": "host",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_empty_launch",
+      "upstream_abi": "empty_launch",
       "candidates": [
         "empty_launch"
       ],
@@ -19819,7 +19819,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_empty_launch",
+        "symbol": "empty_launch",
         "linked_operator": null,
         "parameters": []
       },
@@ -19827,7 +19827,7 @@
         "kind": "bench_builder",
         "builder_id": "empty_launch",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row empty_launch --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.empty_launch --flush-mb 256",
         "supports_cold_ring": false,
         "catalog_repro_supported": false
       }
@@ -19874,7 +19874,7 @@
         "kind": "bench_builder",
         "builder_id": "engram_ngram_hash",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row engram_ngram_hash --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.engram_ngram_hash --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -19887,7 +19887,7 @@
       "surface": "aclnn_c_api",
       "pipe": "mte",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_engram_uva_h2d",
+      "upstream_abi": "aclrtMemcpyAsync",
       "candidates": [
         "engram_uva_h2d"
       ],
@@ -19911,7 +19911,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_engram_uva_h2d",
+        "symbol": "aclrtMemcpyAsync",
         "linked_operator": null,
         "parameters": []
       },
@@ -19919,7 +19919,7 @@
         "kind": "bench_builder",
         "builder_id": "engram_uva_h2d",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row engram_uva_h2d --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.engram_uva_h2d --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -19967,7 +19967,7 @@
         "kind": "bench_builder",
         "builder_id": "fused_gdn_gating",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row fused_gdn_gating --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.fused_gdn_gating --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -19980,7 +19980,7 @@
       "surface": "aclnn_c_api",
       "pipe": "mixed",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_fused_infer_attention",
+      "upstream_abi": "aclnnFusedInferAttentionScoreV3",
       "candidates": [
         "fused_infer_attention"
       ],
@@ -20009,7 +20009,7 @@
       "catalog_abi_id": "sha256:9f651c26073362eb5d222c85128c0a398739e7bc037f10b505f517a35f0a3062",
       "c_abi_slots": {
         "kind": "aclnn_c_api",
-        "symbol": "aclnn_fused_infer_attention",
+        "symbol": "aclnnFusedInferAttentionScoreV3",
         "linked_operator": "aclnnFusedInferAttentionScoreV3",
         "parameters": []
       },
@@ -20017,7 +20017,7 @@
         "kind": "bench_builder",
         "builder_id": "fused_infer_attention",
         "catalog_operator": "aclnnFusedInferAttentionScoreV3",
-        "command": "mindie-profiler repro-op --row aclnnFusedInferAttentionScoreV3 --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.fused_infer_attention --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -20066,7 +20066,7 @@
         "kind": "bench_builder",
         "builder_id": "fused_recurrent_kda",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row fused_recurrent_kda --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.fused_recurrent_kda --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -20079,7 +20079,7 @@
       "surface": "aclnn_c_api",
       "pipe": "mixed",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_fusion_attention",
+      "upstream_abi": "aclnnFlashAttentionVarLenScoreV2",
       "candidates": [
         "fusion_attention"
       ],
@@ -20108,7 +20108,7 @@
       "catalog_abi_id": "sha256:8aec565b09e9866bc71b76dab69a8f0540a31b396c1c52b5a9ada72b481245ec",
       "c_abi_slots": {
         "kind": "aclnn_c_api",
-        "symbol": "aclnn_fusion_attention",
+        "symbol": "aclnnFlashAttentionVarLenScoreV2",
         "linked_operator": "aclnnFlashAttentionVarLenScoreV2",
         "parameters": []
       },
@@ -20116,7 +20116,7 @@
         "kind": "bench_builder",
         "builder_id": "fusion_attention",
         "catalog_operator": "aclnnFlashAttentionVarLenScoreV2",
-        "command": "mindie-profiler repro-op --row aclnnFlashAttentionVarLenScoreV2 --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.fusion_attention --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -20129,7 +20129,7 @@
       "surface": "aclnn_c_api",
       "pipe": "vector",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_gated_mul_add",
+      "upstream_abi": "aclnnMul",
       "candidates": [
         "gated_mul_add"
       ],
@@ -20153,7 +20153,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_gated_mul_add",
+        "symbol": "aclnnMul",
         "linked_operator": null,
         "parameters": []
       },
@@ -20161,7 +20161,7 @@
         "kind": "bench_builder",
         "builder_id": "gated_mul_add",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row gated_mul_add --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.gated_mul_add --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -20174,7 +20174,7 @@
       "surface": "aclnn_c_api",
       "pipe": "vector",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_geglu",
+      "upstream_abi": "aclnnGeGluV2",
       "candidates": [
         "geglu"
       ],
@@ -20198,7 +20198,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_geglu",
+        "symbol": "aclnnGeGluV2",
         "linked_operator": null,
         "parameters": []
       },
@@ -20206,7 +20206,7 @@
         "kind": "bench_builder",
         "builder_id": "geglu",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row geglu --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.geglu --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -20219,7 +20219,7 @@
       "surface": "aclnn_c_api",
       "pipe": "vector",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_gelu",
+      "upstream_abi": "aclnnGelu",
       "candidates": [
         "gelu"
       ],
@@ -20243,7 +20243,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_gelu",
+        "symbol": "aclnnGelu",
         "linked_operator": null,
         "parameters": []
       },
@@ -20251,7 +20251,7 @@
         "kind": "bench_builder",
         "builder_id": "gelu",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row gelu --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.gelu --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -20264,7 +20264,7 @@
       "surface": "aclnn_c_api",
       "pipe": "vector",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_gemma_rms_norm",
+      "upstream_abi": "aclnnGemmaRmsNorm",
       "candidates": [
         "gemma_rms_norm"
       ],
@@ -20288,7 +20288,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_gemma_rms_norm",
+        "symbol": "aclnnGemmaRmsNorm",
         "linked_operator": null,
         "parameters": []
       },
@@ -20296,7 +20296,7 @@
         "kind": "bench_builder",
         "builder_id": "gemma_rms_norm",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row gemma_rms_norm --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.gemma_rms_norm --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -20309,7 +20309,7 @@
       "surface": "aclnn_c_api",
       "pipe": "host",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_graph_boundary",
+      "upstream_abi": "graph_boundary",
       "candidates": [
         "graph_boundary"
       ],
@@ -20333,7 +20333,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_graph_boundary",
+        "symbol": "graph_boundary",
         "linked_operator": null,
         "parameters": []
       },
@@ -20341,7 +20341,7 @@
         "kind": "bench_builder",
         "builder_id": "graph_boundary",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row graph_boundary --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.graph_boundary --flush-mb 256",
         "supports_cold_ring": false,
         "catalog_repro_supported": false
       }
@@ -20354,7 +20354,7 @@
       "surface": "aclnn_c_api",
       "pipe": "cube",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_grouped_matmul",
+      "upstream_abi": "aclnnGroupedMatmulV5",
       "candidates": [
         "grouped_matmul"
       ],
@@ -20383,7 +20383,7 @@
       "catalog_abi_id": "sha256:77f00d279bb61378ed61ca1891548f6c3a3ad094c7074893a8bded52003cbfda",
       "c_abi_slots": {
         "kind": "aclnn_c_api",
-        "symbol": "aclnn_grouped_matmul",
+        "symbol": "aclnnGroupedMatmulV5",
         "linked_operator": "aclnnGroupedMatmulV4",
         "parameters": []
       },
@@ -20391,7 +20391,7 @@
         "kind": "bench_builder",
         "builder_id": "grouped_matmul",
         "catalog_operator": "aclnnGroupedMatmulV4",
-        "command": "mindie-profiler repro-op --row aclnnGroupedMatmulV4 --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.grouped_matmul --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": true
       }
@@ -20404,7 +20404,7 @@
       "surface": "aclnn_c_api",
       "pipe": "mixed",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_grouped_matmul_swiglu_quant",
+      "upstream_abi": "aclnnGroupedMatmulSwigluQuantWeightNZ",
       "candidates": [
         "grouped_matmul_swiglu_quant"
       ],
@@ -20433,7 +20433,7 @@
       "catalog_abi_id": "sha256:b3e60016dcee932f59a7a918e5622c61bab4c543c4f285cfd7a59b6e2327915e",
       "c_abi_slots": {
         "kind": "torch_schema",
-        "symbol": "aclnn_grouped_matmul_swiglu_quant",
+        "symbol": "aclnnGroupedMatmulSwigluQuantWeightNZ",
         "linked_operator": "GroupedMatmulSwigluQuantV2",
         "parameters": []
       },
@@ -20441,7 +20441,7 @@
         "kind": "bench_builder",
         "builder_id": "grouped_matmul_swiglu_quant",
         "catalog_operator": "GroupedMatmulSwigluQuantV2",
-        "command": "mindie-profiler repro-op --row GroupedMatmulSwigluQuantV2 --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.grouped_matmul_swiglu_quant --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -20488,7 +20488,7 @@
         "kind": "bench_builder",
         "builder_id": "hc_combine_norm",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row hc_combine_norm --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.hc_combine_norm --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -20501,7 +20501,7 @@
       "surface": "aclnn_c_api",
       "pipe": "vector",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_hc_post",
+      "upstream_abi": "aclnnHcPost",
       "candidates": [
         "hc_post"
       ],
@@ -20522,10 +20522,10 @@
       "canonical": true,
       "collective": false,
       "catalog_operator": "HcPost",
-      "catalog_abi_id": "sha256:51ae97b49374b42e5ac94a9ceaeecc7b3052d05bdb51806d47bea3425470e0dd",
+      "catalog_abi_id": "sha256:1663f38e8c4052ff61a2a315fd87c9556a481a61e7d526f14e7fd8a24486752d",
       "c_abi_slots": {
         "kind": "torch_schema",
-        "symbol": "aclnn_hc_post",
+        "symbol": "aclnnHcPost",
         "linked_operator": "HcPost",
         "parameters": []
       },
@@ -20533,7 +20533,7 @@
         "kind": "bench_builder",
         "builder_id": "hc_post",
         "catalog_operator": "HcPost",
-        "command": "mindie-profiler repro-op --row HcPost --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.hc_post --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -20546,7 +20546,7 @@
       "surface": "aclnn_c_api",
       "pipe": "vector",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_hc_pre",
+      "upstream_abi": "aclnnHcPre",
       "candidates": [
         "hc_pre"
       ],
@@ -20567,10 +20567,10 @@
       "canonical": true,
       "collective": false,
       "catalog_operator": "HcPre",
-      "catalog_abi_id": "sha256:51ae97b49374b42e5ac94a9ceaeecc7b3052d05bdb51806d47bea3425470e0dd",
+      "catalog_abi_id": "sha256:1db80e6e442196d77a6a4781d37e3463d511f08f8273f471b6b6133afb80fb78",
       "c_abi_slots": {
         "kind": "torch_schema",
-        "symbol": "aclnn_hc_pre",
+        "symbol": "aclnnHcPre",
         "linked_operator": "HcPre",
         "parameters": []
       },
@@ -20578,7 +20578,7 @@
         "kind": "bench_builder",
         "builder_id": "hc_pre",
         "catalog_operator": "HcPre",
-        "command": "mindie-profiler repro-op --row HcPre --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.hc_pre --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -20591,7 +20591,7 @@
       "surface": "aclnn_c_api",
       "pipe": "vector",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_histogram_v2",
+      "upstream_abi": "aclnnHistogramV2",
       "candidates": [
         "histogram_v2"
       ],
@@ -20615,7 +20615,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_histogram_v2",
+        "symbol": "aclnnHistogramV2",
         "linked_operator": null,
         "parameters": []
       },
@@ -20623,7 +20623,7 @@
         "kind": "bench_builder",
         "builder_id": "histogram_v2",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row histogram_v2 --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.histogram_v2 --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -20636,7 +20636,7 @@
       "surface": "aclnn_c_api",
       "pipe": "mixed",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_incre_flash_attention",
+      "upstream_abi": "aclnnFusedInferAttentionScoreV3",
       "candidates": [
         "incre_flash_attention"
       ],
@@ -20660,7 +20660,7 @@
       "catalog_abi_id": "sha256:c84e9c51c385292964db9ee660f5d30d92a35da52e5ab9d767b0771b9356c045",
       "c_abi_slots": {
         "kind": "aclnn_c_api",
-        "symbol": "aclnn_incre_flash_attention",
+        "symbol": "aclnnFusedInferAttentionScoreV3",
         "linked_operator": "aclnnFusedInferAttentionScoreV2",
         "parameters": []
       },
@@ -20668,7 +20668,7 @@
         "kind": "bench_builder",
         "builder_id": "incre_flash_attention",
         "catalog_operator": "aclnnFusedInferAttentionScoreV2",
-        "command": "mindie-profiler repro-op --row aclnnFusedInferAttentionScoreV2 --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.incre_flash_attention --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": true
       }
@@ -20681,7 +20681,7 @@
       "surface": "torch_npu_op",
       "pipe": "vector",
       "backend_kind": "torch_npu",
-      "upstream_abi": "aclnn_index_add",
+      "upstream_abi": "aclnnIndexAdd",
       "candidates": [
         "index_add"
       ],
@@ -20705,7 +20705,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_index_add",
+        "symbol": "aclnnIndexAdd",
         "linked_operator": null,
         "parameters": []
       },
@@ -20713,7 +20713,7 @@
         "kind": "bench_builder",
         "builder_id": "index_add",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row index_add --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.index_add --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -20726,7 +20726,7 @@
       "surface": "aclnn_c_api",
       "pipe": "mte",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_indexer_quant_cache",
+      "upstream_abi": "aclnnIndexerQuantCache",
       "candidates": [
         "indexer_quant_cache"
       ],
@@ -20750,7 +20750,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_indexer_quant_cache",
+        "symbol": "aclnnIndexerQuantCache",
         "linked_operator": null,
         "parameters": []
       },
@@ -20758,7 +20758,7 @@
         "kind": "bench_builder",
         "builder_id": "indexer_quant_cache",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row indexer_quant_cache --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.indexer_quant_cache --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -20771,7 +20771,7 @@
       "surface": "aclnn_c_api",
       "pipe": "vector",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_indexer_topk",
+      "upstream_abi": "aclnnTopkV2",
       "candidates": [
         "indexer_topk"
       ],
@@ -20795,7 +20795,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_indexer_topk",
+        "symbol": "aclnnTopkV2",
         "linked_operator": null,
         "parameters": []
       },
@@ -20803,7 +20803,7 @@
         "kind": "bench_builder",
         "builder_id": "indexer_topk",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row indexer_topk --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.indexer_topk --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -20850,7 +20850,7 @@
         "kind": "bench_builder",
         "builder_id": "kda_chunk_output",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row kda_chunk_output --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.kda_chunk_output --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -20897,7 +20897,7 @@
         "kind": "bench_builder",
         "builder_id": "kda_chunk_products",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row kda_chunk_products --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.kda_chunk_products --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -20944,7 +20944,7 @@
         "kind": "bench_builder",
         "builder_id": "kda_triangular_solve",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row kda_triangular_solve --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.kda_triangular_solve --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -20991,7 +20991,7 @@
         "kind": "bench_builder",
         "builder_id": "kda_wy_transform",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row kda_wy_transform --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.kda_wy_transform --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -21004,7 +21004,7 @@
       "surface": "aclnn_c_api",
       "pipe": "mte",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_key_pool",
+      "upstream_abi": "aclnnKeyPool",
       "candidates": [
         "key_pool"
       ],
@@ -21028,7 +21028,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_key_pool",
+        "symbol": "aclnnKeyPool",
         "linked_operator": null,
         "parameters": []
       },
@@ -21036,7 +21036,7 @@
         "kind": "bench_builder",
         "builder_id": "key_pool",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row key_pool --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.key_pool --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -21049,7 +21049,7 @@
       "surface": "aclnn_c_api",
       "pipe": "vector",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_kv_compress_epilog",
+      "upstream_abi": "aclnnKvCompressEpilog",
       "candidates": [
         "kv_compress_epilog"
       ],
@@ -21073,7 +21073,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_kv_compress_epilog",
+        "symbol": "aclnnKvCompressEpilog",
         "linked_operator": null,
         "parameters": []
       },
@@ -21081,7 +21081,7 @@
         "kind": "bench_builder",
         "builder_id": "kv_compress_epilog",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row kv_compress_epilog --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.kv_compress_epilog --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -21128,7 +21128,7 @@
         "kind": "bench_builder",
         "builder_id": "l2_norm",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row l2_norm --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.l2_norm --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -21141,7 +21141,7 @@
       "surface": "aclnn_c_api",
       "pipe": "vector",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_layer_norm",
+      "upstream_abi": "aclnnLayerNorm",
       "candidates": [
         "layer_norm"
       ],
@@ -21165,7 +21165,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_layer_norm",
+        "symbol": "aclnnLayerNorm",
         "linked_operator": null,
         "parameters": []
       },
@@ -21173,7 +21173,7 @@
         "kind": "bench_builder",
         "builder_id": "layer_norm",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row layer_norm --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.layer_norm --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -21186,7 +21186,7 @@
       "surface": "aclnn_c_api",
       "pipe": "mixed",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_lightning_indexer",
+      "upstream_abi": "aclnnQuantLightningIndexerV2",
       "candidates": [
         "lightning_indexer"
       ],
@@ -21215,7 +21215,7 @@
       "catalog_abi_id": "sha256:a75397a18e18e97a3383a9f80b5f07cc95bca4280723bb6c9d0d377bebb47628",
       "c_abi_slots": {
         "kind": "aclnn_c_api",
-        "symbol": "aclnn_lightning_indexer",
+        "symbol": "aclnnQuantLightningIndexerV2",
         "linked_operator": "QuantLightningIndexer",
         "parameters": []
       },
@@ -21223,7 +21223,7 @@
         "kind": "bench_builder",
         "builder_id": "lightning_indexer",
         "catalog_operator": "QuantLightningIndexer",
-        "command": "mindie-profiler repro-op --row QuantLightningIndexer --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.lightning_indexer --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": true
       }
@@ -21236,7 +21236,7 @@
       "surface": "aclnn_c_api",
       "pipe": "cube",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_matmul",
+      "upstream_abi": "aclnnMatmul",
       "candidates": [
         "matmul"
       ],
@@ -21265,7 +21265,7 @@
       "catalog_abi_id": "sha256:cf748f0677212a19d959e44e03678a792afe49e0c74464e94f95b4bf7c281516",
       "c_abi_slots": {
         "kind": "aclnn_c_api",
-        "symbol": "aclnn_matmul",
+        "symbol": "aclnnMatmul",
         "linked_operator": "aclnnMatmul",
         "parameters": []
       },
@@ -21273,7 +21273,7 @@
         "kind": "bench_builder",
         "builder_id": "matmul",
         "catalog_operator": "aclnnMatmul",
-        "command": "mindie-profiler repro-op --row aclnnMatmul --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.matmul --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -21286,7 +21286,7 @@
       "surface": "hccl_collective",
       "pipe": "comm",
       "backend_kind": "hccl_mc2",
-      "upstream_abi": "hccl_matmul_reduce_scatter",
+      "upstream_abi": "aclnnMatmulReduceScatter",
       "candidates": [
         "matmul_reduce_scatter"
       ],
@@ -21310,7 +21310,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "hccl_matmul_reduce_scatter",
+        "symbol": "aclnnMatmulReduceScatter",
         "linked_operator": null,
         "parameters": []
       },
@@ -21318,7 +21318,7 @@
         "kind": "bench_builder",
         "builder_id": "matmul_reduce_scatter",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row matmul_reduce_scatter --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.matmul_reduce_scatter --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -21331,7 +21331,7 @@
       "surface": "hccl_collective",
       "pipe": "comm",
       "backend_kind": "hccl_mc2",
-      "upstream_abi": "hccl_mc2_combine",
+      "upstream_abi": "aclnnMoeDistributeCombineV2",
       "candidates": [
         "mc2_combine"
       ],
@@ -21355,7 +21355,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "hccl_mc2_combine",
+        "symbol": "aclnnMoeDistributeCombineV2",
         "linked_operator": null,
         "parameters": []
       },
@@ -21363,7 +21363,7 @@
         "kind": "bench_builder",
         "builder_id": "mc2_combine",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row mc2_combine --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.mc2_combine --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -21376,7 +21376,7 @@
       "surface": "hccl_collective",
       "pipe": "comm",
       "backend_kind": "hccl_mc2",
-      "upstream_abi": "hccl_mc2_combine_v3",
+      "upstream_abi": "aclnnMoeDistributeCombineV3",
       "candidates": [
         "mc2_combine_v3"
       ],
@@ -21400,7 +21400,7 @@
       "catalog_abi_id": "sha256:d011751bc36eaccf18dfeb523e44a2d18a9943bb7a19fbd095a4b5f912d6e966",
       "c_abi_slots": {
         "kind": "aclnn_c_api",
-        "symbol": "hccl_mc2_combine_v3",
+        "symbol": "aclnnMoeDistributeCombineV3",
         "linked_operator": "MoeDistributeCombineV3",
         "parameters": []
       },
@@ -21408,7 +21408,7 @@
         "kind": "bench_builder",
         "builder_id": "mc2_combine_v3",
         "catalog_operator": "MoeDistributeCombineV3",
-        "command": "mindie-profiler repro-op --row MoeDistributeCombineV3 --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.mc2_combine_v3 --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -21421,7 +21421,7 @@
       "surface": "hccl_collective",
       "pipe": "comm",
       "backend_kind": "hccl_mc2",
-      "upstream_abi": "hccl_mc2_dispatch",
+      "upstream_abi": "aclnnMoeDistributeDispatchV2",
       "candidates": [
         "mc2_dispatch"
       ],
@@ -21445,7 +21445,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "hccl_mc2_dispatch",
+        "symbol": "aclnnMoeDistributeDispatchV2",
         "linked_operator": null,
         "parameters": []
       },
@@ -21453,7 +21453,7 @@
         "kind": "bench_builder",
         "builder_id": "mc2_dispatch",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row mc2_dispatch --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.mc2_dispatch --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -21466,7 +21466,7 @@
       "surface": "hccl_collective",
       "pipe": "comm",
       "backend_kind": "hccl_mc2",
-      "upstream_abi": "hccl_mc2_dispatch_v3",
+      "upstream_abi": "aclnnMoeDistributeDispatchV3",
       "candidates": [
         "mc2_dispatch_v3"
       ],
@@ -21490,7 +21490,7 @@
       "catalog_abi_id": "sha256:6528dd6c17679f4fc1bcc71d9564a1a8652e257cbbb37c06b7caef53b8168463",
       "c_abi_slots": {
         "kind": "aclnn_c_api",
-        "symbol": "hccl_mc2_dispatch_v3",
+        "symbol": "aclnnMoeDistributeDispatchV3",
         "linked_operator": "MoeDistributeDispatchV3",
         "parameters": []
       },
@@ -21498,7 +21498,7 @@
         "kind": "bench_builder",
         "builder_id": "mc2_dispatch_v3",
         "catalog_operator": "MoeDistributeDispatchV3",
-        "command": "mindie-profiler repro-op --row MoeDistributeDispatchV3 --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.mc2_dispatch_v3 --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -21511,7 +21511,7 @@
       "surface": "hccl_collective",
       "pipe": "comm",
       "backend_kind": "hccl_mc2",
-      "upstream_abi": "hccl_megamoe_fused_mc2",
+      "upstream_abi": "aclnnMegaMoe",
       "candidates": [
         "megamoe_fused_mc2"
       ],
@@ -21540,7 +21540,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "hccl_megamoe_fused_mc2",
+        "symbol": "aclnnMegaMoe",
         "linked_operator": null,
         "parameters": []
       },
@@ -21548,7 +21548,7 @@
         "kind": "bench_builder",
         "builder_id": "megamoe_fused_mc2",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row megamoe_fused_mc2 --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.megamoe_fused_mc2 --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -21595,7 +21595,7 @@
         "kind": "bench_builder",
         "builder_id": "mhc_stream_mix",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row mhc_stream_mix --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.mhc_stream_mix --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -21651,7 +21651,7 @@
         "kind": "bench_builder",
         "builder_id": "mixed_quant_sparse_mla",
         "catalog_operator": "SparseFlashMla",
-        "command": "mindie-profiler repro-op --row SparseFlashMla --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.mixed_quant_sparse_mla --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -21664,7 +21664,7 @@
       "surface": "aclnn_c_api",
       "pipe": "mixed",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_mla_kv_compressor",
+      "upstream_abi": "aclnnCompressor",
       "candidates": [
         "mla_kv_compressor"
       ],
@@ -21688,7 +21688,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_mla_kv_compressor",
+        "symbol": "aclnnCompressor",
         "linked_operator": null,
         "parameters": []
       },
@@ -21696,7 +21696,7 @@
         "kind": "bench_builder",
         "builder_id": "mla_kv_compressor",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row mla_kv_compressor --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.mla_kv_compressor --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -21709,7 +21709,7 @@
       "surface": "aclnn_c_api",
       "pipe": "mixed",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_mla_prolog_v2",
+      "upstream_abi": "aclnnMlaPrologV2WeightNz",
       "candidates": [
         "mla_prolog_v2"
       ],
@@ -21733,7 +21733,7 @@
       "catalog_abi_id": "sha256:775e220b42e9fe267bf75a99db8baaba39bd8f078c809a3dfb817b04bcf820b6",
       "c_abi_slots": {
         "kind": "aclnn_c_api",
-        "symbol": "aclnn_mla_prolog_v2",
+        "symbol": "aclnnMlaPrologV2WeightNz",
         "linked_operator": "MlaPrologV2",
         "parameters": []
       },
@@ -21741,7 +21741,7 @@
         "kind": "bench_builder",
         "builder_id": "mla_prolog_v2",
         "catalog_operator": "MlaPrologV2",
-        "command": "mindie-profiler repro-op --row MlaPrologV2 --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.mla_prolog_v2 --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -21754,7 +21754,7 @@
       "surface": "aclnn_c_api",
       "pipe": "mixed",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_mla_prolog_v3",
+      "upstream_abi": "aclnnMlaPrologV3WeightNz",
       "candidates": [
         "mla_prolog_v3"
       ],
@@ -21778,7 +21778,7 @@
       "catalog_abi_id": "sha256:032d66ce79a24c7cbd06b1bfd50092b8f114492f3a9da615e9bd15ec0296ad50",
       "c_abi_slots": {
         "kind": "aclnn_c_api",
-        "symbol": "aclnn_mla_prolog_v3",
+        "symbol": "aclnnMlaPrologV3WeightNz",
         "linked_operator": "MlaPrologV3",
         "parameters": []
       },
@@ -21786,7 +21786,7 @@
         "kind": "bench_builder",
         "builder_id": "mla_prolog_v3",
         "catalog_operator": "MlaPrologV3",
-        "command": "mindie-profiler repro-op --row MlaPrologV3 --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.mla_prolog_v3 --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -21839,7 +21839,7 @@
         "kind": "bench_builder",
         "builder_id": "moe_ffn",
         "catalog_operator": "aclnnGroupedMatmulV4",
-        "command": "mindie-profiler repro-op --row aclnnGroupedMatmulV4 --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.moe_ffn --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": true
       }
@@ -21852,7 +21852,7 @@
       "surface": "aclnn_c_api",
       "pipe": "vector",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_moe_gating_topk",
+      "upstream_abi": "aclnnMoeGatingTopKSoftmaxV2",
       "candidates": [
         "moe_gating_topk"
       ],
@@ -21876,7 +21876,7 @@
       "catalog_abi_id": "sha256:f791ca8036fe860bb22005253e98de4f033fd857f1abd5b03e2b873520941cd8",
       "c_abi_slots": {
         "kind": "torch_schema",
-        "symbol": "aclnn_moe_gating_topk",
+        "symbol": "aclnnMoeGatingTopKSoftmaxV2",
         "linked_operator": "MoeGatingTopKSoftmax",
         "parameters": []
       },
@@ -21884,7 +21884,7 @@
         "kind": "bench_builder",
         "builder_id": "moe_gating_topk",
         "catalog_operator": "MoeGatingTopKSoftmax",
-        "command": "mindie-profiler repro-op --row MoeGatingTopKSoftmax --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.moe_gating_topk --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": true
       }
@@ -21897,7 +21897,7 @@
       "surface": "aclnn_c_api",
       "pipe": "vector",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_moe_gating_topk_hash",
+      "upstream_abi": "aclnnMoeGatingTopKHash",
       "candidates": [
         "moe_gating_topk_hash"
       ],
@@ -21921,7 +21921,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_moe_gating_topk_hash",
+        "symbol": "aclnnMoeGatingTopKHash",
         "linked_operator": null,
         "parameters": []
       },
@@ -21929,7 +21929,7 @@
         "kind": "bench_builder",
         "builder_id": "moe_gating_topk_hash",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row moe_gating_topk_hash --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.moe_gating_topk_hash --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -21942,7 +21942,7 @@
       "surface": "aclnn_c_api",
       "pipe": "vector",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_moe_init_routing",
+      "upstream_abi": "aclnnMoeInitRoutingV3",
       "candidates": [
         "moe_init_routing"
       ],
@@ -21966,7 +21966,7 @@
       "catalog_abi_id": "sha256:1114560ee3cd7d5981593477fa428d0d5d7ed8b954fddc8d3cd18c332f30eb0e",
       "c_abi_slots": {
         "kind": "torch_schema",
-        "symbol": "aclnn_moe_init_routing",
+        "symbol": "aclnnMoeInitRoutingV3",
         "linked_operator": "MoeInitRoutingV3",
         "parameters": []
       },
@@ -21974,7 +21974,7 @@
         "kind": "bench_builder",
         "builder_id": "moe_init_routing",
         "catalog_operator": "MoeInitRoutingV3",
-        "command": "mindie-profiler repro-op --row MoeInitRoutingV3 --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.moe_init_routing --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -21987,7 +21987,7 @@
       "surface": "aclnn_c_api",
       "pipe": "mte",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_moe_token_permute",
+      "upstream_abi": "aclnnMoeTokenPermute",
       "candidates": [
         "moe_token_permute"
       ],
@@ -22011,7 +22011,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_moe_token_permute",
+        "symbol": "aclnnMoeTokenPermute",
         "linked_operator": null,
         "parameters": []
       },
@@ -22019,7 +22019,7 @@
         "kind": "bench_builder",
         "builder_id": "moe_token_permute",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row moe_token_permute --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.moe_token_permute --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -22032,7 +22032,7 @@
       "surface": "aclnn_c_api",
       "pipe": "mte",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_moe_token_unpermute",
+      "upstream_abi": "aclnnMoeTokenUnpermute",
       "candidates": [
         "moe_token_unpermute"
       ],
@@ -22056,7 +22056,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_moe_token_unpermute",
+        "symbol": "aclnnMoeTokenUnpermute",
         "linked_operator": null,
         "parameters": []
       },
@@ -22064,7 +22064,7 @@
         "kind": "bench_builder",
         "builder_id": "moe_token_unpermute",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row moe_token_unpermute --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.moe_token_unpermute --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -22077,7 +22077,7 @@
       "surface": "aclnn_c_api",
       "pipe": "mte",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_mte2_transfer",
+      "upstream_abi": "mte2_aic",
       "candidates": [
         "mte2_transfer"
       ],
@@ -22101,7 +22101,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_mte2_transfer",
+        "symbol": "mte2_aic",
         "linked_operator": null,
         "parameters": []
       },
@@ -22109,7 +22109,7 @@
         "kind": "bench_builder",
         "builder_id": "mte2_transfer",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row mte2_transfer --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.mte2_transfer --flush-mb 256",
         "supports_cold_ring": false,
         "catalog_repro_supported": false
       }
@@ -22156,7 +22156,7 @@
         "kind": "bench_builder",
         "builder_id": "muls_add",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row muls_add --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.muls_add --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -22169,7 +22169,7 @@
       "surface": "aclnn_c_api",
       "pipe": "host",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_noop_probe",
+      "upstream_abi": "aclnnInplaceFillScalar",
       "candidates": [
         "noop_probe"
       ],
@@ -22193,7 +22193,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_noop_probe",
+        "symbol": "aclnnInplaceFillScalar",
         "linked_operator": null,
         "parameters": []
       },
@@ -22201,7 +22201,7 @@
         "kind": "bench_builder",
         "builder_id": "noop_probe",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row noop_probe --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.noop_probe --flush-mb 256",
         "supports_cold_ring": false,
         "catalog_repro_supported": false
       }
@@ -22214,7 +22214,7 @@
       "surface": "hccl_collective",
       "pipe": "comm",
       "backend_kind": "hccl_mc2",
-      "upstream_abi": "hccl_npu_moe_distribute_combine_v2",
+      "upstream_abi": "aclnnMoeDistributeCombineV2",
       "candidates": [
         "npu_moe_distribute_combine_v2"
       ],
@@ -22238,7 +22238,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "hccl_npu_moe_distribute_combine_v2",
+        "symbol": "aclnnMoeDistributeCombineV2",
         "linked_operator": null,
         "parameters": []
       },
@@ -22246,7 +22246,7 @@
         "kind": "bench_builder",
         "builder_id": "npu_moe_distribute_combine_v2",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row npu_moe_distribute_combine_v2 --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.npu_moe_distribute_combine_v2 --flush-mb 256",
         "supports_cold_ring": false,
         "catalog_repro_supported": false
       }
@@ -22259,7 +22259,7 @@
       "surface": "hccl_collective",
       "pipe": "comm",
       "backend_kind": "hccl_mc2",
-      "upstream_abi": "hccl_npu_moe_distribute_dispatch_v2",
+      "upstream_abi": "aclnnMoeDistributeDispatchV2",
       "candidates": [
         "npu_moe_distribute_dispatch_v2"
       ],
@@ -22283,7 +22283,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "hccl_npu_moe_distribute_dispatch_v2",
+        "symbol": "aclnnMoeDistributeDispatchV2",
         "linked_operator": null,
         "parameters": []
       },
@@ -22291,7 +22291,7 @@
         "kind": "bench_builder",
         "builder_id": "npu_moe_distribute_dispatch_v2",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row npu_moe_distribute_dispatch_v2 --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.npu_moe_distribute_dispatch_v2 --flush-mb 256",
         "supports_cold_ring": false,
         "catalog_repro_supported": false
       }
@@ -22304,7 +22304,7 @@
       "surface": "hccl_collective",
       "pipe": "comm",
       "backend_kind": "hccl_mc2",
-      "upstream_abi": "hccl_p2p_send_recv",
+      "upstream_abi": "hcclSendRecv",
       "candidates": [
         "p2p_send_recv"
       ],
@@ -22328,7 +22328,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "hccl_p2p_send_recv",
+        "symbol": "hcclSendRecv",
         "linked_operator": null,
         "parameters": []
       },
@@ -22336,7 +22336,7 @@
         "kind": "bench_builder",
         "builder_id": "p2p_send_recv",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row p2p_send_recv --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.p2p_send_recv --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -22349,7 +22349,7 @@
       "surface": "aclnn_c_api",
       "pipe": "mte",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_pinned_copy",
+      "upstream_abi": "aclrtMemcpyAsync",
       "candidates": [
         "pinned_copy"
       ],
@@ -22373,7 +22373,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_pinned_copy",
+        "symbol": "aclrtMemcpyAsync",
         "linked_operator": null,
         "parameters": []
       },
@@ -22381,7 +22381,7 @@
         "kind": "bench_builder",
         "builder_id": "pinned_copy",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row pinned_copy --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.pinned_copy --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -22394,7 +22394,7 @@
       "surface": "aclnn_c_api",
       "pipe": "mte",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_ple_lookup",
+      "upstream_abi": "aclnnEmbedding",
       "candidates": [
         "ple_lookup"
       ],
@@ -22418,7 +22418,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_ple_lookup",
+        "symbol": "aclnnEmbedding",
         "linked_operator": null,
         "parameters": []
       },
@@ -22426,7 +22426,7 @@
         "kind": "bench_builder",
         "builder_id": "ple_lookup",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row ple_lookup --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.ple_lookup --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -22439,7 +22439,7 @@
       "surface": "aclnn_c_api",
       "pipe": "mixed",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_pool_key_indexer",
+      "upstream_abi": "aclnnPoolKeyIndexer",
       "candidates": [
         "pool_key_indexer"
       ],
@@ -22463,7 +22463,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_pool_key_indexer",
+        "symbol": "aclnnPoolKeyIndexer",
         "linked_operator": null,
         "parameters": []
       },
@@ -22471,7 +22471,7 @@
         "kind": "bench_builder",
         "builder_id": "pool_key_indexer",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row pool_key_indexer --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.pool_key_indexer --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -22484,7 +22484,7 @@
       "surface": "aclnn_c_api",
       "pipe": "cube",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_quant_matmul",
+      "upstream_abi": "aclnnQuantMatmulWeightNz",
       "candidates": [
         "quant_matmul"
       ],
@@ -22513,7 +22513,7 @@
       "catalog_abi_id": "sha256:6f6b5afdbb6770ea852f79d4c69d53ddd73c5d08316eed3c2c8d35ea5b7cae6d",
       "c_abi_slots": {
         "kind": "aclnn_c_api",
-        "symbol": "aclnn_quant_matmul",
+        "symbol": "aclnnQuantMatmulWeightNz",
         "linked_operator": "aclnnQuantMatmulV4",
         "parameters": []
       },
@@ -22521,7 +22521,7 @@
         "kind": "bench_builder",
         "builder_id": "quant_matmul",
         "catalog_operator": "aclnnQuantMatmulV4",
-        "command": "mindie-profiler repro-op --row aclnnQuantMatmulV4 --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.quant_matmul --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -22534,7 +22534,7 @@
       "surface": "hccl_collective",
       "pipe": "comm",
       "backend_kind": "hccl_mc2",
-      "upstream_abi": "hccl_quantized_all_reduce",
+      "upstream_abi": "hcclAllReduceInt8",
       "candidates": [
         "quantized_all_reduce"
       ],
@@ -22558,7 +22558,7 @@
       "catalog_abi_id": "sha256:6071d9a7cf7f737afed646569cefc7b105d4aa91d0bcbd526226d2f9f0247948",
       "c_abi_slots": {
         "kind": "torch_schema",
-        "symbol": "hccl_quantized_all_reduce",
+        "symbol": "hcclAllReduceInt8",
         "linked_operator": "HcclAllReduce",
         "parameters": []
       },
@@ -22566,7 +22566,7 @@
         "kind": "bench_builder",
         "builder_id": "quantized_all_reduce",
         "catalog_operator": "HcclAllReduce",
-        "command": "mindie-profiler repro-op --row HcclAllReduce --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.quantized_all_reduce --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -22579,7 +22579,7 @@
       "surface": "aclnn_c_api",
       "pipe": "mixed",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_recurrent_gated_delta_rule",
+      "upstream_abi": "aclnnRecurrentGatedDeltaRule",
       "candidates": [
         "recurrent_gated_delta_rule"
       ],
@@ -22603,7 +22603,7 @@
       "catalog_abi_id": "sha256:eb20a88a132f85144b184c614958f93ffb13a1d61b917e805e19f240658ebfda",
       "c_abi_slots": {
         "kind": "torch_schema",
-        "symbol": "aclnn_recurrent_gated_delta_rule",
+        "symbol": "aclnnRecurrentGatedDeltaRule",
         "linked_operator": "RecurrentGatedDeltaRule",
         "parameters": []
       },
@@ -22611,7 +22611,7 @@
         "kind": "bench_builder",
         "builder_id": "recurrent_gated_delta_rule",
         "catalog_operator": "RecurrentGatedDeltaRule",
-        "command": "mindie-profiler repro-op --row RecurrentGatedDeltaRule --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.recurrent_gated_delta_rule --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -22624,7 +22624,7 @@
       "surface": "aclnn_c_api",
       "pipe": "vector",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_recurrent_gdn_recover_ssm",
+      "upstream_abi": "aclnnRecurrentGatedDeltaRule",
       "candidates": [
         "recurrent_gdn_recover_ssm"
       ],
@@ -22648,7 +22648,7 @@
       "catalog_abi_id": "sha256:e2da00a27c7703b5eb724032a9661cfc6545f0e841f5acb747b08716488e14d9",
       "c_abi_slots": {
         "kind": "torch_schema",
-        "symbol": "aclnn_recurrent_gdn_recover_ssm",
+        "symbol": "aclnnRecurrentGatedDeltaRule",
         "linked_operator": "FusedRecurrentGatedDeltaRule",
         "parameters": []
       },
@@ -22656,7 +22656,7 @@
         "kind": "bench_builder",
         "builder_id": "recurrent_gdn_recover_ssm",
         "catalog_operator": "FusedRecurrentGatedDeltaRule",
-        "command": "mindie-profiler repro-op --row FusedRecurrentGatedDeltaRule --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.recurrent_gdn_recover_ssm --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -22669,7 +22669,7 @@
       "surface": "hccl_collective",
       "pipe": "comm",
       "backend_kind": "hccl_mc2",
-      "upstream_abi": "hccl_recv",
+      "upstream_abi": "hcclRecv",
       "candidates": [
         "recv"
       ],
@@ -22693,7 +22693,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "hccl_recv",
+        "symbol": "hcclRecv",
         "linked_operator": null,
         "parameters": []
       },
@@ -22701,7 +22701,7 @@
         "kind": "bench_builder",
         "builder_id": "recv",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row recv --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.recv --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -22714,7 +22714,7 @@
       "surface": "hccl_collective",
       "pipe": "comm",
       "backend_kind": "hccl_mc2",
-      "upstream_abi": "hccl_reduce_scatter",
+      "upstream_abi": "hcclReduceScatter",
       "candidates": [
         "reduce_scatter"
       ],
@@ -22738,7 +22738,7 @@
       "catalog_abi_id": "sha256:acdd307e4d086d328b2b6358a8dfd4149ddc08f9cc025df1cc18d7b79cec81c7",
       "c_abi_slots": {
         "kind": "torch_schema",
-        "symbol": "hccl_reduce_scatter",
+        "symbol": "hcclReduceScatter",
         "linked_operator": "HcclReduceScatter",
         "parameters": []
       },
@@ -22746,7 +22746,7 @@
         "kind": "bench_builder",
         "builder_id": "reduce_scatter",
         "catalog_operator": "HcclReduceScatter",
-        "command": "mindie-profiler repro-op --row HcclReduceScatter --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.reduce_scatter --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -22759,7 +22759,7 @@
       "surface": "hccl_collective",
       "pipe": "comm",
       "backend_kind": "hccl_mc2",
-      "upstream_abi": "hccl_reduce_scatter_tensor",
+      "upstream_abi": "hcclReduceScatter",
       "candidates": [
         "reduce_scatter_tensor"
       ],
@@ -22783,7 +22783,7 @@
       "catalog_abi_id": "sha256:acdd307e4d086d328b2b6358a8dfd4149ddc08f9cc025df1cc18d7b79cec81c7",
       "c_abi_slots": {
         "kind": "torch_schema",
-        "symbol": "hccl_reduce_scatter_tensor",
+        "symbol": "hcclReduceScatter",
         "linked_operator": "HcclReduceScatter",
         "parameters": []
       },
@@ -22791,7 +22791,7 @@
         "kind": "bench_builder",
         "builder_id": "reduce_scatter_tensor",
         "catalog_operator": "HcclReduceScatter",
-        "command": "mindie-profiler repro-op --row HcclReduceScatter --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.reduce_scatter_tensor --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -22804,7 +22804,7 @@
       "surface": "hccl_collective",
       "pipe": "comm",
       "backend_kind": "hccl_mc2",
-      "upstream_abi": "hccl_reducescatter",
+      "upstream_abi": "hcclReduceScatter",
       "candidates": [
         "reducescatter"
       ],
@@ -22828,7 +22828,7 @@
       "catalog_abi_id": "sha256:acdd307e4d086d328b2b6358a8dfd4149ddc08f9cc025df1cc18d7b79cec81c7",
       "c_abi_slots": {
         "kind": "torch_schema",
-        "symbol": "hccl_reducescatter",
+        "symbol": "hcclReduceScatter",
         "linked_operator": "HcclReduceScatter",
         "parameters": []
       },
@@ -22836,7 +22836,7 @@
         "kind": "bench_builder",
         "builder_id": "reducescatter",
         "catalog_operator": "HcclReduceScatter",
-        "command": "mindie-profiler repro-op --row HcclReduceScatter --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.reducescatter --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -22883,7 +22883,7 @@
         "kind": "bench_builder",
         "builder_id": "rejection_sampler",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row rejection_sampler --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.rejection_sampler --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -22896,7 +22896,7 @@
       "surface": "aclnn_c_api",
       "pipe": "vector",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_rms_norm",
+      "upstream_abi": "aclnnRmsNorm",
       "candidates": [
         "rms_norm"
       ],
@@ -22920,7 +22920,7 @@
       "catalog_abi_id": "sha256:1b0f7a26c8651cdabcf5927776503f9dbb1260981bb4ddc7d93c7acc55cb33f9",
       "c_abi_slots": {
         "kind": "torch_schema",
-        "symbol": "aclnn_rms_norm",
+        "symbol": "aclnnRmsNorm",
         "linked_operator": "aclnnRmsNorm",
         "parameters": []
       },
@@ -22928,7 +22928,7 @@
         "kind": "bench_builder",
         "builder_id": "rms_norm",
         "catalog_operator": "aclnnRmsNorm",
-        "command": "mindie-profiler repro-op --row aclnnRmsNorm --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.rms_norm --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": true
       }
@@ -22975,7 +22975,7 @@
         "kind": "bench_builder",
         "builder_id": "rms_norm_gated",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row rms_norm_gated --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.rms_norm_gated --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -22988,7 +22988,7 @@
       "surface": "aclnn_c_api",
       "pipe": "vector",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_rms_norm_quant",
+      "upstream_abi": "aclnnRmsNormDynamicQuant",
       "candidates": [
         "rms_norm_quant"
       ],
@@ -23017,7 +23017,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_rms_norm_quant",
+        "symbol": "aclnnRmsNormDynamicQuant",
         "linked_operator": null,
         "parameters": []
       },
@@ -23025,7 +23025,7 @@
         "kind": "bench_builder",
         "builder_id": "rms_norm_quant",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row rms_norm_quant --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.rms_norm_quant --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -23038,7 +23038,7 @@
       "surface": "aclnn_c_api",
       "pipe": "vector",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_rotary_embedding",
+      "upstream_abi": "aclnnApplyRotaryPosEmbV2",
       "candidates": [
         "rotary_embedding"
       ],
@@ -23062,7 +23062,7 @@
       "catalog_abi_id": "sha256:6e4222ffb8e63e0fda075ccea30d94600e853d4b8571e5f5c3aa2db639412843",
       "c_abi_slots": {
         "kind": "aclnn_c_api",
-        "symbol": "aclnn_rotary_embedding",
+        "symbol": "aclnnApplyRotaryPosEmbV2",
         "linked_operator": "aclnnApplyRotaryPosEmbV2",
         "parameters": []
       },
@@ -23070,7 +23070,7 @@
         "kind": "bench_builder",
         "builder_id": "rotary_embedding",
         "catalog_operator": "aclnnApplyRotaryPosEmbV2",
-        "command": "mindie-profiler repro-op --row aclnnApplyRotaryPosEmbV2 --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.rotary_embedding --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": true
       }
@@ -23083,7 +23083,7 @@
       "surface": "aclnn_c_api",
       "pipe": "mte",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_scatter_index_cache",
+      "upstream_abi": "aclnnScatterNdUpdate",
       "candidates": [
         "scatter_index_cache"
       ],
@@ -23107,7 +23107,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_scatter_index_cache",
+        "symbol": "aclnnScatterNdUpdate",
         "linked_operator": null,
         "parameters": []
       },
@@ -23115,7 +23115,7 @@
         "kind": "bench_builder",
         "builder_id": "scatter_index_cache",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row scatter_index_cache --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.scatter_index_cache --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -23128,7 +23128,7 @@
       "surface": "aclnn_c_api",
       "pipe": "mte",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_scatter_pa_kv_cache",
+      "upstream_abi": "aclnnScatterPaKvCache",
       "candidates": [
         "scatter_pa_kv_cache"
       ],
@@ -23152,7 +23152,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_scatter_pa_kv_cache",
+        "symbol": "aclnnScatterPaKvCache",
         "linked_operator": null,
         "parameters": []
       },
@@ -23160,7 +23160,7 @@
         "kind": "bench_builder",
         "builder_id": "scatter_pa_kv_cache",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row scatter_pa_kv_cache --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.scatter_pa_kv_cache --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -23173,7 +23173,7 @@
       "surface": "hccl_collective",
       "pipe": "comm",
       "backend_kind": "hccl_mc2",
-      "upstream_abi": "hccl_send",
+      "upstream_abi": "hcclSend",
       "candidates": [
         "send"
       ],
@@ -23197,7 +23197,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "hccl_send",
+        "symbol": "hcclSend",
         "linked_operator": null,
         "parameters": []
       },
@@ -23205,7 +23205,7 @@
         "kind": "bench_builder",
         "builder_id": "send",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row send --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.send --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -23218,7 +23218,7 @@
       "surface": "hccl_collective",
       "pipe": "comm",
       "backend_kind": "hccl_mc2",
-      "upstream_abi": "hccl_send_recv",
+      "upstream_abi": "hcclSendRecv",
       "candidates": [
         "send_recv"
       ],
@@ -23242,7 +23242,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "hccl_send_recv",
+        "symbol": "hcclSendRecv",
         "linked_operator": null,
         "parameters": []
       },
@@ -23250,7 +23250,7 @@
         "kind": "bench_builder",
         "builder_id": "send_recv",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row send_recv --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.send_recv --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -23263,7 +23263,7 @@
       "surface": "aclnn_c_api",
       "pipe": "vector",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_sigmoid",
+      "upstream_abi": "aclnnSigmoid",
       "candidates": [
         "sigmoid"
       ],
@@ -23287,7 +23287,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_sigmoid",
+        "symbol": "aclnnSigmoid",
         "linked_operator": null,
         "parameters": []
       },
@@ -23295,7 +23295,7 @@
         "kind": "bench_builder",
         "builder_id": "sigmoid",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row sigmoid --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.sigmoid --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -23308,7 +23308,7 @@
       "surface": "aclnn_c_api",
       "pipe": "vector",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_silu_mul",
+      "upstream_abi": "aclnnSilu",
       "candidates": [
         "silu_mul"
       ],
@@ -23332,7 +23332,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_silu_mul",
+        "symbol": "aclnnSilu",
         "linked_operator": null,
         "parameters": []
       },
@@ -23340,7 +23340,7 @@
         "kind": "bench_builder",
         "builder_id": "silu_mul",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row silu_mul --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.silu_mul --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -23387,7 +23387,7 @@
         "kind": "bench_builder",
         "builder_id": "situ_activation",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row situ_activation --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.situ_activation --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -23400,7 +23400,7 @@
       "surface": "aclnn_c_api",
       "pipe": "vector",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_softmax",
+      "upstream_abi": "aclnnSoftmaxV2",
       "candidates": [
         "softmax"
       ],
@@ -23424,7 +23424,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_softmax",
+        "symbol": "aclnnSoftmaxV2",
         "linked_operator": null,
         "parameters": []
       },
@@ -23432,7 +23432,7 @@
         "kind": "bench_builder",
         "builder_id": "softmax",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row softmax --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.softmax --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -23445,7 +23445,7 @@
       "surface": "aclnn_c_api",
       "pipe": "mixed",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_sparse_flash_attention",
+      "upstream_abi": "aclnnSparseFlashAttention",
       "candidates": [
         "sparse_flash_attention"
       ],
@@ -23469,7 +23469,7 @@
       "catalog_abi_id": "sha256:5b2625f6f47edbde83ef9212cf7526d52947aa3b17fe23a9fd30344859e82003",
       "c_abi_slots": {
         "kind": "torch_schema",
-        "symbol": "aclnn_sparse_flash_attention",
+        "symbol": "aclnnSparseFlashAttention",
         "linked_operator": "SparseFlashAttention",
         "parameters": []
       },
@@ -23477,7 +23477,7 @@
         "kind": "bench_builder",
         "builder_id": "sparse_flash_attention",
         "catalog_operator": "SparseFlashAttention",
-        "command": "mindie-profiler repro-op --row SparseFlashAttention --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.sparse_flash_attention --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -23524,7 +23524,7 @@
         "kind": "bench_builder",
         "builder_id": "split_qkv_rmsnorm_rope",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row split_qkv_rmsnorm_rope --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.split_qkv_rmsnorm_rope --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -23571,7 +23571,7 @@
         "kind": "bench_builder",
         "builder_id": "ssm_state_gather",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row ssm_state_gather --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.ssm_state_gather --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -23618,7 +23618,7 @@
         "kind": "bench_builder",
         "builder_id": "ssm_state_scatter",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row ssm_state_scatter --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.ssm_state_scatter --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -23631,7 +23631,7 @@
       "surface": "aclnn_c_api",
       "pipe": "mte",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_stream_read_probe",
+      "upstream_abi": "aclnnInplaceCopy",
       "candidates": [
         "stream_read_probe"
       ],
@@ -23655,7 +23655,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_stream_read_probe",
+        "symbol": "aclnnInplaceCopy",
         "linked_operator": null,
         "parameters": []
       },
@@ -23663,7 +23663,7 @@
         "kind": "bench_builder",
         "builder_id": "stream_read_probe",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row stream_read_probe --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.stream_read_probe --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -23676,7 +23676,7 @@
       "surface": "torch_npu_op",
       "pipe": "mte",
       "backend_kind": "torch_npu",
-      "upstream_abi": "aclnn_strided_gather",
+      "upstream_abi": "aclnnIndexSelect",
       "candidates": [
         "strided_gather"
       ],
@@ -23700,7 +23700,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_strided_gather",
+        "symbol": "aclnnIndexSelect",
         "linked_operator": null,
         "parameters": []
       },
@@ -23708,7 +23708,7 @@
         "kind": "bench_builder",
         "builder_id": "strided_gather",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row strided_gather --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.strided_gather --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -23721,7 +23721,7 @@
       "surface": "aclnn_c_api",
       "pipe": "vector",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_swiglu",
+      "upstream_abi": "aclnnSwiGlu",
       "candidates": [
         "swiglu"
       ],
@@ -23745,7 +23745,7 @@
       "catalog_abi_id": "sha256:0e947c31721ffc302bb1fefbd90eab3d66c5d4b388e0ef8d764f2d3844644aae",
       "c_abi_slots": {
         "kind": "torch_schema",
-        "symbol": "aclnn_swiglu",
+        "symbol": "aclnnSwiGlu",
         "linked_operator": "aclnnSwiGlu",
         "parameters": []
       },
@@ -23753,7 +23753,7 @@
         "kind": "bench_builder",
         "builder_id": "swiglu",
         "catalog_operator": "aclnnSwiGlu",
-        "command": "mindie-profiler repro-op --row aclnnSwiGlu --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.swiglu --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": true
       }
@@ -23766,7 +23766,7 @@
       "surface": "aclnn_c_api",
       "pipe": "vector",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_swiglu_dynamic_quant",
+      "upstream_abi": "aclnnSwigluQuant",
       "candidates": [
         "swiglu_dynamic_quant"
       ],
@@ -23795,7 +23795,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_swiglu_dynamic_quant",
+        "symbol": "aclnnSwigluQuant",
         "linked_operator": null,
         "parameters": []
       },
@@ -23803,7 +23803,7 @@
         "kind": "bench_builder",
         "builder_id": "swiglu_dynamic_quant",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row swiglu_dynamic_quant --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.swiglu_dynamic_quant --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -23816,7 +23816,7 @@
       "surface": "aclnn_c_api",
       "pipe": "vector",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_swiglu_oai",
+      "upstream_abi": "aclnnSwiGluOai",
       "candidates": [
         "swiglu_oai"
       ],
@@ -23840,7 +23840,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_swiglu_oai",
+        "symbol": "aclnnSwiGluOai",
         "linked_operator": null,
         "parameters": []
       },
@@ -23848,7 +23848,7 @@
         "kind": "bench_builder",
         "builder_id": "swiglu_oai",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row swiglu_oai --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.swiglu_oai --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -23861,7 +23861,7 @@
       "surface": "torch_npu_op",
       "pipe": "mte",
       "backend_kind": "torch_npu",
-      "upstream_abi": "aclnn_tensor_copy",
+      "upstream_abi": "aclnnInplaceCopy",
       "candidates": [
         "tensor_copy"
       ],
@@ -23885,7 +23885,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_tensor_copy",
+        "symbol": "aclnnInplaceCopy",
         "linked_operator": null,
         "parameters": []
       },
@@ -23893,7 +23893,7 @@
         "kind": "bench_builder",
         "builder_id": "tensor_copy",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row tensor_copy --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.tensor_copy --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -23906,7 +23906,7 @@
       "surface": "torch_npu_op",
       "pipe": "vector",
       "backend_kind": "torch_npu",
-      "upstream_abi": "aclnn_tensor_fill",
+      "upstream_abi": "aclnnInplaceZero",
       "candidates": [
         "tensor_fill"
       ],
@@ -23930,7 +23930,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_tensor_fill",
+        "symbol": "aclnnInplaceZero",
         "linked_operator": null,
         "parameters": []
       },
@@ -23938,7 +23938,7 @@
         "kind": "bench_builder",
         "builder_id": "tensor_fill",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row tensor_fill --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.tensor_fill --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -23951,7 +23951,7 @@
       "surface": "torch_npu_op",
       "pipe": "mte",
       "backend_kind": "torch_npu",
-      "upstream_abi": "aclnn_tensor_pad",
+      "upstream_abi": "aclnnPadV3",
       "candidates": [
         "tensor_pad"
       ],
@@ -23975,7 +23975,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_tensor_pad",
+        "symbol": "aclnnPadV3",
         "linked_operator": null,
         "parameters": []
       },
@@ -23983,7 +23983,7 @@
         "kind": "bench_builder",
         "builder_id": "tensor_pad",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row tensor_pad --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.tensor_pad --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -23996,7 +23996,7 @@
       "surface": "torch_npu_op",
       "pipe": "vector",
       "backend_kind": "torch_npu",
-      "upstream_abi": "aclnn_vector_add",
+      "upstream_abi": "aclnnAdd",
       "candidates": [
         "vector_add"
       ],
@@ -24020,7 +24020,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_vector_add",
+        "symbol": "aclnnAdd",
         "linked_operator": null,
         "parameters": []
       },
@@ -24028,7 +24028,7 @@
         "kind": "bench_builder",
         "builder_id": "vector_add",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row vector_add --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.vector_add --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -24041,7 +24041,7 @@
       "surface": "torch_npu_op",
       "pipe": "vector",
       "backend_kind": "torch_npu",
-      "upstream_abi": "aclnn_vector_mul_gate",
+      "upstream_abi": "aclnnMul",
       "candidates": [
         "vector_mul_gate"
       ],
@@ -24065,7 +24065,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_vector_mul_gate",
+        "symbol": "aclnnMul",
         "linked_operator": null,
         "parameters": []
       },
@@ -24073,7 +24073,7 @@
         "kind": "bench_builder",
         "builder_id": "vector_mul_gate",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row vector_mul_gate --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.vector_mul_gate --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -24086,7 +24086,7 @@
       "surface": "aclnn_c_api",
       "pipe": "mte",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_vector_pack_indices",
+      "upstream_abi": "aclnnIndexSelect",
       "candidates": [
         "vector_pack_indices"
       ],
@@ -24110,7 +24110,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_vector_pack_indices",
+        "symbol": "aclnnIndexSelect",
         "linked_operator": null,
         "parameters": []
       },
@@ -24118,7 +24118,7 @@
         "kind": "bench_builder",
         "builder_id": "vector_pack_indices",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row vector_pack_indices --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.vector_pack_indices --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }
@@ -24131,7 +24131,7 @@
       "surface": "aclnn_c_api",
       "pipe": "mte",
       "backend_kind": "cann_aclnn",
-      "upstream_abi": "aclnn_vocab_embedding",
+      "upstream_abi": "aclnnEmbedding",
       "candidates": [
         "vocab_embedding"
       ],
@@ -24155,7 +24155,7 @@
       "catalog_abi_id": null,
       "c_abi_slots": {
         "kind": "bench_builder",
-        "symbol": "aclnn_vocab_embedding",
+        "symbol": "aclnnEmbedding",
         "linked_operator": null,
         "parameters": []
       },
@@ -24163,7 +24163,7 @@
         "kind": "bench_builder",
         "builder_id": "vocab_embedding",
         "catalog_operator": null,
-        "command": "mindie-profiler repro-op --row vocab_embedding --flush-mb 256",
+        "command": "mindie-profiler repro-op --abi-id builder.vocab_embedding --flush-mb 256",
         "supports_cold_ring": true,
         "catalog_repro_supported": false
       }

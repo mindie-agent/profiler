@@ -267,10 +267,11 @@ def read_registry_span(
     actual_end = s
     fam_tag = family.strip() if family and family.strip() else None
 
-    for off_start, off_end, _op_name, _fam in spans:
+    active_spans = () if s >= e else spans
+    for off_start, off_end, _op_name, _fam in active_spans:
         if off_end <= s:
             continue
-        if off_start >= e and items:
+        if off_start >= e:
             break
         raw_row = json.loads(data[off_start:off_end].decode("utf-8"))
         row = _compact_list_row(raw_row, include_pipe=True)
