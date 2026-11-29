@@ -203,8 +203,29 @@ def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+_HEADER_LEN_FMT = "<Q"
+_HEADER_LEN_BYTES = struct.calcsize(_HEADER_LEN_FMT)
+
+
 def _header_path(path: str | Path) -> Path:
     return Path(path)
+
+
+def _read_exact(handle: Any, size: int) -> bytes:
+    """Read up to ``size`` bytes from an unbuffered binary stream without over-reading."""
+    chunks: list[bytes] = []
+    remaining = size
+    while remaining > 0:
+        chunk = handle.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    if not chunks:
+        return b""
+    if len(chunks) == 1:
+        return chunks[0]
+    return b"".join(chunks)
 
 
 def read_safetensors_header(
@@ -228,22 +249,22 @@ def read_safetensors_header(
         size = file_path.stat().st_size
         if not stat.S_ISREG(file_path.stat().st_mode):
             raise SafetensorsError(f"not a regular file: {file_path}")
-        with file_path.open("rb") as handle:
-            prefix = handle.read(8)
-            if len(prefix) != 8:
+        with file_path.open("rb", buffering=0) as handle:
+            prefix = _read_exact(handle, _HEADER_LEN_BYTES)
+            if len(prefix) != _HEADER_LEN_BYTES:
                 raise SafetensorsError(f"truncated length prefix: {file_path}")
-            (header_len,) = struct.unpack("<Q", prefix)
+            (header_len,) = struct.unpack(_HEADER_LEN_FMT, prefix)
             if header_len == 0:
                 raise SafetensorsError(f"empty header: {file_path}")
             if header_len > max_header_bytes:
                 raise SafetensorsError(
                     f"header length {header_len} exceeds bound {max_header_bytes}: {file_path}"
                 )
-            if header_len > size - 8:
+            if header_len > size - _HEADER_LEN_BYTES:
                 raise SafetensorsError(
-                    f"header length {header_len} exceeds file payload size {size - 8}: {file_path}"
+                    f"header length {header_len} exceeds file payload size {size - _HEADER_LEN_BYTES}: {file_path}"
                 )
-            raw = handle.read(header_len)
+            raw = _read_exact(handle, header_len)
     except TimeoutError:
         raise
     except OSError as exc:
@@ -257,7 +278,7 @@ def read_safetensors_header(
     if not isinstance(header, dict):
         raise SafetensorsError(f"header is not a JSON object: {file_path}")
     if with_sizes:
-        return header, header_len + 8, size - header_len - 8
+        return header, header_len + _HEADER_LEN_BYTES, size - header_len - _HEADER_LEN_BYTES
     return header
 
 

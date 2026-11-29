@@ -410,13 +410,24 @@ def _extract_peak_dict(doc: Mapping[str, Any], *, device_id: int) -> Mapping[str
     if isinstance(doc.get("peak"), Mapping):
         return doc["peak"]
     devices = doc.get("devices")
-    if isinstance(devices, list) and devices:
+    if isinstance(devices, list):
         for item in devices:
-            if isinstance(item, Mapping) and item.get("device_id") == device_id and isinstance(item.get("peak"), Mapping):
-                return item["peak"]
-        first = devices[0]
-        if isinstance(first, Mapping) and isinstance(first.get("peak"), Mapping):
-            return first["peak"]
+            if (
+                isinstance(item, Mapping)
+                and not isinstance(item.get("device_id"), bool)
+                and item.get("device_id") == device_id
+            ):
+                peak = item.get("peak")
+                return peak if isinstance(peak, Mapping) else {}
+        return {
+            "missing_device_id": device_id,
+            "reason": f"device_id_{device_id}_missing",
+            "available_device_ids": [
+                item.get("device_id")
+                for item in devices
+                if isinstance(item, Mapping) and "device_id" in item
+            ],
+        }
     return doc
 
 
@@ -445,10 +456,29 @@ def _run_compare(argv: Sequence[str]) -> int:
 
     base_doc = _read_json_object(Path(base_raw).expanduser())
     cand_doc = _read_json_object(Path(cand_raw).expanduser())
-    result = compare_peaks(
-        _extract_peak_dict(base_doc, device_id=args.device_id),
-        _extract_peak_dict(cand_doc, device_id=args.device_id),
-    )
+    base_peak = _extract_peak_dict(base_doc, device_id=args.device_id)
+    cand_peak = _extract_peak_dict(cand_doc, device_id=args.device_id)
+    result = compare_peaks(base_peak, cand_peak)
+    missing_reasons: list[dict[str, str]] = []
+    for side, extracted in (("baseline", base_peak), ("candidate", cand_peak)):
+        missing_dev = extracted.get("missing_device_id")
+        if missing_dev is not None:
+            available = extracted.get("available_device_ids")
+            missing_reasons.append({
+                "code": f"device_id_{missing_dev}_missing",
+                "message": (
+                    f"{side} report has no peak for requested device_id={missing_dev} "
+                    f"(available: {available})"
+                ),
+            })
+    if missing_reasons:
+        result = {
+            **result,
+            "comparable": False,
+            "reasons": missing_reasons,
+            "delta_bytes": None,
+            "ratio": None,
+        }
     _emit_output(result, args.output)
     return _exit_code("ok") if result.get("comparable") else _exit_code("incomparable")
 

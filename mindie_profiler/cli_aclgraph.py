@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import functools
 import json
+import math
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -285,6 +286,13 @@ def _run_launch_floor(argv: Sequence[str]) -> int:
     except ACLGraphModelError as exc:
         raise ProfilerUsageError(f"aclgraph launch-floor: {exc}") from exc
 
+    if args.device_us is not None and (not math.isfinite(args.device_us) or args.device_us < 0):
+        raise ProfilerUsageError("--device-us must be a non-negative finite number")
+    if args.launch_us_per_op is not None and (
+        not math.isfinite(args.launch_us_per_op) or args.launch_us_per_op < 0
+    ):
+        raise ProfilerUsageError("--launch-us-per-op must be a non-negative finite number")
+
     payload: dict[str, Any] = {
         "ok": 1,
         "r": "launch-floor",
@@ -296,14 +304,13 @@ def _run_launch_floor(argv: Sequence[str]) -> int:
         if args.op_count < 0:
             raise ProfilerUsageError("--op-count must be non-negative")
         per_op = float(args.launch_us_per_op) if args.launch_us_per_op is not None else float(floor_us)
-        if per_op < 0:
-            raise ProfilerUsageError("--launch-us-per-op must be non-negative")
         us_digits = int(cfg["us_round_digits"])
         total_floor = round(args.op_count * per_op, us_digits)
-        dev_us = float(args.device_us) if args.device_us is not None else 0.0
         payload["flr_us"] = total_floor
-        payload["dev_us"] = round(dev_us, us_digits)
-        payload["bnd"] = "host" if (dev_us > 0 and total_floor >= dev_us) else "device"
+        if args.device_us is not None:
+            dev_us = float(args.device_us)
+            payload["dev_us"] = round(dev_us, us_digits)
+            payload["bnd"] = "host" if total_floor >= dev_us else "device"
     return _emit_compact(payload, ("ok", "r", "mode", "us", "sk"), args.output)
 
 

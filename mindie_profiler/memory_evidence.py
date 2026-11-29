@@ -43,8 +43,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
-from urllib.parse import quote
 
+from .events import ProfilerQueryError, ProfilerSchemaError
 from .memory_db import load_memory_record_sqlite, load_npu_mem_sqlite, load_op_memory_sqlite
 from .memory_sampler import (
     BoundedMemorySampler,
@@ -53,6 +53,7 @@ from .memory_sampler import (
     SNAPSHOT_SCHEMA,
     sampled_peak_to_snapshot,
 )
+from .sql import open_readonly
 
 SCHEMA_VERSION = "mindie-memory-evidence/1"
 MODULE_MEM_SCHEMA = "mindie-msprof-module-mem/1"
@@ -338,17 +339,12 @@ def _sha256_file(path: Path) -> str:
 
 
 def _read_only_connection(path: Path, timeout_s: float) -> sqlite3.Connection:
-    if not path.is_file():
-        raise MemoryEvidenceError("sqlite_file_missing", f"DB not found: {path}")
-    uri = "file:" + quote(str(path.resolve()), safe="/") + "?mode=ro"
-    busy_timeout_s = max(3.0, float(timeout_s))
     try:
-        con = sqlite3.connect(uri, uri=True, timeout=busy_timeout_s)
-    except sqlite3.Error as exc:
+        return open_readonly(path, timeout_s=timeout_s, allow_pragma=True)
+    except ProfilerSchemaError as exc:
+        raise MemoryEvidenceError("sqlite_file_missing", f"DB not found: {path}") from exc
+    except (ProfilerQueryError, sqlite3.Error) as exc:
         raise MemoryEvidenceError("sqlite_open_failed", f"cannot open DB read-only: {exc}") from exc
-    con.execute("PRAGMA query_only = ON")
-    con.execute(f"PRAGMA busy_timeout = {int(busy_timeout_s * 1000)}")
-    return con
 
 
 def _table_columns(con: sqlite3.Connection, table: str) -> set[str]:
@@ -407,6 +403,7 @@ def load_npu_module_mem_sqlite(
         raise MemoryEvidenceError("sqlite_read_failed", f"NPU_MODULE_MEM read failed: {exc}") from exc
     finally:
         con.set_progress_handler(None, 0)
+        con.set_authorizer(None)
         con.close()
 
     devices: dict[str, dict[str, dict[str, Any]]] = {}

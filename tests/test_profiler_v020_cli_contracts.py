@@ -11,6 +11,8 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import socket
 import socketserver
 import sqlite3
@@ -19,8 +21,10 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -500,3 +504,295 @@ def test_cli_help_runs_without_ijson_or_torch_npu():
     assert "memory" in proc.stdout
     assert "aclgraph" in proc.stdout
     assert "camodel" not in proc.stdout
+
+
+def test_rc5_capture_http_receipt_resume_invalid_port_and_stateless_config(http_server, tmp_path, capsys):
+    endpoint = f"http://127.0.0.1:{http_server.server_port}"
+    receipt = tmp_path / "window.json"
+
+    # 1. Default stateful start -> stop resumes cleanly without explicit --execution-id
+    assert cli_main.main(["capture", "http", "start", "--endpoint", endpoint, "--receipt", str(receipt)]) == 0
+    start_doc = json.loads(capsys.readouterr().out)
+    assert start_doc["status"] == "completed"
+    assert start_doc["execution_id"].startswith("prof-")
+
+    assert cli_main.main(["capture", "http", "stop", "--endpoint", endpoint, "--receipt", str(receipt)]) == 0
+    stop_doc = json.loads(capsys.readouterr().out)
+    assert stop_doc["status"] == "completed"
+    assert stop_doc["execution_id"] == start_doc["execution_id"]
+    assert http_server.requests == ["/start_profile", "/stop_profile"]
+
+    # 2. Repeated stop on unopened window with default args returns exit 1 both times (not exit 2)
+    unopened = tmp_path / "unopened.json"
+    stop_argv = ["capture", "http", "stop", "--endpoint", "http://127.0.0.1:1", "--receipt", str(unopened)]
+    assert cli_main.main(stop_argv) == 1
+    first_stop = json.loads(capsys.readouterr().out)
+    assert cli_main.main(stop_argv) == 1
+    second_stop = json.loads(capsys.readouterr().out)
+    assert second_stop["execution_id"] == first_stop["execution_id"]
+
+    # 3. Conflicting explicit --execution-id or corrupt receipt exits 2
+    assert cli_main.main([
+        "capture", "http", "stop", "--endpoint", endpoint, "--receipt", str(receipt), "--execution-id", "wrong-id"
+    ]) == 2
+    assert "receipt does not match" in capsys.readouterr().err
+
+    bad_receipt = tmp_path / "corrupt.json"
+    bad_receipt.write_text("{not-json", encoding="utf-8")
+    assert cli_main.main(["capture", "http", "stop", "--endpoint", endpoint, "--receipt", str(bad_receipt)]) == 2
+    assert capsys.readouterr().err
+
+    dir_receipt = tmp_path / "dir_receipt"
+    dir_receipt.mkdir()
+    assert cli_main.main(["capture", "http", "stop", "--endpoint", endpoint, "--receipt", str(dir_receipt)]) == 2
+    assert capsys.readouterr().err
+
+    # 4. Out-of-range and zero ports return failed-before-send JSON (exit 1), never uncaught ValueError
+    for bad_ep in ("http://127.0.0.1:65536", "http://127.0.0.1:0"):
+        assert cli_main.main(["capture", "http", "start", "--endpoint", bad_ep]) == 1
+        bad_doc = json.loads(capsys.readouterr().out)
+        assert bad_doc["status"] == "failed"
+        assert bad_doc["request_dispatched"] is False
+
+    # 5. Stateless invalid --profiler-config fails before send with 0 TCP connect attempts
+    before_reqs = len(http_server.requests)
+    for bad_cfg in ('{"profiler":"torch"}', "{bad"):
+        with patch("http.client.HTTPConnection.connect", side_effect=AssertionError("must not connect")):
+            assert cli_main.main([
+                "capture", "http", "start", "--endpoint", endpoint, "--profiler-config", bad_cfg
+            ]) == 1
+        cfg_doc = json.loads(capsys.readouterr().out)
+        assert cfg_doc["status"] == "failed"
+        assert cfg_doc["request_dispatched"] is False
+    assert len(http_server.requests) == before_reqs
+
+    # 6. Stateless valid --profiler-config dispatches normally
+    valid_cfg = json.dumps({"profiler": "torch", "torch_profiler_dir": "./traces"})
+    assert cli_main.main(["capture", "http", "start", "--endpoint", endpoint, "--profiler-config", valid_cfg]) == 0
+    ok_cfg = json.loads(capsys.readouterr().out)
+    assert ok_cfg["status"] == "completed"
+    assert len(http_server.requests) == before_reqs + 1
+
+
+def test_rc6_readonly_sqlite_lock_and_hash_filename_across_memory_and_collector(tmp_path):
+    from mindie_profiler.collector_evidence import _connect_ro as col_ev_ro, inspect_kernel_db_clock_range
+    from mindie_profiler.memory_db import _connect_ro as mem_db_ro, load_npu_mem_sqlite
+    from mindie_profiler.memory_evidence import _read_only_connection, load_npu_module_mem_sqlite
+
+    mod_fixture = Path(__file__).parent / "fixtures" / "profiler_core" / "memory_real_capture" / "npu_module_mem_slice.db"
+    npu_fixture = Path(__file__).parent / "fixtures" / "profiler_core" / "memory_online_a3" / "npu_mem_slice.db"
+    mod_hash = tmp_path / "npu_module_mem#1.db"
+    npu_hash = tmp_path / "npu_mem#2.db"
+    task_hash = tmp_path / "kernel_task#3.db"
+    shutil.copyfile(mod_fixture, mod_hash)
+    shutil.copyfile(npu_fixture, npu_hash)
+    _create_minimal_profiler_db(task_hash)
+
+    for label, conn in (
+        ("memory_evidence", _read_only_connection(mod_hash, 2.0)),
+        ("memory_db", mem_db_ro(npu_hash, 2.0)),
+        ("collector_evidence", col_ev_ro(task_hash, 2.0)),
+    ):
+        with closing(conn):
+            assert conn.execute("PRAGMA query_only").fetchone() == (1,), label
+            for forbidden in (
+                "PRAGMA cache_size",
+                "PRAGMA query_only = OFF",
+                "ATTACH DATABASE ':memory:' AS x",
+                "CREATE TABLE evil (id INTEGER)",
+            ):
+                with pytest.raises(sqlite3.DatabaseError):
+                    conn.execute(forbidden)
+
+    assert load_npu_module_mem_sqlite(mod_hash)["rows"] > 0
+    assert load_npu_mem_sqlite(npu_hash)["rows"] > 0
+    assert inspect_kernel_db_clock_range(task_hash)["row_count"] == 1
+
+
+def test_rc10_capture_shim_lru_max_threads_and_prunes_on_build_and_hit(tmp_path, monkeypatch, capsys):
+    from mindie_profiler import cann_abi, native_capture
+
+    # 1. Verify CLI passes --shim-lru-max into capture_profile
+    seen_caps: list[int] = []
+    orig_capture = native_capture.capture_profile
+
+    def spy_capture(*args, **kwargs):
+        seen_caps.append(int(kwargs["shim_lru_max"]))
+        return orig_capture(*args, **kwargs)
+
+    with patch("mindie_profiler.cli_capture.capture_profile", side_effect=spy_capture):
+        for cap in ("1", "8"):
+            cli_main.main(["capture", "--attach", "review", "--cann-root", "/no-such-cann", "--shim-lru-max", cap])
+            capsys.readouterr()
+    assert seen_caps == [1, 8]
+
+    # 2. Verify ensure_capture_shim_binary honors shim_lru_max on compile AND lowered-limit cache hit
+    cann_root = tmp_path / "cann9"
+    arch_dir = cann_root / "aarch64-linux"
+    (arch_dir / "include" / "acl").mkdir(parents=True)
+    (arch_dir / "lib64").mkdir(parents=True)
+    (cann_root / "tools" / "mspti" / "include").mkdir(parents=True)
+    (cann_root / "tools" / "mspti" / "lib64").mkdir(parents=True)
+    (cann_root / "tools" / "profiler" / "bin").mkdir(parents=True)
+    (arch_dir / "ascend_toolkit_install.info").write_text("version=9.2.1\narch=aarch64\ninnerversion=V100\n")
+    (arch_dir / "include" / "acl" / "acl_rt.h").write_text("void aclrtApiInjectionSetFunc(void);\n")
+    (arch_dir / "include" / "acl" / "acl_prof.h").write_text("#define ACL_PROF_AICORE_SHAPE 1\n")
+    (cann_root / "tools" / "mspti" / "include" / "mspti.h").write_text("/* mspti */\n")
+    (arch_dir / "lib64" / "libascendcl.so").write_bytes(b"\x7fELF")
+    (arch_dir / "lib64" / "libmsprofiler.so").write_bytes(b"\x7fELF")
+    (cann_root / "tools" / "mspti" / "lib64" / "libmspti.so").write_bytes(b"\x7fELF")
+    (cann_root / "tools" / "profiler" / "bin" / "msprof").write_bytes(b"#!/bin/sh\n")
+    install = cann_abi.discover_cann9(cann_root, host_machine="aarch64")
+
+    cache = tmp_path / "shim_cache"
+    cache.mkdir()
+    now = time.time()
+    for idx in range(4):
+        old_so = cache / f"libmindie_cann9_capture_fast_9.0.{idx}_aarch64-linux_{idx:020x}.so"
+        old_so.write_bytes(b"\x7fELF old")
+        stamp = now - (10 - idx) * 60
+        os.utime(old_so, (stamp, stamp))
+
+    compile_calls = 0
+
+    def fake_run(cmd, **kwargs):
+        nonlocal compile_calls
+        compile_calls += 1
+        Path(cmd[cmd.index("-o") + 1]).write_bytes(b"\x7fELF built")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("mindie_profiler._host_exec.which_native", lambda _name: "/usr/bin/gcc")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    # Cold compile with shim_lru_max=2 prunes 5 -> 2
+    built = cann_abi.ensure_capture_shim_binary(install, cache_root=cache, shim_lru_max=2)
+    assert compile_calls == 1
+    assert len(list(cache.glob("libmindie_cann9_capture_*.so"))) == 2
+    assert built.is_file()
+
+    # Warm cache hit with lowered --shim-lru-max 1 via CLI --prepare-session prunes 2 -> 1 without recompiling
+    rc = cli_main.main([
+        "capture", "--prepare-session", "lru_sess",
+        "--cann-root", str(cann_root),
+        "--cache-root", str(cache),
+        "--shm-dir", str(tmp_path / "shm"),
+        "--output-dir", str(tmp_path / "out"),
+        "--shim-lru-max", "1",
+    ])
+    assert rc == 0
+    capsys.readouterr()
+    assert compile_calls == 1
+    survivors = list(cache.glob("libmindie_cann9_capture_*.so"))
+    assert survivors == [built]
+
+
+def test_rc11_memory_compare_missing_device_id_never_substitutes_device_zero(tmp_path, capsys):
+    from mindie_profiler.cli_memory import _extract_peak_dict, attribute_memory, compare_peaks
+
+    rep_base = attribute_memory({
+        "after_infer_hbm": {"0": {"used_bytes": 100, "source_kind": "npu_smi", "measurement_kind": "measured_peak", "is_peak": True}}
+    })
+    rep_cand = attribute_memory({
+        "after_infer_hbm": {"0": {"used_bytes": 150, "source_kind": "npu_smi", "measurement_kind": "measured_peak", "is_peak": True}}
+    })
+
+    # Direct extraction + compare_peaks must never substitute devices[0]
+    extracted_base = _extract_peak_dict(rep_base, device_id=3)
+    extracted_cand = _extract_peak_dict(rep_cand, device_id=3)
+    assert extracted_base["missing_device_id"] == 3
+    direct_cmp = compare_peaks(extracted_base, extracted_cand)
+    assert direct_cmp["comparable"] is False
+    assert direct_cmp["delta_bytes"] is None
+
+    # CLI exits 3 with explicit device_id_3_missing reason
+    base_file = tmp_path / "base_attr.json"
+    cand_file = tmp_path / "cand_attr.json"
+    base_file.write_text(json.dumps(rep_base), encoding="utf-8")
+    cand_file.write_text(json.dumps(rep_cand), encoding="utf-8")
+    assert cli_main.main(["memory", "compare", str(base_file), str(cand_file), "--device-id", "3"]) == 3
+    cli_cmp = json.loads(capsys.readouterr().out)
+    assert cli_cmp["comparable"] is False
+    assert cli_cmp["delta_bytes"] is None
+    assert any(item["code"] == "device_id_3_missing" for item in cli_cmp["reasons"])
+
+    # Matching device_id=0 still compares cleanly with exit 0
+    assert cli_main.main(["memory", "compare", str(base_file), str(cand_file), "--device-id", "0"]) == 0
+    ok_cmp = json.loads(capsys.readouterr().out)
+    assert ok_cmp["comparable"] is True
+    assert ok_cmp["delta_bytes"] == 50.0
+
+
+def test_rc12_aclgraph_launch_floor_omitted_zero_and_negative_device_us(capsys):
+    # Omitted --device-us: emits flr_us only without fabricating dev_us or bnd
+    assert cli_main.main(["aclgraph", "launch-floor", "--op-count", "2"]) == 0
+    raw_omitted = capsys.readouterr().out.strip()
+    assert len(raw_omitted.encode("utf-8")) <= 250
+    doc_omitted = json.loads(raw_omitted)
+    assert doc_omitted["flr_us"] == 2.7
+    assert "dev_us" not in doc_omitted
+    assert "bnd" not in doc_omitted
+
+    # Explicit --device-us 0 with positive flr_us reports bnd="host"
+    assert cli_main.main(["aclgraph", "launch-floor", "--op-count", "2", "--device-us", "0"]) == 0
+    raw_zero = capsys.readouterr().out.strip()
+    assert len(raw_zero.encode("utf-8")) <= 250
+    doc_zero = json.loads(raw_zero)
+    assert doc_zero["flr_us"] == 2.7
+    assert doc_zero["dev_us"] == 0.0
+    assert doc_zero["bnd"] == "host"
+
+    # Explicit --device-us > flr_us reports bnd="device"
+    assert cli_main.main(["aclgraph", "launch-floor", "--op-count", "2", "--device-us", "10.0"]) == 0
+    doc_dev = json.loads(capsys.readouterr().out.strip())
+    assert doc_dev["bnd"] == "device"
+
+    # Negative --device-us exits 2
+    assert cli_main.main(["aclgraph", "launch-floor", "--op-count", "2", "--device-us", "-1"]) == 2
+    assert capsys.readouterr().err
+    assert cli_main.main(["aclgraph", "launch-floor", "--device-us", "-0.5"]) == 2
+    assert capsys.readouterr().err
+
+
+def test_rc14_safetensors_header_unbuffered_os_fd_offset_and_short_reads(tmp_path):
+    shard = tmp_path / "model.safetensors"
+    hdr = b'{"w":{"dtype":"U8","shape":[8192],"data_offsets":[0,8192]}}'
+    hdr += b" " * (-len(hdr) % 8)
+    expected_end = 8 + len(hdr)
+    shard.write_bytes(len(hdr).to_bytes(8, "little") + hdr + bytes(8192))
+
+    # 1. OS-level fd offset must stop at exact 8 + header_len (72), never 4096 buffered read-ahead
+    fd_offsets: list[int] = []
+
+    def _profile(_frame, event, arg):
+        if event == "c_return" and getattr(arg, "__name__", "") == "read":
+            owner = getattr(arg, "__self__", None)
+            if owner is not None and getattr(owner, "name", None) == str(shard):
+                fd_offsets.append(os.lseek(owner.fileno(), 0, os.SEEK_CUR))
+
+    sys.setprofile(_profile)
+    try:
+        parsed, header_bytes, payload_bytes = weight_inspector.read_safetensors_header(shard, with_sizes=True)
+    finally:
+        sys.setprofile(None)
+
+    assert header_bytes == expected_end == 72
+    assert payload_bytes == 8192
+    assert "w" in parsed
+    assert fd_offsets == [8, expected_end]
+
+    # 2. _read_exact handles short reads cleanly without over-reading
+    class _ShortReader:
+        def __init__(self, data: bytes, chunk: int = 3) -> None:
+            self._data = data
+            self._pos = 0
+            self._chunk = chunk
+
+        def read(self, n: int) -> bytes:
+            take = min(n, self._chunk, len(self._data) - self._pos)
+            out = self._data[self._pos : self._pos + take]
+            self._pos += take
+            return out
+
+    reader = _ShortReader(b"0123456789abcdef", chunk=3)
+    assert weight_inspector._read_exact(reader, 8) == b"01234567"
+    assert reader._pos == 8

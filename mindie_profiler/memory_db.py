@@ -33,7 +33,9 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .events import ProfilerQueryError, ProfilerSchemaError
 from .memory_sampler import MemoryEvidenceError
+from .sql import open_readonly
 
 NPU_MEM_SCHEMA_VERSION = "mindie-msprof-npu-mem-sqlite/1"
 
@@ -59,11 +61,12 @@ def _sha256_file(path: Path) -> str:
 
 
 def _connect_ro(db_path: Path, timeout_s: float) -> sqlite3.Connection:
-    busy_timeout_s = max(3.0, float(timeout_s))
-    connection = sqlite3.connect(
-        f"file:{db_path.resolve()}?mode=ro", uri=True, timeout=busy_timeout_s)
-    connection.execute(f"PRAGMA busy_timeout={int(busy_timeout_s * 1000)}")
-    connection.execute("PRAGMA query_only=ON")
+    try:
+        connection = open_readonly(db_path, timeout_s=timeout_s, allow_pragma=True)
+    except ProfilerSchemaError as exc:
+        raise MemoryEvidenceError("db_missing", f"memory DB not found: {db_path}") from exc
+    except (ProfilerQueryError, sqlite3.Error) as exc:
+        raise MemoryEvidenceError("db_open_failed", f"cannot open DB read-only: {exc}") from exc
     deadline = time.perf_counter() + max(0.1, float(timeout_s))
     connection.set_progress_handler(
         lambda: 1 if time.perf_counter() > deadline else 0, 20_000)
@@ -140,6 +143,8 @@ def load_npu_mem_sqlite(
             raise _timeout_error(db_path, timeout_s, exc) from exc
         raise
     finally:
+        connection.set_progress_handler(None, 0)
+        connection.set_authorizer(None)
         connection.close()
     if len(rows) > max_rows:
         raise MemoryEvidenceError("npu_mem_row_limit", f"NPU_MEM exceeds max_rows={max_rows}")
@@ -269,6 +274,8 @@ def load_memory_record_sqlite(path: str | Path, *, max_rows: int = 1_000_000, ti
             raise _timeout_error(db_path, timeout_s, exc) from exc
         raise
     finally:
+        connection.set_progress_handler(None, 0)
+        connection.set_authorizer(None)
         connection.close()
     if len(rows) > max_rows:
         raise MemoryEvidenceError("memory_record_row_limit", f"MEMORY_RECORD exceeds max_rows={max_rows}")
@@ -365,6 +372,8 @@ def load_op_memory_sqlite(path: str | Path, *, max_rows: int = 1_000_000, timeou
             raise _timeout_error(db_path, timeout_s, exc) from exc
         raise
     finally:
+        connection.set_progress_handler(None, 0)
+        connection.set_authorizer(None)
         connection.close()
     if len(rows) > max_rows:
         raise MemoryEvidenceError("op_memory_row_limit", f"OP_MEMORY exceeds max_rows={max_rows}")

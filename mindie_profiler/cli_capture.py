@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import functools
 import json
+import math
 import sys
 import uuid
 from pathlib import Path
@@ -40,6 +41,7 @@ from .cann_abi import SHIM_CACHE_MAX_ENTRIES
 from .collect import (
     ProfileController,
     ProfileWindowInjection,
+    check_profile_window,
     load_receipt,
     post_profile_action,
     profile_window_from_serve_args,
@@ -140,57 +142,103 @@ def _http_error_reason(raw_result: Mapping[str, Any]) -> str | None:
 def _http_capture_main(argv: Sequence[str]) -> int:
     cfg = _http_cfg()
     args = _build_http_capture_parser().parse_args(list(argv))
-    if args.timeout_s <= 0:
+    if not math.isfinite(args.timeout_s) or args.timeout_s <= 0:
         raise ProfilerUsageError("--timeout-s must be a positive number")
+    if args.execution_id is not None and not args.execution_id.strip():
+        raise ProfilerUsageError("--execution-id must be non-empty")
 
     wire_action = _HTTP_ACTION_TO_WIRE[args.action]
     short_action = _WIRE_TO_HTTP_ACTION[wire_action]
     exec_len = int(cfg["exec_id_hex_len"])
-    execution_id = (args.execution_id or f"prof-{uuid.uuid4().hex[:exec_len]}").strip()
     raw_endpoint = args.endpoint.strip()
     base_endpoint = _normalize_http_endpoint(raw_endpoint, wire_action)
 
     receipt_path = Path(args.receipt) if args.receipt else None
-    if receipt_path is not None:
-        if receipt_path.is_file():
+    if receipt_path is not None and receipt_path.exists():
+        try:
             retained = load_receipt(receipt_path)
-            mismatches = [
-                field for field, expected in (("endpoint", base_endpoint), ("execution_id", execution_id))
-                if str(retained.get(field) or "") != expected
-            ]
-            if mismatches:
-                raise ProfilerUsageError(
-                    "receipt does not match the CLI "
-                    + "/".join(mismatches)
-                    + f": receipt={ {field: retained.get(field) for field in mismatches}!r}"
-                )
-            controller = ProfileController.from_receipt(receipt_path, timeout=args.timeout_s)
+        except TimeoutError:
+            raise
+        except (OSError, ValueError) as exc:
+            raise ProfilerUsageError(f"cannot read receipt {receipt_path}: {exc}") from exc
+        if args.execution_id is None:
+            execution_id = str(retained.get("execution_id") or "").strip()
+            expected_fields: tuple[tuple[str, str], ...] = (("endpoint", base_endpoint),)
         else:
-            if args.profiler_config:
-                injection = profile_window_from_serve_args(
-                    ["--profiler-config", args.profiler_config],
-                    endpoint=base_endpoint,
-                    execution_id=execution_id,
-                )
-            else:
-                injection = ProfileWindowInjection(
-                    enabled=True,
-                    framework="vllm",
-                    profiler="torch",
-                    profile_dir=str(args.profile_dir or "./profile"),
-                    endpoint=base_endpoint,
-                    execution_id=execution_id,
-                    source="cli",
-                )
-            controller = ProfileController(injection, timeout=args.timeout_s, receipt_path=receipt_path)
+            execution_id = args.execution_id.strip()
+            expected_fields = (("endpoint", base_endpoint), ("execution_id", execution_id))
+        mismatches = [
+            field for field, expected in expected_fields
+            if str(retained.get(field) or "") != expected
+        ]
+        if mismatches:
+            raise ProfilerUsageError(
+                "receipt does not match the CLI "
+                + "/".join(mismatches)
+                + f": receipt={ {field: retained.get(field) for field in mismatches}!r}"
+            )
+        try:
+            controller = ProfileController.from_receipt(receipt_path, timeout=args.timeout_s)
+        except TimeoutError:
+            raise
+        except (OSError, ValueError) as exc:
+            raise ProfilerUsageError(f"cannot load receipt {receipt_path}: {exc}") from exc
+        raw_result = controller.start() if wire_action == "start_profile" else controller.stop()
+    elif receipt_path is not None:
+        execution_id = (args.execution_id or f"prof-{uuid.uuid4().hex[:exec_len]}").strip()
+        if args.profiler_config is not None:
+            injection = profile_window_from_serve_args(
+                ["--profiler-config", args.profiler_config],
+                endpoint=base_endpoint,
+                execution_id=execution_id,
+                environ={},
+            )
+        else:
+            injection = ProfileWindowInjection(
+                enabled=True,
+                framework="vllm",
+                profiler="torch",
+                profile_dir=str(args.profile_dir or "./profile"),
+                endpoint=base_endpoint,
+                execution_id=execution_id,
+                source="cli",
+            )
+        controller = ProfileController(injection, timeout=args.timeout_s, receipt_path=receipt_path)
         raw_result = controller.start() if wire_action == "start_profile" else controller.stop()
     else:
-        raw_result = post_profile_action(
-            base_endpoint,
-            wire_action,
-            execution_id=execution_id,
-            timeout=args.timeout_s,
-        )
+        execution_id = (args.execution_id or f"prof-{uuid.uuid4().hex[:exec_len]}").strip()
+        raw_result = None
+        if args.profiler_config is not None:
+            injection = profile_window_from_serve_args(
+                ["--profiler-config", args.profiler_config],
+                endpoint=base_endpoint,
+                execution_id=execution_id,
+                environ={},
+            )
+            window_check = check_profile_window(injection)
+            if not window_check["ok"]:
+                issue_codes = "; ".join(
+                    str(item.get("code") or "") for item in window_check["issues"] if item.get("code")
+                )
+                raw_result = {
+                    "status": "failed",
+                    "sent": False,
+                    "http_status": None,
+                    "request_id": uuid.uuid4().hex,
+                    "body": "",
+                    "error": {
+                        "code": "profile_window_unavailable",
+                        "message": issue_codes or "invalid --profiler-config",
+                    },
+                    "reconcile": None,
+                }
+        if raw_result is None:
+            raw_result = post_profile_action(
+                base_endpoint,
+                wire_action,
+                execution_id=execution_id,
+                timeout=args.timeout_s,
+            )
 
     raw_status = str(raw_result.get("status") or "failed")
     if raw_status == "ok":
@@ -364,6 +412,7 @@ def main(argv: Sequence[str]) -> int:
             cann_root=args.cann_root,
             shm_dir=args.shm_dir,
             cache_root=args.cache_root,
+            shim_lru_max=args.shim_lru_max,
         )
         if extra_env:
             payload["inject_env"] = {**(payload.get("inject_env") or {}), **extra_env}
@@ -399,6 +448,7 @@ def main(argv: Sequence[str]) -> int:
         cann_root=args.cann_root,
         shm_dir=args.shm_dir,
         cache_root=args.cache_root,
+        shim_lru_max=args.shim_lru_max,
         min_warmup_steps=args.min_warmup_steps,
         steady_window_steps=args.steady_window_steps,
         target_capture_steps=args.target_capture_steps,

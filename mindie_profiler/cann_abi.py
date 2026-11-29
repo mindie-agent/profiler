@@ -411,15 +411,16 @@ def _sweep_stale_temporaries(target_dir: Path, *, lock_path: Path) -> None:
                     continue
 
 
-def _prune_shim_cache(target_dir: Path, *, keep: Path) -> None:
-    """Bound published shim variants; lock files are never eviction targets.
+def _is_nonempty_file(path: Path) -> bool:
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except TimeoutError:
+        raise
+    except OSError:
+        return False
 
-    A shim that is currently mapped cannot be unlinked on Windows; failure is
-    best effort so retention never turns a successful build into a failure.
-    The stable ``.cann_abi_build.lock`` and any legacy per-variant locks keep
-    their inode identity for the whole lifetime of the cache directory.
-    """
 
+def _list_published_shims(target_dir: Path) -> list[Path]:
     published: list[Path] = []
     for candidate in target_dir.glob(_SHIM_GLOB):
         try:
@@ -429,9 +430,28 @@ def _prune_shim_cache(target_dir: Path, *, keep: Path) -> None:
             raise
         except OSError:
             continue
+    return published
+
+
+def _prune_shim_cache(
+    target_dir: Path,
+    *,
+    keep: Path,
+    shim_lru_max: int = SHIM_CACHE_MAX_ENTRIES,
+) -> None:
+    """Bound published shim variants; lock files are never eviction targets.
+
+    A shim that is currently mapped cannot be unlinked on Windows; failure is
+    best effort so retention never turns a successful build into a failure.
+    The stable ``.cann_abi_build.lock`` and any legacy per-variant locks keep
+    their inode identity for the whole lifetime of the cache directory.
+    """
+
+    limit = max(1, int(shim_lru_max))
+    published = _list_published_shims(target_dir)
     keep_key = os.path.abspath(str(keep))
     others = [path for path in published if os.path.abspath(str(path)) != keep_key]
-    if len(others) + 1 <= SHIM_CACHE_MAX_ENTRIES:
+    if len(others) + 1 <= limit:
         return
 
     def _mtime(path: Path) -> float:
@@ -443,7 +463,7 @@ def _prune_shim_cache(target_dir: Path, *, keep: Path) -> None:
             return 0.0
 
     others.sort(key=_mtime)
-    superseded = others[: len(others) - (SHIM_CACHE_MAX_ENTRIES - 1)]
+    superseded = others[: len(others) - (limit - 1)]
     for victim in superseded:
         try:
             victim.unlink(missing_ok=True)
@@ -576,11 +596,14 @@ def ensure_capture_shim_binary(
     cache_root: str | os.PathLike[str] | None = None,
     compiler: str = "gcc",
     timeout_s: float = 45.0,
+    shim_lru_max: int = SHIM_CACHE_MAX_ENTRIES,
 ) -> Path:
     """Compile and atomically cache ``libmindie_cann9_capture.so`` for ``install``."""
 
     if timeout_s <= 0:
         raise ProfilerUsageError(f"compiler timeout_s must be > 0, got {timeout_s}")
+    if not isinstance(shim_lru_max, int) or isinstance(shim_lru_max, bool) or shim_lru_max < 1:
+        raise ProfilerUsageError(f"shim_lru_max must be a positive integer, got {shim_lru_max!r}")
     gear_tag = (
         "fast"
         if (gear or "fast").strip().lower() in {"fast", "gear1", "mspti"}
@@ -609,13 +632,19 @@ def ensure_capture_shim_binary(
         target_dir
         / f"libmindie_cann9_capture_{gear_tag}_{safe_ver}_{install.arch}_{cache_key}.so"
     )
-    if so_path.is_file() and so_path.stat().st_size > 0:
-        return so_path
-
     lock_path = target_dir / _BUILD_LOCK_NAME
+    if _is_nonempty_file(so_path):
+        if len(_list_published_shims(target_dir)) <= shim_lru_max:
+            return so_path
+        with exclusive_lock(lock_path, blocking=True):
+            if _is_nonempty_file(so_path):
+                _prune_shim_cache(target_dir, keep=so_path, shim_lru_max=shim_lru_max)
+                return so_path
+
     _sweep_stale_temporaries(target_dir, lock_path=lock_path)
     with exclusive_lock(lock_path, blocking=True):
-        if so_path.is_file() and so_path.stat().st_size > 0:
+        if _is_nonempty_file(so_path):
+            _prune_shim_cache(target_dir, keep=so_path, shim_lru_max=shim_lru_max)
             return so_path
         _compile_shim(
             install,
@@ -626,5 +655,5 @@ def ensure_capture_shim_binary(
             compiler=compiler,
             timeout_s=timeout_s,
         )
-        _prune_shim_cache(target_dir, keep=so_path)
+        _prune_shim_cache(target_dir, keep=so_path, shim_lru_max=shim_lru_max)
         return so_path

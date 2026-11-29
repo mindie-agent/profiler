@@ -241,6 +241,13 @@ def _endpoint_parts(endpoint: str) -> tuple[Any, list[dict[str, str]]]:
         issues.append({"code": "endpoint_userinfo", "message": "endpoint must not carry userinfo"})
     if parts.query or parts.fragment:
         issues.append({"code": "endpoint_query", "message": "endpoint must not carry query or fragment"})
+    try:
+        port = parts.port
+    except ValueError as exc:
+        issues.append({"code": "endpoint_port", "message": str(exc)})
+    else:
+        if port is not None and port <= 0:
+            issues.append({"code": "endpoint_port", "message": "endpoint port must be in 1..65535"})
     if issues:
         return None, issues
     return parts, []
@@ -539,21 +546,31 @@ class ProfileController:
     @classmethod
     def from_receipt(cls, path: str | Path, *, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> "ProfileController":
         data = load_receipt(path)
+        raw_check = data.get("window_check")
+        if raw_check is not None and not isinstance(raw_check, Mapping):
+            raise ValueError("receipt window_check must be a JSON object")
+        raw_injection = raw_check.get("injection") if isinstance(raw_check, Mapping) else {}
+        if raw_injection is not None and not isinstance(raw_injection, Mapping):
+            raise ValueError("receipt window_check.injection must be a JSON object")
+        inj = raw_injection or {}
         injection = ProfileWindowInjection(
-            enabled=bool((data.get("window_check") or {}).get("injection", {}).get("enabled")),
-            framework=str((data.get("window_check") or {}).get("injection", {}).get("framework") or "vllm"),
-            profiler=str((data.get("window_check") or {}).get("injection", {}).get("profiler") or "torch"),
+            enabled=bool(inj.get("enabled")),
+            framework=str(inj.get("framework") or "vllm"),
+            profiler=str(inj.get("profiler") or "torch"),
             profile_dir=str(data.get("profile_dir") or ""),
             endpoint=str(data.get("endpoint") or ""),
             execution_id=str(data.get("execution_id") or ""),
-            api_server_count=(data.get("window_check") or {}).get("injection", {}).get("api_server_count"),
-            export_type=(data.get("window_check") or {}).get("injection", {}).get("export_type"),
+            api_server_count=inj.get("api_server_count"),
+            export_type=inj.get("export_type"),
             source="receipt",
         )
+        raw_actions = data.get("actions")
+        if raw_actions is not None and not isinstance(raw_actions, list):
+            raise ValueError("receipt actions must be a JSON list")
         controller = cls(injection, timeout=timeout, receipt_path=path, persist=False)
         controller.state = str(data.get("state") or controller.state)
         controller.pending_unknown = data.get("pending_unknown")
-        controller.actions = list(data.get("actions") or [])
+        controller.actions = list(raw_actions or [])
         controller.window_check = data.get("window_check") or controller.window_check
         controller.last_error = data.get("last_error")
         return controller
