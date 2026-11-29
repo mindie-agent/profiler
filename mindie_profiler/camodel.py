@@ -175,6 +175,7 @@ def summarize_camodel(
             "samples": samples, "sync_events_excluded": selection["sync_excluded"],
         }
     return {
+        "simulated": True,
         "unit": "ns", "durations_ns": durations, "provenance": f"CAModel:{source}",
         "evidence": {
             "source_class": "simulated", "backend": "camodel", "source": source,

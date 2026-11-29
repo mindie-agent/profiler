@@ -90,6 +90,23 @@ _DENIED_ACTIONS = {
 }
 
 
+_READONLY_SCHEMA_PRAGMAS = frozenset({
+    "table_info",
+    "table_xinfo",
+    "index_list",
+    "index_info",
+    "index_xinfo",
+    "foreign_key_list",
+    "database_list",
+})
+_READONLY_QUERY_PRAGMAS = frozenset({
+    "query_only",
+    "busy_timeout",
+    "schema_version",
+    "user_version",
+})
+
+
 def _authorizer(
     action: int,
     arg1: str | None,
@@ -100,7 +117,14 @@ def _authorizer(
     allow_pragma: bool = False,
 ) -> int:
     if action == sqlite3.SQLITE_PRAGMA:
-        return sqlite3.SQLITE_OK if allow_pragma else sqlite3.SQLITE_DENY
+        if not allow_pragma:
+            return sqlite3.SQLITE_DENY
+        pragma_name = str(arg1 or "").lower()
+        if pragma_name in _READONLY_SCHEMA_PRAGMAS:
+            return sqlite3.SQLITE_OK
+        if pragma_name in _READONLY_QUERY_PRAGMAS and arg2 is None:
+            return sqlite3.SQLITE_OK
+        return sqlite3.SQLITE_DENY
     if action in _DENIED_ACTIONS:
         return sqlite3.SQLITE_DENY
     if action == sqlite3.SQLITE_FUNCTION and str(arg2 or arg1 or "").lower() in _DENIED_FUNCTIONS:

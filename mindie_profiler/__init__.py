@@ -50,6 +50,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "scan_host_sync_and_gc_freezes": (".advisor_rules", "scan_host_sync_and_gc_freezes"),
     "analyze": (".analyze", "analyze_profile"),
     "analyze_profile": (".analyze", "analyze_profile"),
+    "attribute_memory": (".memory_profile", "attribute_memory"),
     "read_collective_readiness": (".collective_readiness", "read_collective_readiness"),
     "correlate_profile": (".correlate", "correlate_profile"),
     "attribute_cluster_stragglers_and_links": (".cross_rank", "attribute_cluster_stragglers_and_links"),
@@ -109,6 +110,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "resolve_ranks": (".segment", "resolve_ranks"),
     "iter_trace_events": (".sources_trace", "iter_trace_events"),
     "run_sql": (".sql", "run_sql"),
+    "start_profile": (".collect", "start_profile"),
+    "stop_profile": (".collect", "stop_profile"),
 }
 
 
@@ -144,6 +147,7 @@ __all__ = [
     "analyze_memory_inefficiencies",
     "analyze_profile",
     "attribute_cluster_stragglers_and_links",
+    "attribute_memory",
     "capture_profile",
     "correlate_profile",
     "cross_rank_stats",
@@ -165,6 +169,8 @@ __all__ = [
     "resolve_ranks",
     "run_memory_forensics",
     "run_sql",
+    "start_profile",
+    "stop_profile",
     "scan_aicpu_fallbacks",
     "scan_alignment_and_mte_contention",
     "scan_fusible_operator_sequences",

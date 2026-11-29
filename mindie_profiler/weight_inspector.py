@@ -28,18 +28,16 @@ No subprocess, network, lock, sleep, or unbounded read.  At most
 ``max_files`` files and ``max_header_bytes`` per header are examined.
 
 [Side-Effect Policy]
-The model directory is opened read-only.  This module only returns data; its
-CLI writes JSON to stdout and never modifies model files.
+The model directory is opened read-only.  This module only returns data and
+never modifies model files; CLI usage is exposed via ``mindie-profiler memory weights``.
 """
 
 from __future__ import annotations
 
-import argparse
 import json
 import math
 import stat
 import struct
-import sys
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -723,36 +721,6 @@ def inspect_weights(
         "tensors": all_tensors if include_tensors else [],
     })
     return result
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("model_dir")
-    parser.add_argument("--tp", type=int, default=1)
-    parser.add_argument("--dp", type=int, default=1)
-    parser.add_argument("--enable-expert-parallel", action="store_true")
-    parser.add_argument("--no-tensors", action="store_true")
-    return parser
-
-
-def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    try:
-        result = inspect_weights(
-            args.model_dir,
-            tp=args.tp,
-            dp=args.dp,
-            enable_expert_parallel=args.enable_expert_parallel,
-            include_tensors=not args.no_tensors,
-        )
-    except ValueError as exc:
-        result = {"schema_version": SCHEMA_VERSION, "status": "error", "error": str(exc)}
-    print(json.dumps(result, ensure_ascii=False))
-    return 0 if result.get("status") in ("ok", "partial") else 1
-
-
-if __name__ == "__main__":
-    sys.exit(main())
 
 
 __all__ = [

@@ -495,7 +495,7 @@ def select_case_rank(root: str | Path, rank: str | int = "auto") -> tuple[Any, d
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="mindie-profiler export-sim-case", description="Export a measured capture/report as a mindie-sim Case with observed profile metadata.", allow_abbrev=False)
     parser.add_argument("input_path", nargs="?", default=None, help="capture directory, report JSON, or metadata JSON")
-    parser.add_argument("--capture-dir", "--input", "--root", dest="input_option", default=None, help="capture directory or JSON input")
+    parser.add_argument("--capture-dir", "--input", "--root", "--remote-root", dest="input_option", default=None, help="capture directory or JSON input")
     parser.add_argument("--chip", "--hardware", dest="chip", default=None, help="explicit Ascend SKU override (e.g. Ascend910B4, Ascend910_9392)")
     for flag in ("tp", "dp", "ep", "pp"): parser.add_argument(f"--{flag}", type=int, default=None, help=f"explicit {flag.upper()} parallelism degree override")
     for flags, dest, label in ((("--batch-size", "--concurrency"), "batch_size", "batch size / concurrency"), (("--seq-len", "--prompt-tokens"), "seq_len", "input sequence / prompt token length"), (("--decode-steps", "--output-tokens"), "decode_steps", "decode step / output token count")): parser.add_argument(*flags, dest=dest, type=int, default=None, help=f"explicit {label} override")

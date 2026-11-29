@@ -9,6 +9,8 @@ def test_root_help_lists_all_commands(capsys):
         out = capsys.readouterr().out
         for name in SUBCOMMANDS:
             assert name in out
+        assert "memory" in SUBCOMMANDS
+        assert "camodel" not in out
 
 
 def test_unknown_command_exits_2_with_choices(capsys):
@@ -49,3 +51,11 @@ def test_inspect_op_abi_and_aclgraph_cli_wiring(capsys, tmp_path):
 
     assert main(["aclgraph", "--tool", "aclgraph_launch_floor", "--args-json", "{}"]) == 2
     assert "retired" in capsys.readouterr().err
+
+    assert main(["aclgraph", "launch-floor", "--mode", "full"]) == 0
+    floor_out = capsys.readouterr().out.strip()
+    assert len(floor_out.encode("utf-8")) <= 250
+    floor_card = json.loads(floor_out)
+    assert floor_card["ok"] == 1
+    assert floor_card["r"] == "launch-floor"
+    assert floor_card["mode"] == "full"

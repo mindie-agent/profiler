@@ -47,13 +47,28 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("positional_reports", nargs="*", metavar="REPORT",
                         help="optional positional <baseline.json> <candidate.json>")
-    for side in ("baseline", "candidate"):
+    for side, short in (("baseline", "base"), ("candidate", "cand")):
         source = parser.add_mutually_exclusive_group(required=False)
-        source.add_argument(f"--{side}-summary", help="existing profiling summary JSON (mindie-profile-summary/1)")
-        source.add_argument(f"--{side}-root", help="profiling root, DB, or kernel_details.csv")
-        parser.add_argument(f"--{side}-steps-file", help="explicit step timestamps for this run")
-        parser.add_argument(f"--{side}-scene-file", help="scene metadata, including input_signature")
-        parser.add_argument(f"--{side}-structure-file", help="actual operator/module structure JSON")
+        source.add_argument(
+            f"--{side}-summary", f"--{short}-summary", dest=f"{side}_summary",
+            help="existing profiling summary JSON (mindie-profile-summary/1)",
+        )
+        source.add_argument(
+            f"--{side}-root", f"--{short}-root", dest=f"{side}_root",
+            help="profiling root, DB, or kernel_details.csv",
+        )
+        parser.add_argument(
+            f"--{side}-steps-file", f"--{short}-steps-file", dest=f"{side}_steps_file",
+            help="explicit step timestamps for this run",
+        )
+        parser.add_argument(
+            f"--{side}-scene-file", f"--{short}-scene-file", dest=f"{side}_scene_file",
+            help="scene metadata, including input_signature",
+        )
+        parser.add_argument(
+            f"--{side}-structure-file", f"--{short}-structure-file", dest=f"{side}_structure_file",
+            help="actual operator/module structure JSON",
+        )
     parser.add_argument("--rank", action="append", default=None, help="rank filter for both roots")
     parser.add_argument("--source", choices=("auto", "db", "csv"), default="auto", help="preferred event source when analyzing raw roots (default: auto)")
     parser.add_argument("--unit", choices=("us", "ns", "ms"), default="us", help="timestamp unit for explicit steps files (default: us)")

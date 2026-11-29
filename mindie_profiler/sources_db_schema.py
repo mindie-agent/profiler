@@ -19,7 +19,6 @@ import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
-from urllib.parse import quote
 from .events import (
     ClockDomain,
     Event,
@@ -128,15 +127,9 @@ class DbSchema:
 def _connect(path: Path, timeout_s: float) -> sqlite3.Connection:
     if not path.is_file():
         raise ProfilerQueryError(f"profiler db not found: {path}")
-    uri = "file:" + quote(str(path.resolve()), safe="/") + "?mode=ro"
-    busy_timeout_s = max(3.0, float(timeout_s))
-    try:
-        con = sqlite3.connect(uri, uri=True, timeout=busy_timeout_s)
-    except sqlite3.Error as exc:
-        raise ProfilerQueryError(f"cannot open profiler db read-only: {path}: {exc}") from exc
-    con.execute("PRAGMA query_only = ON")
-    con.execute(f"PRAGMA busy_timeout = {int(busy_timeout_s * 1000)}")
-    return con
+    from .sql import open_readonly
+
+    return open_readonly(path, timeout_s=timeout_s, allow_pragma=True)
 
 def _table_names(con: sqlite3.Connection) -> set[str]:
     return {str(row[0]) for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}

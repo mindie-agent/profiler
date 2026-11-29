@@ -32,13 +32,11 @@ module never writes workspace state, reads ``.vaws-local``, or imports VAWS.
 
 from __future__ import annotations
 
-import argparse
 import errno
 import http.client
 import json
 import os
 import socket
-import sys
 import tempfile
 import threading
 import uuid
@@ -51,7 +49,6 @@ from urllib.parse import urlsplit
 from .collect_transport import (
     RECONCILE_SCHEMA, mark_unknown, reconcile_identity as _reconcile_identity,
 )
-from .events import ProfilerUsageError
 
 SCHEMA_VERSION = "mindie-profiler-window/1"
 CONTROL_SCHEMA = "mindie-profile-control/1"
@@ -727,57 +724,6 @@ def load_receipt(path: str | Path) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError("receipt must be a JSON object")
     return value
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--endpoint", required=True)
-    parser.add_argument("--execution-id", required=True)
-    parser.add_argument("--profile-dir", required=True)
-    parser.add_argument("--action", choices=ALLOWED_ACTIONS, required=True)
-    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SECONDS)
-    parser.add_argument("--receipt")
-    parser.add_argument("--profiler-config", default=None)
-    return parser
-
-
-def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    receipt = Path(args.receipt) if args.receipt else None
-    if receipt is not None and receipt.is_file():
-        retained = load_receipt(receipt)
-        mismatches = [
-            field for field in ("endpoint", "execution_id")
-            if str(retained.get(field) or "") != str(getattr(args, field))
-        ]
-        if mismatches:
-            raise ProfilerUsageError(
-                "receipt does not match the CLI "
-                + "/".join(mismatches)
-                + f": receipt={ {field: retained.get(field) for field in mismatches}!r}"
-            )
-        controller = ProfileController.from_receipt(
-            receipt, timeout=args.timeout)
-    else:
-        if args.profiler_config:
-            injection = profile_window_from_serve_args(
-                ["--profiler-config", args.profiler_config],
-                endpoint=args.endpoint,
-                execution_id=args.execution_id,
-            )
-        else:
-            injection = ProfileWindowInjection(
-                enabled=True, framework="vllm", profiler="torch", profile_dir=args.profile_dir,
-                endpoint=args.endpoint, execution_id=args.execution_id, source="cli",
-            )
-        controller = ProfileController(injection, timeout=args.timeout, receipt_path=args.receipt)
-    result = controller.start() if args.action == "start_profile" else controller.stop()
-    print(json.dumps(result, ensure_ascii=False))
-    return 0 if result["status"] == "ok" else 1
-
-
-if __name__ == "__main__":
-    sys.exit(main())
 
 
 __all__ = [

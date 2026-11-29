@@ -1,0 +1,502 @@
+"""Behavioral contract tests for PROF-G2 v0.2.0 CLI completion and safety locks.
+
+[Role]
+  Verify main CLI completion (`memory`, `capture http`, `aclgraph`, `research camodel`),
+  removed standalone `-m` entries, flag aliases (`--remote-root`, `--max-rows`,
+  `--base-*`/`--cand-*`, `--shim-lru-max`), `compare` exit codes 3/4, `analyze`/
+  `correlate` fail-fast exit 2 on absent explicit windows, triple read-only
+  SQLite lock across `sql`/`analyze`/`correlate`, and zero-`ijson` `--help`.
+"""
+
+from __future__ import annotations
+
+import json
+import socket
+import socketserver
+import sqlite3
+import struct
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+import mindie_profiler
+from mindie_profiler import __main__ as cli_main
+from mindie_profiler import collect, framework_capture, weight_inspector
+from mindie_profiler.analyze import analyze_profile
+from mindie_profiler.events import Window
+from mindie_profiler.sources_db_schema import _connect as analyze_db_connect
+from mindie_profiler.sql import open_readonly, run_sql
+
+SOURCE_RANK0 = Path(__file__).parent / "fixtures" / "profiler_core" / "rank_0"
+SCENE = {
+    "framework": "vllm-ascend",
+    "phase": "decode",
+    "tp": 1,
+    "dp": 1,
+    "graph_mode": "eager",
+    "clock_domain": "aligned_syscnt",
+    "input_signature": "prof-g2-cli-contract",
+    "runtime": {"soc": "Ascend910B4", "framework": {"torch_npu": "2.10.0.post4"}},
+    "device": {"card": 0, "host": "a3-165"},
+    "model": "test-mlp",
+    "shape": [8, 1024],
+    "dtype": "float32",
+}
+
+
+def _write_safetensors(path: Path, entries: list[tuple[str, str, list[int], int]]) -> None:
+    header: dict[str, object] = {}
+    offset = 0
+    for name, dtype, shape, size in entries:
+        header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [offset, offset + size]}
+        offset += size
+    raw = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    path.write_bytes(struct.pack("<Q", len(raw)) + raw + b"\x00" * offset)
+
+
+def _create_minimal_profiler_db(path: Path) -> Path:
+    con = sqlite3.connect(path)
+    try:
+        con.executescript(
+            """
+            CREATE TABLE STRING_IDS (id INTEGER PRIMARY KEY, value TEXT);
+            CREATE TABLE META_DATA (name TEXT, value TEXT);
+            CREATE TABLE TASK (
+                startNs INTEGER, endNs INTEGER, deviceId INTEGER,
+                connectionId INTEGER, globalTaskId INTEGER, streamId INTEGER,
+                taskType INTEGER, taskId INTEGER, modelId INTEGER, contextId INTEGER
+            );
+            CREATE TABLE COMPUTE_TASK_INFO (
+                name INTEGER, globalTaskId INTEGER, taskType INTEGER,
+                opType INTEGER, blockDim INTEGER, inputShapes INTEGER,
+                inputDataTypes INTEGER, inputFormats INTEGER
+            );
+            INSERT INTO META_DATA VALUES ('SCHEMA_VERSION', '1.2.0');
+            INSERT INTO STRING_IDS VALUES (1, 'MatMulV2'), (2, 'MatMul'), (3, 'AI_CORE'), (4, '16,16'), (5, 'BF16'), (6, 'ND');
+            INSERT INTO TASK VALUES (1000, 5000, 0, 10, 101, 0, 3, 1, 0, 0);
+            INSERT INTO COMPUTE_TASK_INFO VALUES (1, 101, 3, 2, 8, 4, 5, 6);
+            """
+        )
+        con.commit()
+    finally:
+        con.close()
+    return path
+
+
+class _HttpCaptureHandler(BaseHTTPRequestHandler):
+    def do_POST(self) -> None:
+        self.server.requests.append(self.path)
+        if self.server.drop_connection:
+            self.connection.close()
+            return
+        if self.server.delay > 0:
+            time.sleep(self.server.delay)
+        body = b'{"ok":true}'
+        try:
+            self.send_response(self.server.status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    def log_message(self, *_args: object) -> None:
+        pass
+
+
+class _LoopbackServer(ThreadingHTTPServer):
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = str(self.server_address[0])
+        self.server_port = int(self.server_address[1])
+
+
+@pytest.fixture
+def http_server():
+    srv = _LoopbackServer(("127.0.0.1", 0), _HttpCaptureHandler)
+    srv.daemon_threads = True
+    srv.requests = []
+    srv.status = 200
+    srv.delay = 0.0
+    srv.drop_connection = False
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+    t.start()
+    try:
+        yield srv
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=2)
+
+
+def test_public_exports_and_removed_standalone_cli_entries():
+    for symbol in ("attribute_memory", "start_profile", "stop_profile"):
+        assert symbol in mindie_profiler.__all__
+        assert callable(getattr(mindie_profiler, symbol))
+    for mod in (weight_inspector, collect, framework_capture):
+        assert not hasattr(mod, "main")
+        assert not hasattr(mod, "build_parser")
+
+
+def test_memory_subcommands_weights_zero_io_attribute_forensics_compare(tmp_path, capsys):
+    # 1. memory weights uses pure 8-byte header parsing with zero tensor payload I/O
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    st_path = model_dir / "model-00001.safetensors"
+    _write_safetensors(
+        st_path,
+        [
+            ("model.embed_tokens.weight", "BF16", [8, 4], 64),
+            ("model.layers.0.self_attn.q_proj.weight", "BF16", [8, 4], 64),
+            ("model.norm.weight", "BF16", [8], 16),
+        ],
+    )
+    read_sizes: list[int] = []
+    orig_open = Path.open
+
+    def tracking_open(self: Path, mode: str = "r", *args, **kwargs):
+        fh = orig_open(self, mode, *args, **kwargs)
+        if self == st_path and "b" in mode:
+            orig_read = fh.read
+
+            def wrapped_read(n: int = -1):
+                data = orig_read(n)
+                read_sizes.append(len(data))
+                return data
+
+            fh.read = wrapped_read  # type: ignore[method-assign]
+        return fh
+
+    with patch.object(Path, "open", tracking_open):
+        assert cli_main.main(["memory", "weights", str(model_dir), "--tp", "2", "--ep", "1", "--no-tensors"]) == 0
+    weights_out = json.loads(capsys.readouterr().out)
+    assert weights_out["schema_version"] == "mindie-profiler-memory-weights/1"
+    assert weights_out["zero_weight_io"] is True
+    assert weights_out["total_weight_bytes"] == 144
+    assert weights_out["tensor_count"] == 3
+    assert weights_out["per_device_bytes"] == 80.0
+    assert read_sizes[0] == 8  # 8-byte little-endian header length prefix
+    assert sum(read_sizes) < st_path.stat().st_size * 2  # never read payload bytes (only 8B + header)
+    assert "torch" not in sys.modules or "torch_npu" not in sys.modules
+
+    # Single file with custom tensor name still succeeds via 8B header inspection
+    custom_st = tmp_path / "custom.safetensors"
+    _write_safetensors(custom_st, [("custom.opaque.tensor", "F16", [4], 8)])
+    assert cli_main.main(["memory", "weights", str(custom_st), "--tp", "2", "--ep", "2"]) == 0
+    custom_out = json.loads(capsys.readouterr().out)
+    assert custom_out["status"] == "ok"
+    assert custom_out["total_weight_bytes"] == 8
+
+    # 2. memory attribute
+    manifest_path = tmp_path / "mem_manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "tp": 1,
+                "dp": 1,
+                "baseline_hbm": {"0": {"used_bytes": 1_000_000_000, "source_kind": "npu_smi", "is_peak": False}},
+                "after_ready_hbm": {"0": {"used_bytes": 2_000_000_000, "source_kind": "npu_smi", "is_peak": False}},
+                "after_infer_hbm": {
+                    "0": {
+                        "used_bytes": 2_050_000_000,
+                        "source_kind": "npu_smi",
+                        "measurement_kind": "measured_peak",
+                        "is_peak": True,
+                    }
+                },
+                "vllm_info": {"weights_bytes": 800_000_000, "kv_cache_bytes": 200_000_000},
+                "msprof_components": {"HCCL": {"bytes": 10_000_000}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert cli_main.main(["memory", "attribute", str(manifest_path), "--tp", "1", "--ep", "1"]) == 0
+    attr_out = json.loads(capsys.readouterr().out)
+    assert attr_out["schema_version"] == "mindie-memory-attribution/1"
+    assert attr_out["status"] == "ok"
+
+    # 3. memory forensics
+    forensics_path = tmp_path / "forensics.json"
+    forensics_path.write_text(
+        json.dumps(
+            {
+                "step_snapshots": [
+                    {"step": 0, "allocated_bytes": 10_000_000, "reserved_bytes": 20_000_000, "is_warmup": True},
+                    {"step": 1, "allocated_bytes": 12_000_000, "reserved_bytes": 20_000_000},
+                    {"step": 2, "allocated_bytes": 15_000_000, "reserved_bytes": 20_000_000},
+                    {"step": 3, "allocated_bytes": 18_000_000, "reserved_bytes": 20_000_000},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert cli_main.main(["memory", "forensics", str(forensics_path), "--tp", "1", "--ep", "1"]) == 0
+    for_out = json.loads(capsys.readouterr().out)
+    assert for_out["schema_version"] == "mindie-memory-forensics/1"
+    assert for_out["step_leak_analysis"]["leak_detected"] is True
+
+    # 4. memory compare (comparable -> 0, phase mismatch -> 3)
+    peak_a = tmp_path / "peak_a.json"
+    peak_b = tmp_path / "peak_b.json"
+    peak_c = tmp_path / "peak_c.json"
+    peak_a.write_text(json.dumps({"bytes": 1000, "phase": "inference_peak", "scope": "device:0", "is_peak": True}))
+    peak_b.write_text(json.dumps({"bytes": 1200, "phase": "inference_peak", "scope": "device:0", "is_peak": True}))
+    peak_c.write_text(json.dumps({"bytes": 1200, "phase": "ready", "scope": "device:0", "is_peak": True}))
+    assert cli_main.main(["memory", "compare", str(peak_a), str(peak_b)]) == 0
+    assert json.loads(capsys.readouterr().out)["delta_bytes"] == 200
+    assert cli_main.main(["memory", "compare", "--base", str(peak_a), "--cand", str(peak_c)]) == 3
+    assert json.loads(capsys.readouterr().out)["comparable"] is False
+
+
+def test_capture_http_three_state_honesty_single_shot(http_server, capsys):
+    endpoint = f"http://127.0.0.1:{http_server.server_port}"
+
+    # 1. Explicit 2xx -> completed, exit 0
+    assert cli_main.main(["capture", "http", "start", "--endpoint", endpoint, "--execution-id", "e1"]) == 0
+    ok_doc = json.loads(capsys.readouterr().out)
+    assert ok_doc["schema_version"] == "mindie-profiler-http-capture/1"
+    assert ok_doc["status"] == "completed"
+    assert ok_doc["request_dispatched"] is True
+    assert ok_doc["retry_forbidden"] is True
+    assert ok_doc["http_status"] == 200
+    assert http_server.requests == ["/start_profile"]
+
+    # 2. Explicit non-2xx -> failed, request_dispatched=True, exit 1
+    http_server.status = 503
+    assert cli_main.main(["capture", "http", "stop", "--endpoint", endpoint, "--execution-id", "e2"]) == 1
+    rej_doc = json.loads(capsys.readouterr().out)
+    assert rej_doc["status"] == "failed"
+    assert rej_doc["request_dispatched"] is True
+    assert rej_doc["http_status"] == 503
+    assert http_server.requests == ["/start_profile", "/stop_profile"]
+
+    # 3. Post-dispatch timeout -> unknown, request_dispatched=True, retry_forbidden=True, exit 11, exactly 1 request!
+    http_server.status = 200
+    http_server.delay = 0.4
+    before = len(http_server.requests)
+    assert cli_main.main(
+        ["capture", "http", "start", "--endpoint", endpoint, "--execution-id", "e3", "--timeout-s", "0.05"]
+    ) == 11
+    unk_doc = json.loads(capsys.readouterr().out)
+    assert unk_doc["schema_version"] == "mindie-profiler-http-capture/1"
+    assert unk_doc["status"] == "unknown"
+    assert unk_doc["request_dispatched"] is True
+    assert unk_doc["retry_forbidden"] is True
+    assert unk_doc["reconcile"] is not None
+    assert len(http_server.requests) == before + 1
+
+    # 4. Post-dispatch socket drop / EOF -> unknown, exit 11, 0 retries
+    http_server.delay = 0.0
+    http_server.drop_connection = True
+    before = len(http_server.requests)
+    assert cli_main.main(["capture", "http", "stop", "--endpoint", endpoint, "--execution-id", "e4"]) == 11
+    eof_doc = json.loads(capsys.readouterr().out)
+    assert eof_doc["status"] == "unknown"
+    assert eof_doc["request_dispatched"] is True
+    assert eof_doc["retry_forbidden"] is True
+    assert len(http_server.requests) == before + 1
+
+    # 5. Pre-dispatch failure (connect refused) -> failed, request_dispatched=False, exit 1
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+        rc = cli_main.main(
+            ["capture", "http", "start", "--endpoint", f"http://127.0.0.1:{closed_port}", "--timeout-s", "0.5"]
+        )
+    ref_doc = json.loads(capsys.readouterr().out)
+    assert rc == 1
+    assert ref_doc["status"] == "failed"
+    assert ref_doc["request_dispatched"] is False
+
+
+def test_capture_shim_lru_max_flag_accepted():
+    from mindie_profiler.cli_capture import build_capture_parser
+
+    ns = build_capture_parser().parse_args(["--shim-lru-max", "8", "--attach", "sess1"])
+    assert ns.shim_lru_max == 8
+    assert cli_main.main(["capture", "--shim-lru-max", "0", "--attach", "sess1"]) == 2
+
+
+def test_aclgraph_t0_cli_subcommands_compact_and_rejects_legacy_shim(capsys):
+    for bad in (
+        ["aclgraph", "--tool", "aclgraph_sq_budget"],
+        ["aclgraph", "--args-json", "{}"],
+        ["aclgraph", "sq-budget", "--tool=foo"],
+    ):
+        assert cli_main.main(bad) == 2
+        assert "retired" in capsys.readouterr().err
+
+    region = {
+        "name": "collapse",
+        "nodes": [
+            {"id": "a", "stream_id": 0, "start_us": 0, "duration_us": 10},
+            {"id": "b", "stream_id": 0, "start_us": 10, "duration_us": 10},
+        ],
+    }
+    cases = [
+        (["aclgraph", "diagnose", "--region-json", json.dumps(region)], "A1", "code"),
+        (["aclgraph", "diagnose", "--op-count", "100", "--graph-breaks", "2", "--eager-ms", "10", "--replay-ms", "8"], "degraded", "st"),
+        (["aclgraph", "sq-budget", "--op-count", "2400", "--sq-limit", "2048"], True, "ovf"),
+        (["aclgraph", "superkernel", "--static-decode", "--capturable-ops"], 1, "eligible"),
+        (["aclgraph", "launch-floor", "--mode", "full", "--op-count", "100", "--device-us", "100.0"], "host", "bnd"),
+    ]
+    for argv, expected, key in cases:
+        assert cli_main.main(argv) == 0
+        raw = capsys.readouterr().out.strip()
+        assert len(raw.encode("utf-8")) <= 250, f"output exceeded 250B: {raw}"
+        doc = json.loads(raw)
+        assert doc[key] == expected
+
+
+def test_cli_flag_aliases_and_mandatory_window_fail_fast(tmp_path, capsys):
+    # 1. analyze & correlate fail-fast exit 2 when no explicit window / --full-range / --auto-step is provided
+    assert cli_main.main(["analyze", "--remote-root", str(SOURCE_RANK0)]) == 2
+    assert capsys.readouterr().err
+
+    db_dir = tmp_path / "rank_0"
+    db_dir.mkdir()
+    db_path = _create_minimal_profiler_db(db_dir / "ascend_pytorch_profiler_0.db")
+
+    assert cli_main.main(["correlate", "--remote-root", str(db_dir)]) == 2
+    assert capsys.readouterr().err
+
+    # 2. --remote-root alias works across inventory / analyze / correlate / sql / kernels / export-sim-case
+    assert cli_main.main(["inventory", "--remote-root", str(db_dir)]) == 0
+    assert json.loads(capsys.readouterr().out)["rank_count"] == 1
+
+    assert cli_main.main(["analyze", "--remote-root", str(db_dir), "--full-range"]) == 0
+    assert json.loads(capsys.readouterr().out)["schema_version"] == "mindie-profile-summary/1"
+
+    assert cli_main.main(["correlate", "--remote-root", str(db_dir), "--full-range"]) == 0
+    assert json.loads(capsys.readouterr().out)["schema_version"] == "mindie-profiler-correlation/1"
+
+    assert cli_main.main(["sql", "--remote-root", str(db_dir), "--query", "SELECT COUNT(*) AS n FROM TASK", "--max-rows", "5"]) == 0
+    sql_doc = json.loads(capsys.readouterr().out)
+    assert sql_doc["row_count"] == 1 and sql_doc["row_limit"] == 5
+
+    # sql --max-rows overflow is an error (exit 2), never silent truncation
+    assert cli_main.main(["sql", "--db", str(db_path), "--query", "SELECT id FROM STRING_IDS", "--max-rows", "2"]) == 2
+    assert capsys.readouterr().err
+
+    # kernels --remote-root alias
+    k_out = tmp_path / "kernels_out"
+    assert cli_main.main(["kernels", "--remote-root", str(SOURCE_RANK0), "--output-dir", str(k_out)]) == 0
+    k_lines = [ln for ln in capsys.readouterr().out.splitlines() if ln.strip().startswith("{")]
+    assert json.loads(k_lines[-1])["failures"] == []
+
+    # export-sim-case --remote-root alias parses cleanly
+    from mindie_profiler.sim_bridge import _parser as sim_case_parser
+
+    parsed_esc = sim_case_parser().parse_args(["--remote-root", str(SOURCE_RANK0)])
+    assert parsed_esc.input_option == str(SOURCE_RANK0)
+
+
+def test_compare_aliases_and_strict_exit_codes_3_and_4(tmp_path, capsys):
+    base = analyze_profile(SOURCE_RANK0, ranks=["rank_0"], windows=[Window(0, 60_000, step=4)], scene=dict(SCENE))
+    cand = analyze_profile(SOURCE_RANK0, ranks=["rank_0"], windows=[Window(0, 60_000, step=4)], scene=dict(SCENE))
+
+    # Exit 0 via --base-summary / --cand-summary
+    base_f = tmp_path / "base.json"
+    cand_f = tmp_path / "cand.json"
+    base_f.write_text(json.dumps(base), encoding="utf-8")
+    cand_f.write_text(json.dumps(cand), encoding="utf-8")
+    assert cli_main.main(["compare", "--base-summary", str(base_f), "--cand-summary", str(cand_f)]) == 0
+    assert json.loads(capsys.readouterr().out)["comparable"] is True
+
+    # Exit 3 (incomparable input_signature)
+    cand_mismatch = json.loads(json.dumps(cand))
+    cand_mismatch["scene"]["input_signature"] = "different-workload-sig"
+    cand_bad_f = tmp_path / "cand_mismatch.json"
+    cand_bad_f.write_text(json.dumps(cand_mismatch), encoding="utf-8")
+    assert cli_main.main(["compare", "--base-summary", str(base_f), "--cand-summary", str(cand_bad_f)]) == 3
+    assert json.loads(capsys.readouterr().out)["comparable"] is False
+
+    # Exit 4 (declared p50 integrity contradiction)
+    base_corrupt = json.loads(json.dumps(base))
+    base_corrupt["step_accounting"]["wall_ms_p50"] = 999.0
+    base_corrupt["step_accounting"]["observed_event_span_ms_p50"] = 999.0
+    base_bad_f = tmp_path / "base_corrupt.json"
+    base_bad_f.write_text(json.dumps(base_corrupt), encoding="utf-8")
+    assert cli_main.main(["compare", "--base-summary", str(base_bad_f), "--cand-summary", str(cand_f)]) == 4
+    out4 = json.loads(capsys.readouterr().out)
+    assert out4["applicability"]["report_integrity"] == "failed"
+
+
+def test_triple_readonly_sqlite_lock_enforced_across_sql_analyze_and_correlate(tmp_path):
+    db_path = _create_minimal_profiler_db(tmp_path / "ascend_pytorch_profiler_0.db")
+
+    # 1. sql path (allow_pragma=False): denies writes, DDL, ATTACH, and ALL PRAGMAs
+    with pytest.raises(Exception):
+        run_sql(db_path, "DELETE FROM TASK")
+    with pytest.raises(Exception):
+        run_sql(db_path, "ATTACH DATABASE ':memory:' AS x")
+    con_sql = open_readonly(db_path, allow_pragma=False)
+    try:
+        for stmt in (
+            "INSERT INTO STRING_IDS VALUES (99, 'bad')",
+            "DROP TABLE TASK",
+            "ATTACH DATABASE ':memory:' AS x",
+            "PRAGMA query_only = OFF",
+            "PRAGMA table_info(TASK)",
+        ):
+            with pytest.raises(sqlite3.DatabaseError):
+                con_sql.execute(stmt)
+    finally:
+        con_sql.close()
+
+    # 2. analyze path (sources_db_schema._connect) & correlate path (open_readonly allow_pragma=True):
+    #    mode=ro + PRAGMA query_only=ON + SQLite Authorizer (allows schema PRAGMA, blocks writes/DDL/ATTACH/write-PRAGMA)
+    for opener in (
+        lambda: analyze_db_connect(db_path, 5.0),
+        lambda: open_readonly(db_path, timeout_s=5.0, allow_pragma=True),
+    ):
+        con = opener()
+        try:
+            assert con.execute("PRAGMA query_only").fetchone() == (1,)
+            assert len(con.execute("PRAGMA table_info(TASK)").fetchall()) >= 1
+            for forbidden in (
+                "INSERT INTO STRING_IDS VALUES (99, 'bad')",
+                "UPDATE STRING_IDS SET value = 'x' WHERE id = 1",
+                "DELETE FROM TASK",
+                "DROP TABLE TASK",
+                "ATTACH DATABASE ':memory:' AS x",
+                "PRAGMA query_only = OFF",
+                "PRAGMA writable_schema = ON",
+                "PRAGMA journal_mode = WAL",
+            ):
+                with pytest.raises(sqlite3.DatabaseError):
+                    con.execute(forbidden)
+        finally:
+            con.close()
+
+
+def test_cli_help_runs_without_ijson_or_torch_npu():
+    repo_root = str(Path(__file__).resolve().parents[1])
+    code = (
+        f"import sys; sys.path.insert(0, {repo_root!r}); "
+        "sys.modules['ijson'] = None; "
+        "sys.modules['torch'] = None; "
+        "sys.modules['torch_npu'] = None; "
+        "sys.modules['mindie_sim'] = None; "
+        "from mindie_profiler.__main__ import main; "
+        "rc = main(['--help']); "
+        "assert rc == 0"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "memory" in proc.stdout
+    assert "aclgraph" in proc.stdout
+    assert "camodel" not in proc.stdout

@@ -256,14 +256,18 @@ def test_receipt_state_is_restored_before_persist_and_stop_is_sent(
                 "endpoint": endpoint, "execution_id": kwargs["execution_id"]}
 
     monkeypatch.setattr(collect, "post_profile_action", fake_action)
-    assert collect.main([
-        "--endpoint", injection.endpoint, "--execution-id", "exec",
-        "--profile-dir", "/tmp/p", "--action", "stop_profile",
-        "--receipt", str(receipt)]) == 0
+    from mindie_profiler import cli_capture
+
+    monkeypatch.setattr(cli_capture, "post_profile_action", fake_action)
+    assert cli_capture.main([
+        "http", "stop", "--endpoint", injection.endpoint, "--execution-id", "exec",
+        "--profile-dir", "/tmp/p", "--receipt", str(receipt)]) == 0
     assert calls == ["stop_profile"]
 
 
 def test_receipt_mismatch_is_explicit(tmp_path):
+    from mindie_profiler import cli_capture
+
     receipt = tmp_path / "receipt.json"
     controller = ProfileController(
         ProfileWindowInjection(
@@ -274,10 +278,9 @@ def test_receipt_mismatch_is_explicit(tmp_path):
     controller.state = "open"
     controller._persist()
     with pytest.raises(ProfilerUsageError, match="receipt does not match"):
-        collect.main([
-            "--endpoint", "http://127.0.0.1:9", "--execution-id", "other",
-            "--profile-dir", "/tmp/p", "--action", "stop_profile",
-            "--receipt", str(receipt)])
+        cli_capture.main([
+            "http", "stop", "--endpoint", "http://127.0.0.1:9", "--execution-id", "other",
+            "--profile-dir", "/tmp/p", "--receipt", str(receipt)])
 
 
 def test_lost_response_after_send_is_unknown(monkeypatch):

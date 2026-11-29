@@ -1,33 +1,219 @@
-"""CLI entry point for ``mindie-profiler capture`` (CANN 9.x native collector).
+"""CLI entry point for ``mindie-profiler capture`` (CANN 9.x native & HTTP control).
 
 [Role]
-  Parse CLI options for launch, standby-prepare, and live-attach steady-state
-  NPU captures and emit ``mindie-native-capture/1`` JSON receipts.
+  Parse CLI options for launch, standby-prepare, live-attach steady-state
+  NPU captures (``mindie-native-capture/1``) and single-shot online HTTP
+  capture window control (``capture http {start|stop}``, schema
+  ``mindie-profiler-http-capture/1``).
 
 [Invariants]
-  * Returns exit code 0 only when ``status`` is ``completed`` or
+  * Native capture returns exit code 0 only when ``status`` is ``completed`` or
     ``standby_ready``; returns 1 on runtime capture failure and 2 on usage
     errors.
+  * ``capture http {start|stop}`` is strictly single-shot (zero blind retries):
+    2xx -> status=completed (exit 0), pre-dispatch or non-2xx -> status=failed
+    (exit 1), post-dispatch timeout/drop -> status=unknown with
+    ``request_dispatched=True, retry_forbidden=True`` (exit 11).
   * Target command arguments after ``--`` are passed verbatim without shell
     interpolation.
 
 [Timeouts & Locks]
-  Delegates strict ``outer >= sum(inner) + grace`` budgets to ``native_capture``.
+  Delegates strict ``outer >= sum(inner) + grace`` budgets to ``native_capture``
+  and bounded single-shot HTTP deadlines to ``collect``.
 
 [Side-Effect Policy]
-  Writes session outputs under ``--output-dir`` and optional ``--output`` JSON.
+  Writes session outputs under ``--output-dir`` and optional ``--output`` /
+  ``--receipt`` JSON files.
 """
 
 from __future__ import annotations
 
 import argparse
+import functools
 import json
-from typing import Sequence
+import sys
+import uuid
+from pathlib import Path
+from typing import Any, Mapping, Sequence
 
+from .cann_abi import SHIM_CACHE_MAX_ENTRIES
+from .collect import (
+    ProfileController,
+    ProfileWindowInjection,
+    load_receipt,
+    post_profile_action,
+    profile_window_from_serve_args,
+)
 from .events import ProfilerUsageError
 from .native_capture import capture_profile, prepare_standby_session
 from .native_capture_shm import AICORE_METRICS_MAP
 from .report import write_report
+
+_CONTRACTS_PATH = Path(__file__).resolve().parent / "knowledge" / "cli_contracts.json"
+_HTTP_ACTION_TO_WIRE = {
+    "start": "start_profile",
+    "stop": "stop_profile",
+    "start_profile": "start_profile",
+    "stop_profile": "stop_profile",
+}
+_WIRE_TO_HTTP_ACTION = {
+    "start_profile": "start",
+    "stop_profile": "stop",
+}
+
+
+@functools.lru_cache(maxsize=1)
+def _load_contracts() -> Mapping[str, Any]:
+    return json.loads(_CONTRACTS_PATH.read_text(encoding="utf-8"))
+
+
+def _exit_code(name: str) -> int:
+    return int(_load_contracts()["exit_codes"][name])
+
+
+def _http_cfg() -> Mapping[str, Any]:
+    return _load_contracts()["http_capture"]
+
+
+def _normalize_http_endpoint(endpoint: str, wire_action: str) -> str:
+    stripped = endpoint.strip()
+    suffix = "/" + wire_action
+    if stripped.endswith(suffix) and len(stripped) > len(suffix):
+        return stripped[: -len(suffix)]
+    return stripped
+
+
+def _build_http_capture_parser() -> argparse.ArgumentParser:
+    cfg = _http_cfg()
+    parser = argparse.ArgumentParser(
+        prog="mindie-profiler capture http",
+        description=(
+            "Single-shot HTTP profiler control (start/stop) with honest three-state "
+            "receipts (exit 0=completed, 1=failed, 11=unknown; retry forbidden)."
+        ),
+        allow_abbrev=False,
+    )
+    parser.add_argument(
+        "action",
+        choices=("start", "stop", "start_profile", "stop_profile"),
+        help="online profile control action ('start' or 'stop')",
+    )
+    parser.add_argument("--endpoint", required=True, help="HTTP(S) serving endpoint URL")
+    parser.add_argument("--execution-id", default=None, help="stable execution reconciliation identifier")
+    parser.add_argument(
+        "--timeout-s", "--timeout", dest="timeout_s", type=float,
+        default=float(cfg["default_timeout_s"]),
+        help="single-shot HTTP request timeout in seconds",
+    )
+    parser.add_argument("--profile-dir", default=None, help="profile output directory (for stateful --receipt mode)")
+    parser.add_argument("--receipt", default=None, help="optional stateful ProfileController receipt JSON path")
+    parser.add_argument("--profiler-config", default=None, help="optional framework --profiler-config JSON")
+    parser.add_argument("--output", "-o", default=None, help="write JSON receipt here (atomic)")
+    return parser
+
+
+def _http_error_reason(raw_result: Mapping[str, Any]) -> str | None:
+    http_status = raw_result.get("http_status")
+    err = raw_result.get("error")
+    if isinstance(err, Mapping):
+        code = str(err.get("code") or "").strip()
+        msg = str(err.get("message") or "").strip()
+        if code == "http_rejected" and http_status is not None:
+            return f"http_status_{http_status}"
+        if code and msg:
+            return f"{code}:{msg}"
+        return code or msg or None
+    if err:
+        return str(err)
+    return None
+
+
+def _http_capture_main(argv: Sequence[str]) -> int:
+    cfg = _http_cfg()
+    args = _build_http_capture_parser().parse_args(list(argv))
+    if args.timeout_s <= 0:
+        raise ProfilerUsageError("--timeout-s must be a positive number")
+
+    wire_action = _HTTP_ACTION_TO_WIRE[args.action]
+    short_action = _WIRE_TO_HTTP_ACTION[wire_action]
+    exec_len = int(cfg["exec_id_hex_len"])
+    execution_id = (args.execution_id or f"prof-{uuid.uuid4().hex[:exec_len]}").strip()
+    raw_endpoint = args.endpoint.strip()
+    base_endpoint = _normalize_http_endpoint(raw_endpoint, wire_action)
+
+    receipt_path = Path(args.receipt) if args.receipt else None
+    if receipt_path is not None:
+        if receipt_path.is_file():
+            retained = load_receipt(receipt_path)
+            mismatches = [
+                field for field, expected in (("endpoint", base_endpoint), ("execution_id", execution_id))
+                if str(retained.get(field) or "") != expected
+            ]
+            if mismatches:
+                raise ProfilerUsageError(
+                    "receipt does not match the CLI "
+                    + "/".join(mismatches)
+                    + f": receipt={ {field: retained.get(field) for field in mismatches}!r}"
+                )
+            controller = ProfileController.from_receipt(receipt_path, timeout=args.timeout_s)
+        else:
+            if args.profiler_config:
+                injection = profile_window_from_serve_args(
+                    ["--profiler-config", args.profiler_config],
+                    endpoint=base_endpoint,
+                    execution_id=execution_id,
+                )
+            else:
+                injection = ProfileWindowInjection(
+                    enabled=True,
+                    framework="vllm",
+                    profiler="torch",
+                    profile_dir=str(args.profile_dir or "./profile"),
+                    endpoint=base_endpoint,
+                    execution_id=execution_id,
+                    source="cli",
+                )
+            controller = ProfileController(injection, timeout=args.timeout_s, receipt_path=receipt_path)
+        raw_result = controller.start() if wire_action == "start_profile" else controller.stop()
+    else:
+        raw_result = post_profile_action(
+            base_endpoint,
+            wire_action,
+            execution_id=execution_id,
+            timeout=args.timeout_s,
+        )
+
+    raw_status = str(raw_result.get("status") or "failed")
+    if raw_status == "ok":
+        cli_status, outcome, exit_code = "completed", "succeeded", _exit_code("ok")
+    elif raw_status == "unknown":
+        cli_status, outcome, exit_code = "unknown", "unknown", _exit_code("uncertain")
+    else:
+        cli_status, outcome, exit_code = "failed", "failed", _exit_code("failed")
+
+    excerpt_limit = int(cfg["body_excerpt_chars"])
+    payload: dict[str, Any] = {
+        "schema_version": str(cfg["schema_version"]),
+        "action": short_action,
+        "endpoint": raw_endpoint,
+        "execution_id": execution_id,
+        "request_id": raw_result.get("request_id"),
+        "status": cli_status,
+        "outcome": outcome,
+        "http_status": raw_result.get("http_status"),
+        "request_dispatched": bool(raw_result.get("sent")),
+        "retry_forbidden": True,
+        "body_excerpt": str(raw_result.get("body") or "")[:excerpt_limit],
+        "error_reason": None if cli_status == "completed" else _http_error_reason(raw_result),
+        "reconcile": raw_result.get("reconcile"),
+    }
+    if raw_result.get("receipt_unconfirmed"):
+        payload["receipt_unconfirmed"] = True
+        payload["receipt_warning"] = raw_result.get("receipt_warning")
+    if args.output:
+        write_report(payload, args.output)
+    print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+    return exit_code
 
 
 def build_capture_parser() -> argparse.ArgumentParser:
@@ -35,7 +221,8 @@ def build_capture_parser() -> argparse.ArgumentParser:
         prog="mindie-profiler capture",
         description=(
             "CANN 9.x framework-agnostic steady-state NPU collector "
-            "('fast': MSPTI summary; 'deep': windowed aclprof + profiling summary JSON)."
+            "('fast': MSPTI summary; 'deep': windowed aclprof + profiling summary JSON), "
+            "plus single-shot 'capture http {start|stop}' online control."
         ),
         allow_abbrev=False,
     )
@@ -63,6 +250,12 @@ def build_capture_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output", "-o", default=None, help="write JSON receipt here (atomic)")
     parser.add_argument("--shm-dir", default=None, help="override /dev/shm directory")
     parser.add_argument("--cache-root", default=None, help="override compiled shim cache directory")
+    parser.add_argument(
+        "--shim-lru-max",
+        type=int,
+        default=SHIM_CACHE_MAX_ENTRIES,
+        help="maximum cached CANN 9.x capture shim .so variants retained by LRU",
+    )
     parser.add_argument("--min-warmup-steps", type=int, default=5, help="minimum warmup steps before gate")
     parser.add_argument("--steady-window-steps", type=int, default=5, help="consecutive steps in CV gate window")
     parser.add_argument("--steps", dest="target_capture_steps", type=int, default=10, help="steady steps to capture")
@@ -103,7 +296,12 @@ def build_capture_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str]) -> int:
-    args = build_capture_parser().parse_args(list(argv))
+    raw = list(argv)
+    if raw and raw[0] == "http":
+        return _http_capture_main(raw[1:])
+    args = build_capture_parser().parse_args(raw)
+    if args.shim_lru_max < 1:
+        raise ProfilerUsageError("--shim-lru-max must be a positive integer")
     cmd = list(args.command or [])
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
@@ -141,6 +339,7 @@ def main(argv: Sequence[str]) -> int:
             "capture requires either '-- <command...>' (launch mode), '--attach <id>', or '--prepare-session <id>'"
         )
 
+    # P2-Merge hook: resolve_lease_overlay(args) and apply_lease_env(extra_env, overlay)
     report = capture_profile(
         command=cmd if cmd else None,
         attach_session_id=args.attach_session_id,

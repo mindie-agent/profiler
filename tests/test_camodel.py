@@ -34,6 +34,7 @@ def test_overlapping_sublanes_sync_and_other_core_do_not_inflate_service():
               _event(0, 90, pid="group0.cubecore1"), _event(1.5, 5, name="WAIT_FLAG"),
               _event(0, 8, name="SET_FLAG", ph="B"), _event(0, 0, ph="M")]
     result = summarize_camodel(events, _plan(), source="oracle")
+    assert result["simulated"] is True
     assert result["durations_ns"]["load"] == 1750
     assert result["evidence"]["stages"]["load"]["samples"][0] == {
         "active_ns": 1500, "summed_instruction_ns": 2000, "span_ns": 1500, "instruction_count": 2,
@@ -76,8 +77,13 @@ def test_cli_streams_export_and_preserves_output_when_trace_is_malformed(tmp_pat
     args = ["camodel", "--trace", str(trace), "--plan", str(examples / "plan.example.json"), "--output", str(output)]
     assert main(args) == 0
     artifact = json.loads(output.read_text())
+    assert artifact["simulated"] is True
     # displayTimeUnit=ns must not override the declared raw us timestamp unit.
     assert artifact["durations_ns"] == {"load": 1750, "compute": 5000}
+    res_output = tmp_path / "research_durations.json"
+    assert main(["research", "camodel", "--trace", str(trace), "--plan", str(examples / "plan.example.json"), "--output", str(res_output)]) == 0
+    capsys.readouterr()
+    assert json.loads(res_output.read_text())["simulated"] is True
     before = output.read_bytes()
     trace.write_text(trace.read_text().rstrip()[:-1] + ",broken", encoding="utf-8")
     assert main(args) == 2

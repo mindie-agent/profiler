@@ -35,7 +35,6 @@ mutation.  The module never imports or initializes torch_npu at import time.
 
 from __future__ import annotations
 
-import argparse
 import io
 import json
 import os
@@ -703,29 +702,6 @@ def write_capture_result(path: str | Path, result: Mapping[str, Any]) -> None:
     temporary.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.chmod(temporary, 0o600)
     os.replace(temporary, target)
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--start-step", type=int, required=True)
-    parser.add_argument("--end-step", type=int, required=True)
-    parser.add_argument("--plan-only", action="store_true",
-                        help="print the explicit plan without importing torch")
-    parser.add_argument("--output-dir", default=None)
-    return parser
-
-
-def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    plan = build_capture_plan(args.start_step, args.end_step)
-    if args.plan_only or args.output_dir is None:
-        print(json.dumps(plan, ensure_ascii=False))
-        return 0
-    raise SystemExit("run captures through tests/live_framework_capture_workload.py")
-
-
-if __name__ == "__main__":
-    sys.exit(main())
 
 
 __all__ = [
