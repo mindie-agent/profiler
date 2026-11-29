@@ -233,7 +233,7 @@ def _run_weights(argv: Sequence[str]) -> int:
                         help="model directory or .safetensors file")
     parser.add_argument("--tp", type=int, default=1, help="tensor parallel degree (default 1)")
     parser.add_argument("--dp", type=int, default=1, help="data parallel degree (default 1)")
-    parser.add_argument("--ep", type=int, default=1, help="expert parallel degree (default 1)")
+    parser.add_argument("--ep", type=int, default=None, help="expert parallel degree")
     parser.add_argument("--enable-expert-parallel", action="store_true",
                         help="enable expert-parallel sharding inference")
     parser.add_argument("--no-tensors", action="store_true", help="omit per-tensor list from JSON output")
@@ -243,7 +243,7 @@ def _run_weights(argv: Sequence[str]) -> int:
     raw_target = args.model_dir or args.model_path
     if not raw_target:
         raise ProfilerUsageError("memory weights requires <model_dir_or_file> or --root")
-    if args.tp < 1 or args.dp < 1 or args.ep < 1:
+    if args.tp < 1 or args.dp < 1 or (args.ep is not None and args.ep < 1):
         raise ProfilerUsageError("--tp, --dp, and --ep must be positive integers")
 
     target = Path(raw_target).expanduser()
@@ -273,12 +273,13 @@ def _run_weights(argv: Sequence[str]) -> int:
         _emit_output(payload, args.output)
         return _exit_code("failed")
 
+    header_ep = args.ep if args.ep is not None else (args.tp * args.dp if args.enable_expert_parallel else 1)
     header_summary = _inspect_safetensors_headers_only(
         files,
         target=target,
         tp=args.tp,
         dp=args.dp,
-        ep=args.ep,
+        ep=header_ep,
         include_tensors=not args.no_tensors,
     )
     if header_summary.get("status") == "error":
@@ -286,16 +287,18 @@ def _run_weights(argv: Sequence[str]) -> int:
         return _exit_code("failed")
 
     if target.is_dir():
-        enable_ep = bool(args.enable_expert_parallel or args.ep > 1)
+        enable_ep = bool(args.enable_expert_parallel or (args.ep is not None and args.ep > 1))
         sharded = inspect_weights(
             target,
             tp=args.tp,
             dp=args.dp,
+            ep=args.ep,
             enable_expert_parallel=enable_ep,
             include_tensors=not args.no_tensors,
         )
         if sharded.get("status") in ("ok", "partial"):
             header_summary.update({
+                "ep": sharded["ep"],
                 "per_device_bytes": sharded["per_device_bytes"],
                 "per_device_gib": sharded["per_device_gib"],
                 "categories": sharded["categories"],
@@ -346,6 +349,12 @@ def _run_attribute(argv: Sequence[str]) -> int:
     raw_path = args.manifest_opt or args.manifest_path
     if not raw_path:
         raise ProfilerUsageError("memory attribute requires <manifest_or_dir> or --manifest/--root")
+    if (
+        (args.tp is not None and args.tp < 1)
+        or (args.dp is not None and args.dp < 1)
+        or (args.ep is not None and args.ep < 1)
+    ):
+        raise ProfilerUsageError("--tp, --dp, and --ep must be positive integers")
     manifest = _load_manifest_from_path(raw_path)
     weight_manifest = None
     if args.weights_dir:
@@ -353,6 +362,7 @@ def _run_attribute(argv: Sequence[str]) -> int:
             args.weights_dir,
             tp=args.tp or 1,
             dp=args.dp or 1,
+            ep=args.ep,
             enable_expert_parallel=bool(args.enable_expert_parallel or (args.ep is not None and args.ep > 1)),
             include_tensors=False,
         )
@@ -406,29 +416,61 @@ def _run_forensics(argv: Sequence[str]) -> int:
     return _exit_code("ok")
 
 
-def _extract_peak_dict(doc: Mapping[str, Any], *, device_id: int) -> Mapping[str, Any]:
-    if isinstance(doc.get("peak"), Mapping):
-        return doc["peak"]
+def _scope_device_id(scope: Any) -> int | None:
+    if not isinstance(scope, str):
+        return None
+    prefix = "device:"
+    if not scope.startswith(prefix):
+        return None
+    suffix = scope[len(prefix):]
+    if not suffix.isdigit():
+        return None
+    return int(suffix)
+
+
+def _declared_device_ids(doc: Mapping[str, Any], peak: Mapping[str, Any]) -> list[int]:
+    found: list[int] = []
+    for candidate in (doc.get("device_id"), peak.get("device_id")):
+        if isinstance(candidate, int) and not isinstance(candidate, bool) and candidate not in found:
+            found.append(candidate)
+    for scope in (peak.get("scope"), doc.get("scope")):
+        parsed = _scope_device_id(scope)
+        if parsed is not None and parsed not in found:
+            found.append(parsed)
+    return found
+
+
+def _extract_peak_dict(doc: Mapping[str, Any], *, device_id: int | None = None) -> Mapping[str, Any]:
     devices = doc.get("devices")
     if isinstance(devices, list):
+        target_device = 0 if device_id is None else device_id
         for item in devices:
             if (
                 isinstance(item, Mapping)
                 and not isinstance(item.get("device_id"), bool)
-                and item.get("device_id") == device_id
+                and item.get("device_id") == target_device
             ):
                 peak = item.get("peak")
                 return peak if isinstance(peak, Mapping) else {}
         return {
-            "missing_device_id": device_id,
-            "reason": f"device_id_{device_id}_missing",
+            "missing_device_id": target_device,
+            "reason": f"device_id_{target_device}_missing",
             "available_device_ids": [
                 item.get("device_id")
                 for item in devices
                 if isinstance(item, Mapping) and "device_id" in item
             ],
         }
-    return doc
+    peak = doc["peak"] if isinstance(doc.get("peak"), Mapping) else doc
+    if device_id is not None:
+        declared = _declared_device_ids(doc, peak)
+        if declared and any(found != device_id for found in declared):
+            return {
+                "missing_device_id": device_id,
+                "reason": f"device_id_{device_id}_missing",
+                "available_device_ids": declared,
+            }
+    return peak
 
 
 def _run_compare(argv: Sequence[str]) -> int:
@@ -440,7 +482,12 @@ def _run_compare(argv: Sequence[str]) -> int:
     parser.add_argument("positional", nargs="*", help="optional <baseline.json> <candidate.json>")
     parser.add_argument("--baseline", "--base", dest="baseline", default=None, help="baseline peak or attribution JSON")
     parser.add_argument("--candidate", "--cand", dest="candidate", default=None, help="candidate peak or attribution JSON")
-    parser.add_argument("--device-id", type=int, default=0, help="device id to select from multi-device attribution")
+    parser.add_argument(
+        "--device-id",
+        type=int,
+        default=None,
+        help="device id to select from multi-device attribution (default: 0)",
+    )
     parser.add_argument("--tp", type=int, default=1, help=argparse.SUPPRESS)
     parser.add_argument("--ep", type=int, default=1, help=argparse.SUPPRESS)
     parser.add_argument("--output", "-o", default=None, help="write JSON atomically to this path")

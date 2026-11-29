@@ -153,7 +153,10 @@ def _http_capture_main(argv: Sequence[str]) -> int:
     raw_endpoint = args.endpoint.strip()
     base_endpoint = _normalize_http_endpoint(raw_endpoint, wire_action)
 
-    receipt_path = Path(args.receipt) if args.receipt else None
+    receipt_path = Path(args.receipt).expanduser() if args.receipt else None
+    if receipt_path is not None and args.output:
+        if receipt_path.resolve() == Path(args.output).expanduser().resolve():
+            raise ProfilerUsageError("--receipt and --output must refer to distinct files")
     if receipt_path is not None and receipt_path.exists():
         try:
             retained = load_receipt(receipt_path)

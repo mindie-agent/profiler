@@ -36,6 +36,7 @@ import errno
 import http.client
 import json
 import os
+import re
 import socket
 import tempfile
 import threading
@@ -227,8 +228,21 @@ def _as_injection(value: ProfileWindowInjection | Mapping[str, Any]) -> ProfileW
     )
 
 
+_DISALLOWED_URL_CHARS_RE = re.compile(r"[\x00-\x20\x7f]")
+_STDLIB_HTTP_CONNECTION = http.client.HTTPConnection
+
+
+def _has_disallowed_url_chars(value: str) -> bool:
+    return bool(_DISALLOWED_URL_CHARS_RE.search(value)) or any(ch.isspace() for ch in value)
+
+
 def _endpoint_parts(endpoint: str) -> tuple[Any, list[dict[str, str]]]:
     issues: list[dict[str, str]] = []
+    if _has_disallowed_url_chars(endpoint):
+        return None, [{
+            "code": "endpoint_invalid",
+            "message": "endpoint must not contain whitespace or control characters",
+        }]
     try:
         parts = urlsplit(endpoint)
     except ValueError as exc:
@@ -237,6 +251,18 @@ def _endpoint_parts(endpoint: str) -> tuple[Any, list[dict[str, str]]]:
         issues.append({"code": "endpoint_scheme", "message": "endpoint must be http or https"})
     if not parts.hostname:
         issues.append({"code": "endpoint_host", "message": "endpoint has no host"})
+    elif _has_disallowed_url_chars(parts.hostname):
+        issues.append({"code": "endpoint_host", "message": "endpoint host must not contain whitespace or control characters"})
+    else:
+        try:
+            parts.hostname.encode("ascii")
+        except UnicodeEncodeError:
+            try:
+                parts.hostname.encode("idna")
+            except UnicodeError as exc:
+                issues.append({"code": "endpoint_host", "message": f"invalid endpoint host: {exc}"})
+    if parts.path and (_has_disallowed_url_chars(parts.path) or not parts.path.isascii()):
+        issues.append({"code": "endpoint_path", "message": "endpoint path contains disallowed characters"})
     if parts.username or parts.password:
         issues.append({"code": "endpoint_userinfo", "message": "endpoint must not carry userinfo"})
     if parts.query or parts.fragment:
@@ -391,10 +417,21 @@ def post_profile_action(
     target = _action_url(endpoint, action)
     result["target"] = target
     connection_class = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
-    connection = connection_class(parts.hostname, port, timeout=timeout)
+    connection: Any = None
     try:
+        connection = connection_class(parts.hostname, port, timeout=timeout)
+        orig_send = (
+            getattr(connection, "send", None)
+            if isinstance(connection, _STDLIB_HTTP_CONNECTION)
+            else None
+        )
+        if callable(orig_send):
+            def _tracked_send(data: Any) -> Any:
+                result["sent"] = True
+                return orig_send(data)
+
+            connection.send = _tracked_send  # type: ignore[method-assign]
         connection.connect()
-        result["sent"] = True
         connection.request(
             "POST",
             path,
@@ -405,6 +442,7 @@ def post_profile_action(
                 "User-Agent": "mindie-profiler-window/1",
             },
         )
+        result["sent"] = True
         response = connection.getresponse()
         raw = response.read(max_response_bytes + 1)
         body, truncated = _body_excerpt(raw, max_response_bytes)
@@ -436,13 +474,24 @@ def post_profile_action(
                 request_id=request_id, action=action, endpoint=endpoint,
                 execution_id=execution_id, started_at=started_at,
             )
+    except http.client.InvalidURL as exc:
+        result["error"] = {
+            "code": "endpoint_invalid",
+            "message": f"{type(exc).__name__}: {exc}",
+        }
     except (http.client.RemoteDisconnected, http.client.BadStatusLine, http.client.IncompleteRead, http.client.HTTPException) as exc:
-        mark_unknown(
-            result, code="response_lost",
-            message=f"{type(exc).__name__}: {exc}",
-            request_id=request_id, action=action, endpoint=endpoint,
-            execution_id=execution_id, started_at=started_at,
-        )
+        if result["sent"]:
+            mark_unknown(
+                result, code="response_lost",
+                message=f"{type(exc).__name__}: {exc}",
+                request_id=request_id, action=action, endpoint=endpoint,
+                execution_id=execution_id, started_at=started_at,
+            )
+        else:
+            result["error"] = {
+                "code": "request_failed",
+                "message": f"{type(exc).__name__}: {exc}",
+            }
     except (ConnectionRefusedError, socket.gaierror) as exc:
         if result["sent"]:
             # ``getresponse()`` may refuse/close after the POST reached the
@@ -473,7 +522,8 @@ def post_profile_action(
         else:
             result["error"] = {"code": "transport_failed", "message": str(exc)}
     finally:
-        connection.close()
+        if connection is not None:
+            connection.close()
         result["finished_at"] = _utc_now()
     return result
 

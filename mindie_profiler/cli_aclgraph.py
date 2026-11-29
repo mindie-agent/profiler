@@ -305,12 +305,12 @@ def _run_launch_floor(argv: Sequence[str]) -> int:
             raise ProfilerUsageError("--op-count must be non-negative")
         per_op = float(args.launch_us_per_op) if args.launch_us_per_op is not None else float(floor_us)
         us_digits = int(cfg["us_round_digits"])
-        total_floor = round(args.op_count * per_op, us_digits)
-        payload["flr_us"] = total_floor
+        raw_floor = args.op_count * per_op
+        payload["flr_us"] = round(raw_floor, us_digits)
         if args.device_us is not None:
             dev_us = float(args.device_us)
             payload["dev_us"] = round(dev_us, us_digits)
-            payload["bnd"] = "host" if total_floor >= dev_us else "device"
+            payload["bnd"] = "host" if raw_floor >= dev_us else "device"
     return _emit_compact(payload, ("ok", "r", "mode", "us", "sk"), args.output)
 
 

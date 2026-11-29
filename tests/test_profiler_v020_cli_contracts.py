@@ -796,3 +796,219 @@ def test_rc14_safetensors_header_unbuffered_os_fd_offset_and_short_reads(tmp_pat
     reader = _ShortReader(b"0123456789abcdef", chunk=3)
     assert weight_inspector._read_exact(reader, 8) == b"01234567"
     assert reader._pos == 8
+
+
+def test_rc5_r2_capture_http_invalid_url_and_receipt_output_collision(tmp_path, capsys):
+    from http.client import HTTPConnection
+
+    # 1. Whitespace/control chars in path or host fail before send (exit 1, request_dispatched=False, 0 sends)
+    with patch.object(HTTPConnection, "connect"), patch.object(HTTPConnection, "send") as send:
+        for bad_endpoint in (
+            "http://localhost/a b",
+            "http://bad host",
+            "http://localhost/a\tb",
+            "http://localhost/a\nb",
+            "http://localhost/\x7fa",
+        ):
+            rc = cli_main.main(["capture", "http", "start", "--endpoint", bad_endpoint])
+            doc = json.loads(capsys.readouterr().out)
+            assert rc == 1, bad_endpoint
+            assert doc["status"] == "failed", bad_endpoint
+            assert doc["request_dispatched"] is False, bad_endpoint
+        assert send.call_count == 0
+
+        # Defense-in-depth: even if _endpoint_parts is bypassed, local InvalidURL never becomes exit 11 / sent=True
+        with patch.object(collect, "_endpoint_parts", return_value=(collect.urlsplit("http://localhost/a b"), [])):
+            res = collect.post_profile_action("http://localhost/a b", "start_profile", execution_id="exec-r2")
+        assert res["status"] == "failed"
+        assert res["sent"] is False
+        assert res["error"]["code"] == "endpoint_invalid"
+        assert send.call_count == 0
+
+    # 2. --receipt and --output pointing to the same resolved file exit 2 before opening/writing or sending
+    same_file = tmp_path / "state.json"
+    with patch.object(collect.http.client, "HTTPConnection") as mock_http:
+        rc_same = cli_main.main([
+            "capture", "http", "start",
+            "--endpoint", "http://localhost",
+            "--receipt", str(same_file),
+            "--output", str(same_file),
+        ])
+        assert rc_same == 2
+        assert "distinct files" in capsys.readouterr().err
+        assert mock_http.call_count == 0
+        assert not same_file.exists()
+
+    # Relative/different spellings resolving to the same file are also rejected
+    rel_same = tmp_path / "sub" / ".." / "state.json"
+    with patch.object(collect.http.client, "HTTPConnection") as mock_http:
+        rc_rel = cli_main.main([
+            "capture", "http", "start",
+            "--endpoint", "http://localhost",
+            "--receipt", str(same_file),
+            "--output", str(rel_same),
+        ])
+        assert rc_rel == 2
+        assert capsys.readouterr().err
+        assert mock_http.call_count == 0
+
+
+def test_rc10_r2_shim_cache_hit_refreshes_recency_for_true_lru(tmp_path):
+    from mindie_profiler import cann_abi as ca
+
+    cann = tmp_path / "cann"
+    (cann / "include").mkdir(parents=True)
+    (cann / "lib64").mkdir(parents=True)
+    cache_root = tmp_path / "cache"
+
+    def _use(version: str) -> Path:
+        inst = ca.Cann9Installation(
+            cann, cann, "aarch64", version, 9, 0, "V1",
+            cann / "include", cann / "include",
+            cann / "lib64/a.so", cann / "lib64/p.so", cann / "lib64/m.so", cann / "msprof",
+        )
+        return ca.ensure_capture_shim_binary(inst, cache_root=cache_root, shim_lru_max=2)
+
+    with patch.object(ca, "_compile_shim", side_effect=lambda *a, so_path, **k: so_path.write_bytes(b"x")):
+        a = _use("9.0.1")
+        b = _use("9.0.2")
+        os.utime(a, (1, 1))
+        os.utime(b, (2, 2))
+        # Touch A via cache hit; then build C -> B (true LRU) must be evicted, A and C survive
+        assert _use("9.0.1") == a
+        c = _use("9.0.3")
+        assert a.exists()
+        assert not b.exists()
+        assert c.exists()
+
+    # TimeoutError from os.utime must propagate (never swallowed by OSError guard)
+    with patch.object(ca.os, "utime", side_effect=TimeoutError("utime timeout")):
+        with pytest.raises(TimeoutError, match="utime timeout"):
+            _use("9.0.1")
+
+
+def test_rc11_r2_memory_compare_rejects_mismatched_explicit_device_id_on_single_row_and_peak(tmp_path, capsys):
+    from mindie_profiler import cli_memory as mem
+
+    sample = {"used_bytes": 100, "source_kind": "npu_smi", "measurement_kind": "measured_peak", "is_peak": True}
+    row0 = mem.attribute_memory({"after_infer_hbm": {"0": sample}})["devices"][0]
+    row2 = mem.attribute_memory({"after_infer_hbm": {"2": sample}})["devices"][0]
+
+    # Single-device attribution row and standalone scoped peak both reject explicit --device-id 3
+    for label, doc in (("row", row0), ("peak", row0["peak"])):
+        base_f = tmp_path / f"{label}_base.json"
+        cand_f = tmp_path / f"{label}_cand.json"
+        base_f.write_text(json.dumps(doc), encoding="utf-8")
+        cand_f.write_text(json.dumps(doc), encoding="utf-8")
+        assert cli_main.main(["memory", "compare", str(base_f), str(cand_f), "--device-id", "3"]) == 3
+        rep = json.loads(capsys.readouterr().out)
+        assert rep["comparable"] is False
+        assert rep["delta_bytes"] is None
+        assert any(item["code"] == "device_id_3_missing" for item in rep["reasons"])
+
+        # Matching explicit --device-id 0 compares cleanly
+        assert cli_main.main(["memory", "compare", str(base_f), str(cand_f), "--device-id", "0"]) == 0
+        ok_rep = json.loads(capsys.readouterr().out)
+        assert ok_rep["comparable"] is True
+        assert ok_rep["delta_bytes"] == 0.0
+
+    # Omitting --device-id still compares single-device non-zero rows cleanly; explicit --device-id 0 rejects device 2
+    row2_a = tmp_path / "row2_a.json"
+    row2_b = tmp_path / "row2_b.json"
+    row2_a.write_text(json.dumps(row2), encoding="utf-8")
+    row2_b.write_text(json.dumps(row2), encoding="utf-8")
+    assert cli_main.main(["memory", "compare", str(row2_a), str(row2_b)]) == 0
+    assert json.loads(capsys.readouterr().out)["comparable"] is True
+    assert cli_main.main(["memory", "compare", str(row2_a), str(row2_b), "--device-id", "0"]) == 3
+    rep_dev0 = json.loads(capsys.readouterr().out)
+    assert rep_dev0["comparable"] is False
+    assert any(item["code"] == "device_id_0_missing" for item in rep_dev0["reasons"])
+
+
+def test_rc12_r2_aclgraph_launch_floor_compares_unrounded_floor_against_device_us(capsys):
+    assert cli_main.main([
+        "aclgraph", "launch-floor",
+        "--op-count", "1",
+        "--launch-us-per-op", "4.504",
+        "--device-us", "4.502",
+    ]) == 0
+    raw = capsys.readouterr().out.strip()
+    assert len(raw.encode("utf-8")) <= 250
+    doc = json.loads(raw)
+    assert doc["bnd"] == "host"
+    assert doc["flr_us"] == 4.5
+    assert doc["dev_us"] == 4.5
+
+    assert cli_main.main([
+        "aclgraph", "launch-floor",
+        "--op-count", "1",
+        "--launch-us-per-op", "4.502",
+        "--device-us", "4.504",
+    ]) == 0
+    doc_dev = json.loads(capsys.readouterr().out.strip())
+    assert doc_dev["bnd"] == "device"
+
+
+def test_rc17_r2_memory_weights_explicit_ep_degree_and_validation(tmp_path, capsys):
+    model_dir = tmp_path / "moe_model"
+    model_dir.mkdir()
+    _write_safetensors(
+        model_dir / "model.safetensors",
+        [("model.layers.0.mlp.experts.0.gate_proj.weight", "U8", [16], 16)],
+    )
+
+    # Explicit --ep 2 divides expert weights by 2 (8.0 B), --ep 8 divides by 8 (2.0 B)
+    assert cli_main.main(["memory", "weights", str(model_dir), "--tp", "2", "--dp", "4", "--ep", "2"]) == 0
+    r_ep2 = json.loads(capsys.readouterr().out)
+    assert r_ep2["ep"] == 2
+    assert r_ep2["per_device_bytes"] == 8.0
+    assert r_ep2["categories"][0]["per_device_bytes"] == 8.0
+
+    assert cli_main.main(["memory", "weights", str(model_dir), "--tp", "2", "--dp", "4", "--ep", "8"]) == 0
+    r_ep8 = json.loads(capsys.readouterr().out)
+    assert r_ep8["ep"] == 8
+    assert r_ep8["per_device_bytes"] == 2.0
+    assert r_ep8["categories"][0]["per_device_bytes"] == 2.0
+
+    # --enable-expert-parallel without --ep uses tp * dp = 8 (2.0 B)
+    assert cli_main.main([
+        "memory", "weights", str(model_dir), "--tp", "2", "--dp", "4", "--enable-expert-parallel"
+    ]) == 0
+    r_auto_ep = json.loads(capsys.readouterr().out)
+    assert r_auto_ep["ep"] == 8
+    assert r_auto_ep["per_device_bytes"] == 2.0
+    assert r_auto_ep["categories"][0]["per_device_bytes"] == 2.0
+
+    # Invalid --ep < 1 exits 2 on CLI and raises ValueError in weight_inspector APIs
+    for bad_ep in ("0", "-2"):
+        assert cli_main.main(["memory", "weights", str(model_dir), "--tp", "2", "--dp", "4", "--ep", bad_ep]) == 2
+        assert capsys.readouterr().err
+
+    with pytest.raises(ValueError, match="ep"):
+        weight_inspector.compute_per_device_bytes([], tp=2, dp=4, ep=0)
+    with pytest.raises(ValueError, match="ep"):
+        weight_inspector.inspect_weights(model_dir, tp=2, dp=4, ep=0)
+
+    # Direct Python API parity (including mixed attention + expert + norm tensors)
+    direct_ep2 = weight_inspector.inspect_weights(model_dir, tp=2, dp=4, ep=2)
+    direct_ep8 = weight_inspector.inspect_weights(model_dir, tp=2, dp=4, ep=8)
+    direct_auto = weight_inspector.inspect_weights(model_dir, tp=2, dp=4, enable_expert_parallel=True)
+    assert direct_ep2["per_device_bytes"] == 8.0 and direct_ep2["ep"] == 2
+    assert direct_ep8["per_device_bytes"] == 2.0 and direct_ep8["ep"] == 8
+    assert direct_auto["per_device_bytes"] == 2.0 and direct_auto["ep"] == 8
+
+    mixed_dir = tmp_path / "mixed_moe"
+    mixed_dir.mkdir()
+    _write_safetensors(
+        mixed_dir / "model.safetensors",
+        [
+            ("model.layers.0.self_attn.q_proj.weight", "U8", [16], 16),
+            ("model.layers.0.mlp.experts.0.gate_proj.weight", "U8", [16], 16),
+            ("model.norm.weight", "U8", [16], 16),
+        ],
+    )
+    # q_proj: 16/tp(2)=8; expert: 16/ep(2)=8 vs 16/ep(8)=2; norm: 16
+    assert weight_inspector.inspect_weights(mixed_dir, tp=2, dp=4, ep=2)["per_device_bytes"] == 32.0
+    assert weight_inspector.inspect_weights(mixed_dir, tp=2, dp=4, ep=8)["per_device_bytes"] == 26.0
+    assert weight_inspector.inspect_weights(mixed_dir, tp=2, dp=4, ep=1)["per_device_bytes"] == 40.0
+

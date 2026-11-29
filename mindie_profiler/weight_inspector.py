@@ -525,19 +525,33 @@ def classify_shard_strategy(name: str, category: str) -> str:
     raise UnresolvedShardError([name], categories={name: category})
 
 
+def _resolve_ep(
+    tp: int,
+    dp: int,
+    ep: int | None,
+    enable_expert_parallel: bool,
+) -> int:
+    if not _is_int(tp) or tp <= 0:
+        raise ValueError("tp must be a positive integer")
+    if not _is_int(dp) or dp <= 0:
+        raise ValueError("dp must be a positive integer")
+    if ep is not None:
+        if not _is_int(ep) or ep <= 0:
+            raise ValueError("ep must be a positive integer")
+        return ep
+    return tp * dp if enable_expert_parallel else tp
+
+
 def compute_per_device_bytes(
     tensors: Iterable[Mapping[str, Any]],
     *,
     tp: int = 1,
     dp: int = 1,
+    ep: int | None = None,
     enable_expert_parallel: bool = False,
 ) -> dict[str, Any]:
     """Sum inferred per-device bytes for already-classified tensors."""
-    if not _is_int(tp) or tp <= 0:
-        raise ValueError("tp must be a positive integer")
-    if not _is_int(dp) or dp <= 0:
-        raise ValueError("dp must be a positive integer")
-    ep = tp * dp if enable_expert_parallel else tp
+    ep = _resolve_ep(tp, dp, ep, enable_expert_parallel)
     total = 0.0
     per_device = 0.0
     categories: dict[str, dict[str, Any]] = {}
@@ -620,6 +634,7 @@ def inspect_weights(
     *,
     tp: int = 1,
     dp: int = 1,
+    ep: int | None = None,
     enable_expert_parallel: bool = False,
     max_header_bytes: int = DEFAULT_MAX_HEADER_BYTES,
     max_files: int = DEFAULT_MAX_FILES,
@@ -627,6 +642,7 @@ def inspect_weights(
     include_tensors: bool = True,
 ) -> dict[str, Any]:
     """Inspect every top-level ``*.safetensors`` file in read-only mode."""
+    effective_ep = _resolve_ep(tp, dp, ep, enable_expert_parallel)
     root = Path(model_dir)
     result: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -637,6 +653,7 @@ def inspect_weights(
         "unit": "byte",
         "tp": tp,
         "dp": dp,
+        "ep": effective_ep,
         "enable_expert_parallel": bool(enable_expert_parallel),
         "files": [],
         "tensors": [],
@@ -724,7 +741,7 @@ def inspect_weights(
         return result
 
     per_device = compute_per_device_bytes(
-        all_tensors, tp=tp, dp=dp, enable_expert_parallel=enable_expert_parallel
+        all_tensors, tp=tp, dp=dp, ep=ep, enable_expert_parallel=enable_expert_parallel
     )
     result.update({
         "status": "ok" if not result["errors"] else "partial",

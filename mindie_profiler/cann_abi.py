@@ -454,13 +454,13 @@ def _prune_shim_cache(
     if len(others) + 1 <= limit:
         return
 
-    def _mtime(path: Path) -> float:
+    def _mtime(path: Path) -> int:
         try:
-            return path.stat().st_mtime
+            return path.stat().st_mtime_ns
         except TimeoutError:
             raise
         except OSError:
-            return 0.0
+            return 0
 
     others.sort(key=_mtime)
     superseded = others[: len(others) - (limit - 1)]
@@ -589,6 +589,17 @@ def _compile_shim(
             pass
 
 
+def _touch_shim_recency(path: Path) -> None:
+    """Refresh mtime on cache hit so ``_prune_shim_cache`` evicts true LRU."""
+
+    try:
+        os.utime(path, None)
+    except TimeoutError:
+        raise
+    except OSError:
+        pass
+
+
 def ensure_capture_shim_binary(
     install: Cann9Installation,
     *,
@@ -634,16 +645,19 @@ def ensure_capture_shim_binary(
     )
     lock_path = target_dir / _BUILD_LOCK_NAME
     if _is_nonempty_file(so_path):
+        _touch_shim_recency(so_path)
         if len(_list_published_shims(target_dir)) <= shim_lru_max:
             return so_path
         with exclusive_lock(lock_path, blocking=True):
             if _is_nonempty_file(so_path):
+                _touch_shim_recency(so_path)
                 _prune_shim_cache(target_dir, keep=so_path, shim_lru_max=shim_lru_max)
                 return so_path
 
     _sweep_stale_temporaries(target_dir, lock_path=lock_path)
     with exclusive_lock(lock_path, blocking=True):
         if _is_nonempty_file(so_path):
+            _touch_shim_recency(so_path)
             _prune_shim_cache(target_dir, keep=so_path, shim_lru_max=shim_lru_max)
             return so_path
         _compile_shim(
