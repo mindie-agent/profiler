@@ -36,6 +36,7 @@ _CFG = profile_section("observations")
 
 OBSERVATION_SCHEMA = "mindie-bench-observation/1"
 OBSERVATION_SCHEMA_V2 = "mindie-bench-observation/2"
+KV_LEN_CONTRACT = "per_sequence"
 OBSERVATION_RECORD = "observation"
 CASE_COMPLETE_RECORD = "case_complete"
 CASE_OUTCOME_RECORD = "case_outcome"
@@ -322,6 +323,7 @@ def observation_row_v2(
     hbm_peak_bytes: int | None = None,
     cache_status: str = "measured",
     cold_coverage_verified: bool | None = None,
+    kv_len_contract: str = KV_LEN_CONTRACT,
     rank: int = 0,
     split: str = "train",
     **kwargs: Any,
@@ -329,6 +331,7 @@ def observation_row_v2(
     """Build one ``mindie-bench-observation/2`` row (strict backward-compatible superset of ``/1``)."""
     row = observation_row(rank=int(rank), split=split, **kwargs)
     row["schema"] = OBSERVATION_SCHEMA_V2
+    row["kv_len_contract"] = str(kv_len_contract)
     row["split"] = str(split)
     row["rank"] = int(rank)
     row["env_fingerprint_id"] = str(env_fingerprint_id)
@@ -686,7 +689,7 @@ class ObservationJournal:
 
 __all__ = [
     "CASE_COMPLETE_RECORD", "CASE_OUTCOME_RECORD", "DEFAULT_ARM", "EXPERIMENT_SHAPE_KEYS",
-    "IDENTITY_FIELDS", "OBSERVATION_RECORD", "OBSERVATION_SCHEMA", "OBSERVATION_SCHEMA_V2",
+    "IDENTITY_FIELDS", "KV_LEN_CONTRACT", "OBSERVATION_RECORD", "OBSERVATION_SCHEMA", "OBSERVATION_SCHEMA_V2",
     "ObservationJournal", "PRIMITIVE_KEY_FIELDS", "case_complete_row", "case_outcome_row_v2",
     "completion_key", "identity", "observation_row", "observation_row_v2", "physical_case_key",
     "primitive_key", "sample_id", "timing_rows",

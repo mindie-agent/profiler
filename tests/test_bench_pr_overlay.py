@@ -12,8 +12,11 @@ import importlib.util
 import math
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
+import threading
+import time
 
 import pytest
 
@@ -589,3 +592,191 @@ def test_multiline_indented_json_receipt_preserves_false_verdict(tmp_path: Path)
         assert all(r["duration_ms"] == pytest.approx(0.002) for r in result["records"])
     finally:
         po.remove_overlay(plan)
+
+
+def _registered_worktrees(repo: Path) -> list[str]:
+    porcelain = _git(repo, "worktree", "list", "--porcelain")
+    return [
+        line.split(" ", 1)[1].strip()
+        for line in porcelain.splitlines()
+        if line.startswith("worktree ")
+    ]
+
+
+def test_main_cleans_up_worktrees_on_runtime_exception_and_keyboard_interrupt_without_remove(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, base = _make_repo(tmp_path)
+
+    # 1. RuntimeError mid-run (NO --remove flag) must still remove all worktrees.
+    root_err = tmp_path / "overlay-runtime-err"
+
+    def crashing_stage(*_args, **_kwargs):
+        raise RuntimeError("simulated staging failure")
+
+    monkeypatch.setattr(po, "stage_compiled_extensions", crashing_stage)
+    rc_err = po.main([
+        "--repo", str(repo), "--base", base, "--candidate", "HEAD",
+        "--overlay-id", "errclean", "--overlay-root", str(root_err),
+        "--installed-package-dir", str(tmp_path),
+    ])
+    assert rc_err == 1
+    assert not root_err.exists()
+    assert len(_registered_worktrees(repo)) == 1
+
+    # 2. KeyboardInterrupt mid-trials (NO --remove flag) cleans up and exits 130.
+    root_kb = tmp_path / "overlay-kbint"
+
+    def kb_runner(_command):
+        def runner(**_kwargs):
+            raise KeyboardInterrupt()
+        return runner
+
+    monkeypatch.setattr(po, "subprocess_trial_runner", kb_runner)
+    rc_kb = po.main([
+        "--repo", str(repo), "--base", base, "--candidate", "HEAD",
+        "--overlay-id", "kbclean", "--overlay-root", str(root_kb),
+        "--trial-cmd", "true", "--trials", "1",
+    ])
+    assert rc_kb == 128 + int(signal.SIGINT)
+    assert not root_kb.exists()
+    assert len(_registered_worktrees(repo)) == 1
+
+    # 3. Unexpected exception inside run_paired_trials still removes all worktrees.
+    root_exc = tmp_path / "overlay-custom-exc"
+
+    def crashing_trials(*_args, **_kwargs):
+        raise ZeroDivisionError("unexpected internal crash")
+
+    monkeypatch.setattr(po, "run_paired_trials", crashing_trials)
+    with pytest.raises(ZeroDivisionError, match="unexpected internal crash"):
+        po.main([
+            "--repo", str(repo), "--base", base, "--candidate", "HEAD",
+            "--overlay-id", "boomclean", "--overlay-root", str(root_exc),
+            "--trial-cmd", "true", "--trials", "1",
+        ])
+    assert not root_exc.exists()
+    assert len(_registered_worktrees(repo)) == 1
+
+
+def test_main_in_process_signal_traps_cleanup_and_restore_handlers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, base = _make_repo(tmp_path)
+    orig_sigint = signal.getsignal(signal.SIGINT)
+    sigterm = getattr(signal, "SIGTERM", None)
+    orig_sigterm = signal.getsignal(sigterm) if sigterm is not None else None
+
+    signals_to_test = [signal.SIGINT]
+    if sigterm is not None and os.name != "nt":
+        signals_to_test.append(sigterm)
+
+    for sig in signals_to_test:
+        root = tmp_path / f"overlay-inproc-{int(sig)}"
+
+        def sig_runner(_command, _sig=sig, _root=root):
+            def runner(**_kwargs):
+                # Prove both worktrees exist right before the signal hits.
+                assert (_root / "base").is_dir() and (_root / "pr").is_dir()
+                assert len(_registered_worktrees(repo)) == 3
+                signal.raise_signal(_sig)
+                return {"duration_ms": 1.0, "outputs_ok": True}
+            return runner
+
+        monkeypatch.setattr(po, "subprocess_trial_runner", sig_runner)
+        rc = po.main([
+            "--repo", str(repo), "--base", base, "--candidate", "HEAD",
+            "--overlay-id", f"inproc-{int(sig)}", "--overlay-root", str(root),
+            "--trial-cmd", "true", "--trials", "1",
+        ])
+        assert rc == 128 + int(sig)
+        assert not root.exists()
+        assert len(_registered_worktrees(repo)) == 1
+        assert signal.getsignal(signal.SIGINT) is orig_sigint
+        if sigterm is not None:
+            assert signal.getsignal(sigterm) is orig_sigterm
+
+    # Non-main-thread execution skips signal.signal cleanly without raising ValueError.
+    root_thread = tmp_path / "overlay-worker-thread"
+    thread_rc: list[int] = []
+    thread_exc: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            thread_rc.append(po.main([
+                "--repo", str(repo), "--base", base, "--candidate", "HEAD",
+                "--overlay-id", "threadsafe", "--overlay-root", str(root_thread),
+                "--remove",
+            ]))
+        except BaseException as exc:  # pragma: no cover
+            thread_exc.append(exc)
+
+    t = threading.Thread(target=worker)
+    t.start()
+    t.join(timeout=30.0)
+    assert not thread_exc
+    assert thread_rc == [0]
+    assert not root_thread.exists()
+    assert len(_registered_worktrees(repo)) == 1
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX subprocess SIGINT/SIGTERM delivery test")
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_real_subprocess_signal_leaves_zero_residual_worktrees(
+    tmp_path: Path, sig: signal.Signals,
+) -> None:
+    repo, base = _make_repo(tmp_path)
+    root = tmp_path / f"overlay-subproc-{int(sig)}"
+    ready_flag = tmp_path / f"ready-{int(sig)}.flag"
+    # Child signals readiness outside the overlay root and exits automatically if parent dies.
+    waiter = tmp_path / f"waiter-{int(sig)}.py"
+    waiter.write_text(
+        "import os, pathlib, time\n"
+        f"pathlib.Path({str(ready_flag)!r}).write_text('ready', encoding='utf-8')\n"
+        "ppid = os.getppid()\n"
+        "deadline = time.monotonic() + 20.0\n"
+        "while time.monotonic() < deadline and os.getppid() == ppid:\n"
+        "    time.sleep(0.05)\n",
+        encoding="utf-8",
+    )
+    trial_cmd = f'"{sys.executable}" "{waiter}"'
+    env = {**os.environ, "PYTHONPATH": str(_REPO_ROOT)}
+    proc = subprocess.Popen(
+        [
+            sys.executable, "-m", "mindie_profiler", "bench", "pr-ab",
+            "--repo", str(repo),
+            "--base", base,
+            "--candidate", "HEAD",
+            "--overlay-id", f"subproc-{int(sig)}",
+            "--overlay-root", str(root),
+            "--trial-cmd", trial_cmd,
+            "--trials", "1",
+        ],
+        cwd=str(_REPO_ROOT),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 15.0
+        while not ready_flag.exists():
+            if proc.poll() is not None:
+                out, err = proc.communicate(timeout=5)
+                raise AssertionError(
+                    f"pr-ab exited early ({proc.returncode}) before trial started: out={out!r} err={err!r}"
+                )
+            assert time.monotonic() < deadline, "timed out waiting for pr-ab trial to start"
+            time.sleep(0.02)
+        # Confirm both temporary Git worktrees exist before sending signal.
+        assert (root / "base").is_dir() and (root / "pr").is_dir()
+        assert len(_registered_worktrees(repo)) == 3
+        proc.send_signal(sig)
+        _out, _err = proc.communicate(timeout=20.0)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate(timeout=5)
+    assert proc.returncode == 128 + int(sig)
+    assert not root.exists()
+    assert len(_registered_worktrees(repo)) == 1

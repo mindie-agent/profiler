@@ -1,0 +1,737 @@
+"""Behavioral tests for native mindie-lease-receipt/1 injection and kv_len_contract (PROF-G4).
+
+[Role]
+  Verify strict parsing/validation of ``mindie-lease-receipt/1`` via
+  ``--lease-file`` and ``--lease-json``, Gang environment injection,
+  fail-closed exit code 2 on malformed receipts or conflicting CLI overrides,
+  T3 CLI wiring across ``fabric-probe``, ``repro-op``, and ``bench``
+  subcommands, and the additive ``kv_len_contract`` field on
+  ``observation_row_v2``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from typing import Any
+
+import pytest
+
+from mindie_profiler import fabric_probe, lease_receipt, repro_op
+from mindie_profiler.__main__ import main as profiler_main
+from mindie_profiler.bench import abi, campaign_runner, observations, pr_overlay
+from mindie_profiler.bench import main as bench_main
+from mindie_profiler.bench.campaign_store import PLAN_V2_SCHEMA, seal_payload
+from mindie_profiler.bench.l0_presets import build_l0_plan
+from mindie_profiler.op_api_registry import bind_captured_occurrence
+
+
+def _make_receipt(**overrides: Any) -> dict[str, Any]:
+    receipt: dict[str, Any] = {
+        "schema_version": "mindie-lease-receipt/1",
+        "lease_id": "lease-npu-001",
+        "fence_token": 42,
+        "coordination_epoch": "epoch-7",
+        "allowed_phy_ids": [2, 3],
+        "ascend_rt_visible_devices": "2,3",
+        "host_alias": "asc-a3-01",
+    }
+    receipt.update(overrides)
+    return receipt
+
+
+def _make_gang_receipt(**overrides: Any) -> dict[str, Any]:
+    receipt = _make_receipt(
+        lease_id="lease-gang-002",
+        fence_token=99,
+        coordination_epoch=3,
+        allowed_phy_ids=[4, 5, 6, 7],
+        ascend_rt_visible_devices="4,5,6,7",
+        nnodes=2,
+        node_rank=1,
+        master_addr="192.0.2.10",
+        master_port=30123,
+        local_rank=0,
+    )
+    receipt.update(overrides)
+    return receipt
+
+
+def _make_repro_binding_file(tmp_path: Path) -> Path:
+    binding = bind_captured_occurrence(
+        {
+            "op_type": "aclnnApplyRotaryPosEmbV2",
+            "cann_version": "9.0",
+            "input_shapes": ["[4,8,128]"] * 4,
+            "input_names": ["query_ref", "key_ref", "cos", "sin"],
+            "input_dtypes": ["BF16"] * 4,
+            "input_formats": ["ND"] * 4,
+            "attrs": {"layout": 1, "rotary_mode": "half"},
+        }
+    )
+    assert binding["status"] == "bound"
+    path = tmp_path / "repro_binding.json"
+    path.write_text(json.dumps(binding), encoding="utf-8")
+    return path
+
+
+def _make_git_repo(tmp_path: Path) -> tuple[Path, str]:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Lease Test",
+        "GIT_AUTHOR_EMAIL": "lease@example.invalid",
+        "GIT_COMMITTER_NAME": "Lease Test",
+        "GIT_COMMITTER_EMAIL": "lease@example.invalid",
+    }
+    cfg = ("-c", "user.name=Lease Test", "-c", "user.email=lease@example.invalid", "-c", "commit.gpgsign=false")
+
+    def run_git(*args: str) -> str:
+        proc = subprocess.run(
+            ["git", *cfg, "-C", str(repo), *args],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+            env=git_env,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return proc.stdout
+
+    run_git("init", "-q")
+    (repo / "mod.py").write_text("X = 1\n", encoding="utf-8")
+    run_git("add", "-A")
+    run_git("commit", "-qm", "base")
+    base = run_git("rev-parse", "HEAD").strip()
+    (repo / "mod.py").write_text("X = 2\n", encoding="utf-8")
+    run_git("add", "-A")
+    run_git("commit", "-qm", "pr")
+    return repo, base
+
+
+# ---------------------------------------------------------------------------
+# 1. Core parser, validator, Gang env injection, and conflict checks
+# ---------------------------------------------------------------------------
+
+
+def test_lease_receipt_pure_cpu_import_and_file_json_parsing(tmp_path: Path) -> None:
+    assert "torch_npu" not in sys.modules
+    receipt = _make_receipt()
+    lease_path = tmp_path / "lease.json"
+    lease_path.write_text(json.dumps(receipt), encoding="utf-8")
+
+    parser = argparse.ArgumentParser()
+    lease_receipt.add_lease_arguments(parser)
+
+    ns_file = parser.parse_args(["--lease-file", str(lease_path)])
+    ov_file = lease_receipt.resolve_lease_overlay(ns_file)
+    assert ov_file is not None
+    assert ov_file["lease_id"] == "lease-npu-001"
+    assert ov_file["fence_token"] == 42
+    assert ov_file["coordination_epoch"] == "epoch-7"
+    assert ov_file["allowed_phy_ids"] == [2, 3]
+    assert ov_file["ASCEND_RT_VISIBLE_DEVICES"] == "2,3"
+    assert ov_file["has_gang"] is False
+
+    ns_json = parser.parse_args(["--lease-json", json.dumps(_make_receipt(coordination_epoch=0))])
+    ov_json = lease_receipt.resolve_lease_overlay(ns_json)
+    assert ov_json is not None
+    assert ov_json["coordination_epoch"] == 0
+    assert ov_json["env"]["MINDIE_COORDINATION_EPOCH"] == "0"
+    assert ov_json["env"]["ASCEND_RT_VISIBLE_DEVICES"] == "2,3"
+    assert ov_json["env"]["MINDIE_LEASE_ID"] == "lease-npu-001"
+    assert ov_json["env"]["MINDIE_FENCE_TOKEN"] == "42"
+    assert "MASTER_ADDR" not in ov_json["env"]
+    assert "NNODES" not in ov_json["env"]
+
+    # Uppercase ASCEND_RT_VISIBLE_DEVICES JSON field is also accepted when consistent.
+    upper_receipt = _make_receipt()
+    upper_receipt.pop("ascend_rt_visible_devices")
+    upper_receipt["ASCEND_RT_VISIBLE_DEVICES"] = "2,3"
+    ov_upper = lease_receipt.parse_lease_receipt(upper_receipt)
+    assert ov_upper["ASCEND_RT_VISIBLE_DEVICES"] == "2,3"
+
+
+def test_lease_receipt_gang_env_injection_and_scoped_restore(monkeypatch: pytest.MonkeyPatch) -> None:
+    gang_top = _make_gang_receipt()
+    ov = lease_receipt.parse_lease_receipt(gang_top)
+    assert ov["has_gang"] is True
+    assert ov["MASTER_ADDR"] == "192.0.2.10"
+    assert ov["MASTER_PORT"] == "30123"
+    assert ov["NNODES"] == "2"
+    assert ov["NODE_RANK"] == "1"
+
+    base_env = {"PATH": "/usr/bin", "ASCEND_RT_VISIBLE_DEVICES": "0"}
+    merged = lease_receipt.apply_lease_env(base_env, ov)
+    assert base_env["ASCEND_RT_VISIBLE_DEVICES"] == "0"  # caller dict untouched
+    assert merged["ASCEND_RT_VISIBLE_DEVICES"] == "4,5,6,7"
+    assert merged["MINDIE_LEASE_ID"] == "lease-gang-002"
+    assert merged["MINDIE_FENCE_TOKEN"] == "99"
+    assert merged["MINDIE_COORDINATION_EPOCH"] == "3"
+    assert merged["MASTER_ADDR"] == "192.0.2.10"
+    assert merged["MASTER_PORT"] == "30123"
+    assert merged["NNODES"] == "2"
+    assert merged["NODE_RANK"] == "1"
+    assert merged["LOCAL_RANK"] == "0"
+
+    # Nested gang dict form (emitted by coord.LeaseReceipt.to_receipt_dict()).
+    nested = _make_receipt(
+        allowed_phy_ids=[0, 1],
+        ascend_rt_visible_devices="0,1",
+        gang={
+            "master_addr": "192.0.2.20",
+            "master_port": 31000,
+            "nnodes": 4,
+            "node_rank": 2,
+            "nproc_per_node": 2,
+        },
+    )
+    ov_nested = lease_receipt.parse_lease_receipt(nested)
+    assert ov_nested["has_gang"] is True
+    assert ov_nested["env"]["MASTER_ADDR"] == "192.0.2.20"
+    assert ov_nested["env"]["MASTER_PORT"] == "31000"
+    assert ov_nested["env"]["NNODES"] == "4"
+    assert ov_nested["env"]["NODE_RANK"] == "2"
+
+    # scoped_lease_env restores os.environ even when body raises.
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "9")
+    monkeypatch.delenv("MINDIE_LEASE_ID", raising=False)
+    with pytest.raises(RuntimeError, match="boom"):
+        with lease_receipt.scoped_lease_env(ov):
+            assert os.environ["ASCEND_RT_VISIBLE_DEVICES"] == "4,5,6,7"
+            assert os.environ["MINDIE_LEASE_ID"] == "lease-gang-002"
+            raise RuntimeError("boom")
+    assert os.environ["ASCEND_RT_VISIBLE_DEVICES"] == "9"
+    assert "MINDIE_LEASE_ID" not in os.environ
+
+
+@pytest.mark.parametrize(
+    "bad_payload",
+    [
+        {},
+        _make_receipt(schema_version="mindie-lease-receipt/2"),
+        _make_receipt(lease_id=""),
+        _make_receipt(lease_id="   "),
+        _make_receipt(fence_token=0),
+        _make_receipt(fence_token=-1),
+        _make_receipt(fence_token=True),
+        _make_receipt(fence_token="42"),
+        _make_receipt(coordination_epoch=-1),
+        _make_receipt(coordination_epoch="-1"),
+        _make_receipt(coordination_epoch=""),
+        _make_receipt(coordination_epoch=True),
+        _make_receipt(coordination_epoch=None),
+        _make_receipt(allowed_phy_ids=[]),
+        _make_receipt(allowed_phy_ids=[-1]),
+        _make_receipt(allowed_phy_ids=[2, 2], ascend_rt_visible_devices="2,2"),
+        _make_receipt(ascend_rt_visible_devices=""),
+        _make_receipt(ascend_rt_visible_devices="0,1"),  # disagrees with [2, 3]
+        _make_receipt(ascend_rt_visible_devices="3,2"),  # order disagrees with [2, 3]
+        _make_receipt(nnodes=2, node_rank=0),  # Gang missing master_addr/master_port
+        _make_receipt(nnodes=2, node_rank=2, master_addr="192.0.2.1", master_port=30000),
+        _make_receipt(nnodes=2, node_rank=0, master_addr="192.0.2.1", master_port=0),
+        _make_receipt(nnodes=1, gang={"nnodes": 2, "master_addr": "192.0.2.1", "master_port": 30000}),
+    ],
+)
+def test_lease_receipt_rejects_malformed_or_invalid_fields(bad_payload: dict[str, Any]) -> None:
+    with pytest.raises(lease_receipt.LeaseReceiptError):
+        lease_receipt.parse_lease_receipt(bad_payload)
+
+
+def test_lease_receipt_rejects_mutual_exclusion_and_cli_conflicts(tmp_path: Path) -> None:
+    receipt = _make_gang_receipt()
+    lease_path = tmp_path / "gang.json"
+    lease_path.write_text(json.dumps(receipt), encoding="utf-8")
+
+    parser = argparse.ArgumentParser()
+    lease_receipt.add_lease_arguments(parser)
+
+    # Mutually exclusive --lease-file and --lease-json.
+    both = parser.parse_args(["--lease-file", str(lease_path), "--lease-json", json.dumps(receipt)])
+    with pytest.raises(lease_receipt.LeaseReceiptError, match="mutually exclusive"):
+        lease_receipt.resolve_lease_overlay(both)
+
+    # Matching explicit overrides succeed.
+    matching = parser.parse_args(
+        [
+            "--lease-file",
+            str(lease_path),
+            "--allowed-phy-ids",
+            "4..7",
+            "--devices",
+            "4,5,6,7",
+            "--fence-token",
+            "99",
+            "--master-addr",
+            "192.0.2.10",
+            "--master-port",
+            "30123",
+            "--nnodes",
+            "2",
+            "--node-rank",
+            "1",
+        ]
+    )
+    resolved = lease_receipt.resolve_lease_overlay(matching)
+    assert resolved is not None
+    assert resolved["lease_id"] == "lease-gang-002"
+
+    # Conflicting explicit CLI overrides fail closed.
+    conflict_cases = [
+        ["--lease-file", str(lease_path), "--allowed-phy-ids", "0,1"],
+        ["--lease-file", str(lease_path), "--devices", "4,5"],
+        ["--lease-file", str(lease_path), "--fence-token", "100"],
+        ["--lease-file", str(lease_path), "--master-addr", "192.0.2.99"],
+        ["--lease-file", str(lease_path), "--master-port", "30999"],
+        ["--lease-file", str(lease_path), "--nnodes", "4"],
+        ["--lease-file", str(lease_path), "--node-rank", "0"],
+    ]
+    for argv in conflict_cases:
+        ns = parser.parse_args(argv)
+        with pytest.raises(lease_receipt.LeaseReceiptError, match="conflict"):
+            lease_receipt.resolve_lease_overlay(ns)
+
+
+# ---------------------------------------------------------------------------
+# 2. T3 CLI Wiring: fabric-probe, repro-op, bench {abi, run-plan, sku, subgraph, pr-ab}
+# ---------------------------------------------------------------------------
+
+
+def test_fabric_probe_cli_lease_injection_and_fail_closed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    receipt = _make_gang_receipt(allowed_phy_ids=[0, 1], ascend_rt_visible_devices="0,1")
+    lease_path = tmp_path / "lease.json"
+    lease_path.write_text(json.dumps(receipt), encoding="utf-8")
+
+    rc = fabric_probe.main(
+        [
+            "--world-size",
+            "2",
+            "--ranks-per-node",
+            "2",
+            "--duration-s",
+            "20",
+            "--lease-file",
+            str(lease_path),
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["allowed_phy_ids"] == [0, 1]
+    assert payload["lease"]["lease_id"] == "lease-gang-002"
+    assert payload["lease"]["fence_token"] == 99
+    assert payload["lease"]["coordination_epoch"] == 3
+    assert payload["lease"]["nnodes"] == 2
+    assert payload["lease"]["node_rank"] == 1
+
+    # Conflicting --allowed-phy-ids and --fence-token fail closed with exit code 2.
+    rc_bad_phy = fabric_probe.main(
+        ["--world-size", "2", "--lease-file", str(lease_path), "--allowed-phy-ids", "6,7"]
+    )
+    assert rc_bad_phy == 2
+    assert "conflict" in capsys.readouterr().err
+
+    rc_bad_tok = profiler_main(
+        ["fabric-probe", "--world-size", "2", "--lease-json", json.dumps(receipt), "--fence-token", "7"]
+    )
+    assert rc_bad_tok == 2
+    assert "conflict" in capsys.readouterr().err
+
+    # Campaign dry-run delegation forwards lease cleanly.
+    camp_dir = tmp_path / "fabric_camp"
+    rc_camp = fabric_probe.main(
+        [
+            "--world-size",
+            "2",
+            "--ranks-per-node",
+            "2",
+            "--duration-s",
+            "20",
+            "--campaign-dir",
+            str(camp_dir),
+            "--dry-run",
+            "--lease-file",
+            str(lease_path),
+        ]
+    )
+    assert rc_camp == 0
+    camp_payload = json.loads(capsys.readouterr().out)
+    assert camp_payload["status"] == "dry_run"
+    assert camp_payload["lease"]["lease_id"] == "lease-gang-002"
+
+
+def test_repro_op_cli_pure_cpu_and_run_lease_env_injection(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    binding_path = _make_repro_binding_file(tmp_path)
+    receipt = _make_gang_receipt()
+    lease_path = tmp_path / "repro_lease.json"
+    lease_path.write_text(json.dumps(receipt), encoding="utf-8")
+
+    # 1. Pure-CPU generation (without --run) attaches lease provenance and spawns no subprocess.
+    out_dir = tmp_path / "repro_gen"
+    rc = repro_op.main(
+        ["--row", str(binding_path), "--output-dir", str(out_dir), "--lease-file", str(lease_path)]
+    )
+    assert rc == 0
+    gen_summary = json.loads(capsys.readouterr().out)
+    assert gen_summary["status"] == "ready"
+    assert gen_summary["lease"]["lease_id"] == "lease-gang-002"
+    assert gen_summary["lease"]["fence_token"] == 99
+    assert "execution" not in gen_summary
+
+    # 2. --run --dry-run runs generated repro.py in a real subprocess with injected lease env.
+    captured_env: dict[str, str] = {}
+    orig_exec = repro_op._execute_repro_script
+
+    def spy_exec(script_path: Path, *, env, dry_run: bool = False, timeout_s=None):
+        captured_env.update(dict(env))
+        return orig_exec(script_path, env=env, dry_run=dry_run, timeout_s=timeout_s)
+
+    monkeypatch.setattr(repro_op, "_execute_repro_script", spy_exec)
+    rc_run = repro_op.main(
+        [
+            "--row",
+            str(binding_path),
+            "--run",
+            "--dry-run",
+            "--lease-json",
+            json.dumps(receipt),
+        ]
+    )
+    assert rc_run == 0
+    run_summary = json.loads(capsys.readouterr().out)
+    assert run_summary["execution"]["returncode"] == 0
+    assert run_summary["execution"]["result"]["status"] == "dry_run"
+    assert captured_env["ASCEND_RT_VISIBLE_DEVICES"] == "4,5,6,7"
+    assert captured_env["MINDIE_LEASE_ID"] == "lease-gang-002"
+    assert captured_env["MINDIE_FENCE_TOKEN"] == "99"
+    assert captured_env["MINDIE_COORDINATION_EPOCH"] == "3"
+    assert captured_env["MASTER_ADDR"] == "192.0.2.10"
+    assert captured_env["MASTER_PORT"] == "30123"
+    assert captured_env["NNODES"] == "2"
+    assert captured_env["NODE_RANK"] == "1"
+
+    # 3. Standalone --run --allowed-phy-ids --fence-token (Mode B from profiler_bridge).
+    captured_env.clear()
+    rc_mode_b = repro_op.main(
+        [
+            "--row",
+            str(binding_path),
+            "--run",
+            "--dry-run",
+            "--allowed-phy-ids",
+            "1,2",
+            "--fence-token",
+            "17",
+        ]
+    )
+    assert rc_mode_b == 0
+    capsys.readouterr()
+    assert captured_env["ASCEND_RT_VISIBLE_DEVICES"] == "1,2"
+    assert captured_env["MINDIE_FENCE_TOKEN"] == "17"
+
+    # 4. Fail-closed exit code 2 on conflicting --fence-token / malformed JSON.
+    assert repro_op.main(
+        ["--row", str(binding_path), "--lease-file", str(lease_path), "--fence-token", "1"]
+    ) == 2
+    assert "conflict" in capsys.readouterr().err
+    assert repro_op.main(["--row", str(binding_path), "--lease-json", "{bad json"]) == 2
+    capsys.readouterr()
+
+
+def test_bench_subcommands_lease_injection_and_fail_closed(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    receipt = _make_gang_receipt(allowed_phy_ids=[2, 3], ascend_rt_visible_devices="2,3")
+    lease_path = tmp_path / "bench_lease.json"
+    lease_path.write_text(json.dumps(receipt), encoding="utf-8")
+
+    # A. bench abi (with fake torch/npu) receives lease env, verifies phy_id, emits portable receipt.
+    class FakeNpu:
+        def set_device(self, ordinal):
+            self.ordinal = ordinal
+
+        def mem_get_info(self):
+            return (16 * abi.GIB, 64 * abi.GIB)
+
+        def get_device_properties(self, ordinal):
+            return type("Props", (), {"name": "Ascend910B4", "total_memory": 64 * abi.GIB})()
+
+    class FakeTorch:
+        npu = FakeNpu()
+
+    observed_abi_env: dict[str, str] = {}
+
+    def fake_resolver(ordinal: int) -> int:
+        observed_abi_env["ASCEND_RT_VISIBLE_DEVICES"] = os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "")
+        observed_abi_env["MINDIE_LEASE_ID"] = os.environ.get("MINDIE_LEASE_ID", "")
+        observed_abi_env["MINDIE_FENCE_TOKEN"] = os.environ.get("MINDIE_FENCE_TOKEN", "")
+        return 2
+
+    monkeypatch.setattr(abi, "_load_torch", lambda: (FakeTorch(), FakeTorch.npu))
+    monkeypatch.setattr(abi, "_platform_resolver", lambda: fake_resolver)
+    monkeypatch.delenv(abi.LOCAL_RANK_ENV, raising=False)
+    monkeypatch.delenv(abi.VISIBLE_DEVICES_ENV, raising=False)
+
+    abi_out = tmp_path / "abi.json"
+    assert bench_main(["abi", "--lease-file", str(lease_path), "--out", str(abi_out)]) == 0
+    capsys.readouterr()
+    abi_payload = json.loads(abi_out.read_text(encoding="utf-8"))
+    assert abi_payload["status"] == "ok"
+    assert abi_payload["device"]["allowed_phy_ids"] == [2, 3]
+    assert abi_payload["lease"]["lease_id"] == "lease-gang-002"
+    assert abi.portable_violations(abi_payload) == []
+    assert observed_abi_env == {
+        "ASCEND_RT_VISIBLE_DEVICES": "2,3",
+        "MINDIE_LEASE_ID": "lease-gang-002",
+        "MINDIE_FENCE_TOKEN": "99",
+    }
+    assert abi.VISIBLE_DEVICES_ENV not in os.environ  # restored by scoped_lease_env
+
+    # bench abi conflict -> exit 2
+    assert bench_main(["abi", "--lease-file", str(lease_path), "--allowed-phy-ids", "0"]) == 2
+    capsys.readouterr()
+
+    # B. bench run-plan --dry-run with Gang lease succeeds without false conflict on defaults.
+    l0_plan = build_l0_plan(sku="DAV_2201", domains=[1], dtypes=["bf16"])
+    sliced = l0_plan["cases"][:1]
+    small_plan = seal_payload(
+        {**l0_plan, "cases": sliced, "reverse_index": {c["case_id"]: [] for c in sliced}},
+        "plan_sha256",
+    )
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(json.dumps(small_plan), encoding="utf-8")
+    assert small_plan["schema"] == PLAN_V2_SCHEMA
+
+    rc_rp = bench_main(
+        [
+            "run-plan",
+            "--plan",
+            str(plan_path),
+            "--campaign-dir",
+            str(tmp_path / "camp_rp"),
+            "--dry-run",
+            "--lease-file",
+            str(lease_path),
+        ]
+    )
+    assert rc_rp == 0
+    rp_out = json.loads(capsys.readouterr().out)
+    assert rp_out["status"] == "dry_run"
+    assert rp_out["lease"]["lease_id"] == "lease-gang-002"
+    assert abi.portable_violations(rp_out) == []
+
+    # bench run-plan conflict on --nnodes / --fence-token -> exit 2.
+    assert (
+        campaign_runner.main(
+            [
+                "--plan",
+                str(plan_path),
+                "--campaign-dir",
+                str(tmp_path / "camp_rp"),
+                "--dry-run",
+                "--lease-file",
+                str(lease_path),
+                "--nnodes",
+                "8",
+            ]
+        )
+        == 2
+    )
+    capsys.readouterr()
+
+    # C. bench sku --dry-run with --lease-json.
+    rc_sku = bench_main(
+        [
+            "sku",
+            "--domain",
+            "1",
+            "--dtype",
+            "bf16",
+            "--limit",
+            "1",
+            "--campaign-dir",
+            str(tmp_path / "camp_sku"),
+            "--dry-run",
+            "--lease-json",
+            json.dumps(receipt),
+        ]
+    )
+    assert rc_sku == 0
+    sku_out = json.loads(capsys.readouterr().out)
+    assert sku_out["lease"]["lease_id"] == "lease-gang-002"
+    assert (
+        bench_main(
+            [
+                "sku",
+                "--limit",
+                "1",
+                "--dry-run",
+                "--lease-file",
+                str(lease_path),
+                "--fence-token",
+                "1",
+            ]
+        )
+        == 2
+    )
+    capsys.readouterr()
+
+    # D. bench subgraph --dry-run with --lease-file (both v2 plan and conflict check).
+    rc_sub = bench_main(
+        [
+            "subgraph",
+            "--plan",
+            str(plan_path),
+            "--campaign-dir",
+            str(tmp_path / "camp_sub"),
+            "--dry-run",
+            "--lease-file",
+            str(lease_path),
+        ]
+    )
+    assert rc_sub == 0
+    sub_out = json.loads(capsys.readouterr().out)
+    assert sub_out["lease"]["lease_id"] == "lease-gang-002"
+    assert (
+        bench_main(
+            [
+                "subgraph",
+                "--plan",
+                str(plan_path),
+                "--dry-run",
+                "--lease-file",
+                str(lease_path),
+                "--devices",
+                "0,1",
+            ]
+        )
+        == 2
+    )
+    capsys.readouterr()
+
+    # E. bench pr-ab injects lease + Gang env into real ABBA trial subprocesses and fails closed on conflict.
+    repo, base = _make_git_repo(tmp_path)
+    env_dump = tmp_path / "pr_ab_env.jsonl"
+    probe_code = (
+        "import json, os\n"
+        f"with open({str(env_dump)!r}, 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps({\n"
+        "        'vis': os.environ.get('ASCEND_RT_VISIBLE_DEVICES'),\n"
+        "        'lease': os.environ.get('MINDIE_LEASE_ID'),\n"
+        "        'token': os.environ.get('MINDIE_FENCE_TOKEN'),\n"
+        "        'epoch': os.environ.get('MINDIE_COORDINATION_EPOCH'),\n"
+        "        'master': os.environ.get('MASTER_ADDR'),\n"
+        "        'port': os.environ.get('MASTER_PORT'),\n"
+        "        'nnodes': os.environ.get('NNODES'),\n"
+        "        'rank': os.environ.get('NODE_RANK'),\n"
+        "    }) + chr(10))\n"
+        "print(json.dumps({'duration_ms': 1.25, 'outputs_ok': True}))\n"
+    )
+    trial_script = tmp_path / "trial_probe.py"
+    trial_script.write_text(probe_code, encoding="utf-8")
+    trial_cmd = f'"{sys.executable.replace(chr(92), "/")}" "{str(trial_script).replace(chr(92), "/")}"'
+    overlay_root = tmp_path / "pr_ab_lease_wt"
+    rc_prab = pr_overlay.main(
+        [
+            "--repo",
+            str(repo),
+            "--base",
+            base,
+            "--candidate",
+            "HEAD",
+            "--overlay-id",
+            "lease-prab",
+            "--overlay-root",
+            str(overlay_root),
+            "--trial-cmd",
+            trial_cmd,
+            "--trials",
+            "1",
+            "--remove",
+            "--lease-file",
+            str(lease_path),
+        ]
+    )
+    assert rc_prab == 0
+    prab_out = json.loads(capsys.readouterr().out)
+    assert prab_out["lease"]["lease_id"] == "lease-gang-002"
+    assert not overlay_root.exists()
+    seen_envs = [json.loads(line) for line in env_dump.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(seen_envs) == 2
+    for item in seen_envs:
+        assert item == {
+            "vis": "2,3",
+            "lease": "lease-gang-002",
+            "token": "99",
+            "epoch": "3",
+            "master": "192.0.2.10",
+            "port": "30123",
+            "nnodes": "2",
+            "rank": "1",
+        }
+    assert (
+        pr_overlay.main(
+            [
+                "--repo",
+                str(repo),
+                "--base",
+                base,
+                "--candidate",
+                "HEAD",
+                "--overlay-id",
+                "bad-lease",
+                "--lease-file",
+                str(lease_path),
+                "--fence-token",
+                "5",
+            ]
+        )
+        == 2
+    )
+    capsys.readouterr()
+
+
+# ---------------------------------------------------------------------------
+# 3. Additive kv_len_contract field on observation_row_v2
+# ---------------------------------------------------------------------------
+
+
+def test_observation_row_v2_includes_kv_len_contract_per_sequence() -> None:
+    row = observations.observation_row_v2(
+        env_fingerprint_id="env-a3-cann9-abcdef0123456789",
+        canonical_key_digest="deadbeef01234567",
+        acquisition_uid="acq-1",
+        observed_clock_mhz=1650.0,
+        clock_operator="busy_union",
+        capture_mode="eager",
+        plan_id="plan-1",
+        case={"case_id": "c1", "hardware": "Ascend910_9382", "dtype": "bf16", "shape": {"seq_len": 2048}},
+        run_id="run-1",
+        split="train",
+        boundary="device_kernel",
+        timing_mode="eager",
+        residency="cold_hbm",
+        trial=0,
+        repeat_index=0,
+        rank=0,
+        duration_ms=0.42,
+        source="capture://bench-unit/c1.json",
+    )
+    assert row["schema"] == "mindie-bench-observation/2"
+    assert row["kv_len_contract"] == "per_sequence"
+    assert row["env_fingerprint_id"] == "env-a3-cann9-abcdef0123456789"
+    assert row["canonical_key_digest"] == "deadbeef01234567"
+    assert row["clock_operator"] == "busy_union"
+    assert row["duration_ms"] == pytest.approx(0.42)

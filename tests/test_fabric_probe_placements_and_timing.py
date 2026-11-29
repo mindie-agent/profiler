@@ -908,3 +908,26 @@ def test_distinct_default_launch_run_ids_and_uncalibrated_blocker_disqualificati
     sample = namespace["_finish"](timer, begin, timed, True, 2.2)
     assert sample["timing_mode"] == "stream_saturated"
     assert sample["qualified"] is False
+
+
+def test_fabric_probe_cli_lease_receipt_injects_phy_ids_and_rejects_conflict(tmp_path, capsys):
+    lease_file = tmp_path / "fabric_lease.json"
+    lease_file.write_text(
+        json.dumps(
+            {
+                "schema_version": "mindie-lease-receipt/1",
+                "lease_id": "lease-fab-1",
+                "fence_token": 21,
+                "coordination_epoch": "epoch-fab",
+                "allowed_phy_ids": [2, 3],
+                "ascend_rt_visible_devices": "2,3",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert probe.main(["--world-size", "2", "--ranks-per-node", "2", "--lease-file", str(lease_file)]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["allowed_phy_ids"] == [2, 3]
+    assert payload["lease"]["lease_id"] == "lease-fab-1"
+    assert probe.main(["--world-size", "2", "--lease-file", str(lease_file), "--allowed-phy-ids", "0,1"]) == 2
+    capsys.readouterr()

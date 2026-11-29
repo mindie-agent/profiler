@@ -390,3 +390,39 @@ def test_operator_inspection_keeps_per_overload_arguments():
     }
     assert grouped["argument_support"]["per_token_scale"] is True
     assert grouped["arguments"] == ["per_token_scale", "scale", "w", "x"]
+
+
+def test_abi_cli_consumes_lease_receipt_and_rejects_conflicts(tmp_path, monkeypatch):
+    torch, npu = _torch(free=12 * abi.GIB)
+    monkeypatch.setattr(abi, "_load_torch", lambda: (torch, npu))
+    monkeypatch.setattr(abi, "_platform_resolver", lambda: (lambda ordinal: 5))
+    monkeypatch.delenv(abi.VISIBLE_DEVICES_ENV, raising=False)
+    monkeypatch.delenv(abi.LOCAL_RANK_ENV, raising=False)
+
+    lease_file = tmp_path / "abi_lease.json"
+    lease_file.write_text(
+        json.dumps(
+            {
+                "schema_version": "mindie-lease-receipt/1",
+                "lease_id": "lease-abi-1",
+                "fence_token": 11,
+                "coordination_epoch": 2,
+                "allowed_phy_ids": [4, 5],
+                "ascend_rt_visible_devices": "4,5",
+                "local_rank": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    target = tmp_path / "abi_leased.json"
+    assert abi.main(["--lease-file", str(lease_file), "--out", str(target)]) == 0
+    payload = json.loads(target.read_text(encoding="utf-8"))
+    assert payload["status"] == "ok"
+    assert payload["device"]["ordinal"] == 1
+    assert payload["device"]["physical_id"] == 5
+    assert payload["device"]["allowed_phy_ids"] == [4, 5]
+    assert payload["lease"]["lease_id"] == "lease-abi-1"
+    assert abi.portable_violations(payload) == []
+
+    # Conflicting --allowed-phy-ids fails closed with exit code 2.
+    assert abi.main(["--lease-file", str(lease_file), "--allowed-phy-ids", "0,1"]) == 2

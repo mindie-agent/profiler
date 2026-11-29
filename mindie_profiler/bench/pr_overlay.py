@@ -22,9 +22,17 @@
 
 from __future__ import annotations
 
-import argparse, fnmatch, json, os, re, shutil, stat
-import subprocess, sys, tempfile
+import argparse, fnmatch, json, os, re, shutil, signal, stat
+import subprocess, sys, tempfile, threading
 from typing import Any, Iterable, Mapping, Sequence
+from ..lease_receipt import (
+    LEASE_USAGE_EXIT_CODE,
+    LeaseReceiptError,
+    add_lease_arguments,
+    lease_receipt_metadata,
+    resolve_lease_overlay,
+    scoped_lease_env,
+)
 from .profiles import profile_section
 # Trial execution lives in a sibling module so both files stay below the cap.
 from .pr_overlay_trials import (
@@ -46,7 +54,54 @@ MAX_STDERR_CHARS = int(_CFG["max_stderr_chars"])
 MAX_MESSAGE_CHARS = MAX_STDERR_CHARS // 2
 _DIR_MODE = stat.S_IRWXU
 _MAX_TRITON_SCAN_CHARS = int(_CFG["max_triton_scan_chars"])
+_POSIX_SIGNAL_EXIT_BASE = int.from_bytes(b"\x80", "big")
 _ARMS = ("base", "pr")
+
+
+class _OverlayInterrupted(BaseException):
+    """Internal signal interruption raised to trigger guaranteed worktree cleanup."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"interrupted by signal {signum}")
+        self.signum = int(signum)
+
+
+def _install_cleanup_signal_traps(trap_state: dict[str, Any]) -> list[tuple[int, Any]]:
+    """Trap SIGINT/SIGTERM on the main thread so temporary worktrees never leak."""
+    if threading.current_thread() is not threading.main_thread():
+        return []
+    trapped: list[int] = [signal.SIGINT]
+    sigterm = getattr(signal, "SIGTERM", None)
+    if sigterm is not None:
+        trapped.append(sigterm)
+
+    def _handle_signal(signum: int, _frame: Any) -> None:
+        trap_state["signal"] = int(signum)
+        if trap_state["cleaning"]:
+            return
+        raise _OverlayInterrupted(int(signum))
+
+    previous: list[tuple[int, Any]] = []
+    for sig in trapped:
+        try:
+            prior = signal.getsignal(sig)
+            signal.signal(sig, _handle_signal)
+            previous.append((sig, prior))
+        except TimeoutError:
+            raise
+        except (OSError, ValueError):
+            continue
+    return previous
+
+
+def _restore_signal_handlers(previous: Sequence[tuple[int, Any]]) -> None:
+    for sig, prior in previous:
+        try:
+            signal.signal(sig, prior)
+        except TimeoutError:
+            raise
+        except (OSError, ValueError):
+            continue
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _STATUS_RE = re.compile(r"^[ACDMRTUXB][0-9]{0,3}$")
 _INERT_SUFFIXES = frozenset({
@@ -325,6 +380,12 @@ def _cleanup_partial(root: str, repo: str, worktrees: Sequence[str]) -> None:
             raise
         except OSError:
             pass
+    try:
+        _git(repo, ["worktree", "prune"], context="worktree prune")
+    except TimeoutError:
+        raise
+    except (RuntimeError, OSError):
+        pass
 def plan_overlay(
     repo: str | os.PathLike[str], base_rev: str, candidate_rev: str, *,
     overlay_id: str, overlay_root: str | os.PathLike[str] | None = None,
@@ -369,9 +430,9 @@ def plan_overlay(
     created: list[str] = []
     try:
         for tree, sha in ((base_tree, base_sha), (pr_tree, candidate_sha)):
+            created.append(tree)
             _git(repo_abs, ["worktree", "add", "--detach", tree, sha],
                  context=f"create {os.path.basename(tree)} worktree")
-            created.append(tree)
         diff_payload = _git(
             repo_abs,
             ["diff", "--name-status", "-z", "-M", "--ignore-submodules=none", base_sha, candidate_sha],
@@ -609,6 +670,13 @@ def remove_overlay(plan: Mapping[str, Any] | str | os.PathLike[str]) -> dict[str
         except OSError as exc:
             raise RuntimeError( f"could not remove overlay root {root}: {_bounded(exc, MAX_STDERR_CHARS)}"
             ) from exc
+    if isinstance(repo, (str, os.PathLike)) and os.path.isdir(os.fspath(repo)):
+        try:
+            _git(repo, ["worktree", "prune"], context="prune worktrees")
+        except TimeoutError:
+            raise
+        except (RuntimeError, OSError):
+            pass
     return { "schema": CLEANUP_SCHEMA, "root": root, "removed_worktrees": removed, "failed_worktrees": failed, "root_removed": not os.path.lexists(root), }
 def main(argv: Sequence[str] | None = None) -> int:
     """Materialise a PR-overlay plan and emit it as JSON (``bench pr-ab``)."""
@@ -621,43 +689,89 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--trials", type=int, default=2, help="ABBA trial sequences")
     parser.add_argument("--out", "--output", dest="output", default=None)
     parser.add_argument("--remove", action="store_true", help="remove worktrees after emitting")
+    add_lease_arguments(parser)
     args = parser.parse_args(argv)
+    try:
+        lease_overlay = resolve_lease_overlay(args)
+    except LeaseReceiptError as exc:
+        print(f"mindie-profiler bench pr-ab: {exc}", file=sys.stderr)
+        return LEASE_USAGE_EXIT_CODE
     phase = "plan"
     plan, trials = None, None
+    failed_or_interrupted = False
+    interrupted_signal: int | None = None
+    trap_state: dict[str, Any] = {"cleaning": False, "signal": None}
+    previous_handlers = _install_cleanup_signal_traps(trap_state)
     try:
-        plan = plan_overlay(args.repo, args.base, args.candidate, overlay_id=args.overlay_id, overlay_root=args.overlay_root)
-        staging = None
-        if args.installed_package_dir:
-            staging = { arm: stage_compiled_extensions(plan["arms"][arm]["tree"], args.installed_package_dir)
-                for arm in _ARMS}
-        if args.trial_cmd:
-            trials = run_paired_trials( plan, subprocess_trial_runner(args.trial_cmd), trials=args.trials)
-        text = json.dumps({"schema": "mindie-bench-pr-ab/1", "plan": plan, "staging": staging, "trials": trials}, indent=2, sort_keys=True) + "\n"
-        phase = "emit"
-        if args.output:
-            output = os.path.abspath(args.output)
-            os.makedirs(os.path.dirname(output), exist_ok=True)
-            temporary = output + ".tmp"
-            with open(temporary, "w", encoding="utf-8", newline="\n") as handle:
-                handle.write(text)
-            os.replace(temporary, output)
-        else:
-            sys.stdout.write(text)
+        with scoped_lease_env(lease_overlay):
+            plan = plan_overlay(args.repo, args.base, args.candidate, overlay_id=args.overlay_id, overlay_root=args.overlay_root)
+            staging = None
+            if args.installed_package_dir:
+                phase = "stage"
+                staging = { arm: stage_compiled_extensions(plan["arms"][arm]["tree"], args.installed_package_dir)
+                    for arm in _ARMS}
+            if args.trial_cmd:
+                phase = "trials"
+                trials = run_paired_trials( plan, subprocess_trial_runner(args.trial_cmd), trials=args.trials)
+            payload: dict[str, Any] = {
+                "schema": "mindie-bench-pr-ab/1",
+                "plan": plan,
+                "staging": staging,
+                "trials": trials,
+            }
+            if lease_overlay is not None:
+                payload["lease"] = lease_receipt_metadata(lease_overlay)
+            text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+            phase = "emit"
+            if args.output:
+                output = os.path.abspath(args.output)
+                os.makedirs(os.path.dirname(output), exist_ok=True)
+                temporary = output + ".tmp"
+                with open(temporary, "w", encoding="utf-8", newline="\n") as handle:
+                    handle.write(text)
+                os.replace(temporary, output)
+            else:
+                sys.stdout.write(text)
+    except _OverlayInterrupted as exc:
+        failed_or_interrupted = True
+        interrupted_signal = int(exc.signum)
+        print(
+            f"mindie-profiler bench pr-ab: interrupted during {phase} by signal {interrupted_signal}",
+            file=sys.stderr,
+        )
+        return _POSIX_SIGNAL_EXIT_BASE + interrupted_signal
+    except KeyboardInterrupt:
+        failed_or_interrupted = True
+        interrupted_signal = int(signal.SIGINT)
+        print(
+            f"mindie-profiler bench pr-ab: interrupted during {phase} by SIGINT",
+            file=sys.stderr,
+        )
+        return _POSIX_SIGNAL_EXIT_BASE + interrupted_signal
     except TimeoutError:
+        failed_or_interrupted = True
         raise
     except (ValueError, RuntimeError, OSError) as exc:
+        failed_or_interrupted = True
         print(f"mindie-profiler bench pr-ab: {phase} failed: {_bounded(exc, MAX_STDERR_CHARS)}", file=sys.stderr)
         return 1
+    except BaseException:
+        failed_or_interrupted = True
+        raise
     finally:
-        if args.remove and plan is not None:
-            in_flight = sys.exc_info()[0] is not None
-            try:
-                remove_overlay(plan)
-            except TimeoutError:
-                raise
-            except (ValueError, RuntimeError, OSError):
-                if not in_flight:
+        trap_state["cleaning"] = True
+        try:
+            if plan is not None and (args.remove or failed_or_interrupted):
+                in_flight = sys.exc_info()[0] is not None or interrupted_signal is not None
+                try:
+                    remove_overlay(plan)
+                except TimeoutError:
                     raise
+                except (ValueError, RuntimeError, OSError):
+                    if not in_flight:
+                        raise
+        finally:
+            _restore_signal_handlers(previous_handlers)
     if trials is not None and trials.get("status") != "completed":
         return 1
     return 0

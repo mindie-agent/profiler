@@ -32,6 +32,14 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 from ..events import ProfilerUsageError
+from ..lease_receipt import (
+    LEASE_USAGE_EXIT_CODE,
+    LeaseReceiptError,
+    add_lease_arguments,
+    lease_receipt_metadata,
+    resolve_lease_overlay,
+    scoped_lease_env,
+)
 from .abi_portable import (
     capture_uri,
     portable_receipt,
@@ -607,6 +615,7 @@ def _abi_parser() -> argparse.ArgumentParser:
         default=None,
         help="write JSON here (atomic); otherwise print to stdout",
     )
+    add_lease_arguments(parser)
     return parser
 
 
@@ -707,40 +716,52 @@ def _canaries(
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _abi_parser().parse_args(list(argv or ()))
+    try:
+        lease_overlay = resolve_lease_overlay(args)
+    except LeaseReceiptError as exc:
+        print(f"mindie-profiler bench abi: {exc}", file=sys.stderr)
+        return LEASE_USAGE_EXIT_CODE
     if args.export_builders:
         from .operators import export_builder_catalog
 
         _emit(portable_receipt(export_builder_catalog(), home=os.environ.get("HOME")), args.output)
         return 0
-    allowed = parse_allowed_phy_ids(
-        args.allowed_phy_ids
-        if args.allowed_phy_ids is not None
-        else os.environ.get(ALLOWED_PHY_IDS_ENV)
+    allowed = (
+        tuple(lease_overlay["allowed_phy_ids"])
+        if lease_overlay is not None
+        else parse_allowed_phy_ids(
+            args.allowed_phy_ids
+            if args.allowed_phy_ids is not None
+            else os.environ.get(ALLOWED_PHY_IDS_ENV)
+        )
     )
-    try:
-        torch, torch_npu = _load_torch()
-    except TimeoutError:
-        raise
-    except Exception as exc:
-        _emit(
-            {"schema": ABI_SCHEMA, "status": "torch_npu_unavailable", "reason": _bounded_text(exc)},
-            args.output,
-        )
-        return _EXIT_UNAVAILABLE
-    try:
-        receipt = build_abi_receipt(
-            allowed_phy_ids=allowed,
-            torch=torch,
-            torch_npu=torch_npu,
-            sparse_visible_devices=bool(args.sparse_visible_devices),
-        )
-    except ProfilerUsageError as exc:
-        payload = portable_receipt(
-            {"schema": ABI_SCHEMA, "status": "binding_rejected", "reason": _bounded_text(exc)},
-            home=os.environ.get("HOME"),
-        )
-        _emit(payload, args.output)
-        return _EXIT_REJECTED
+    with scoped_lease_env(lease_overlay):
+        try:
+            torch, torch_npu = _load_torch()
+        except TimeoutError:
+            raise
+        except Exception as exc:
+            _emit(
+                {"schema": ABI_SCHEMA, "status": "torch_npu_unavailable", "reason": _bounded_text(exc)},
+                args.output,
+            )
+            return _EXIT_UNAVAILABLE
+        try:
+            receipt = build_abi_receipt(
+                allowed_phy_ids=allowed,
+                torch=torch,
+                torch_npu=torch_npu,
+                sparse_visible_devices=bool(args.sparse_visible_devices),
+            )
+        except ProfilerUsageError as exc:
+            payload = portable_receipt(
+                {"schema": ABI_SCHEMA, "status": "binding_rejected", "reason": _bounded_text(exc)},
+                home=os.environ.get("HOME"),
+            )
+            _emit(payload, args.output)
+            return _EXIT_REJECTED
+    if lease_overlay is not None:
+        receipt["lease"] = lease_receipt_metadata(lease_overlay)
     _emit(receipt, args.output)
     return 0
 

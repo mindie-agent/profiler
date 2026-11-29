@@ -47,6 +47,14 @@ from typing import Any
 import uuid
 
 from ..events import ProfilerUsageError
+from ..lease_receipt import (
+    LEASE_USAGE_EXIT_CODE,
+    LeaseReceiptError,
+    add_lease_arguments,
+    lease_receipt_metadata,
+    resolve_lease_overlay,
+    scoped_lease_env,
+)
 from .abi import resolve_allowed_phy_ids
 from .abi_portable import capture_uri, portable_receipt, strip_caller_predictions
 from .campaign_store import (
@@ -1813,21 +1821,61 @@ def _run_plan_parser() -> argparse.ArgumentParser:
     parser.add_argument("--allowed-phy-ids", default=None)
     parser.add_argument("--l2-mib", type=float, default=None)
     parser.add_argument("--world-size", type=int, default=1)
-    parser.add_argument("--nnodes", type=int, default=1)
-    parser.add_argument("--node-rank", type=int, default=0)
-    parser.add_argument("--master-addr", default="127.0.0.1")
-    parser.add_argument("--master-port", type=int, default=_DEFAULT_MASTER_PORT)
+    parser.add_argument("--nnodes", type=int, default=None)
+    parser.add_argument("--node-rank", type=int, default=None)
+    parser.add_argument("--master-addr", default=None)
+    parser.add_argument("--master-port", type=int, default=None)
     parser.add_argument("--force-remeasure", action="store_true")
     parser.add_argument("--retry-unsupported", action="store_true")
     parser.add_argument("--allow-cpu-smoke", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--out", "--output", dest="output", default=None)
+    add_lease_arguments(parser)
     return parser
 
 
-def _execute_cli_plan(plan: Mapping[str, Any], args: argparse.Namespace) -> int:
+def _prepare_campaign_lease(args: argparse.Namespace) -> dict[str, Any] | None:
+    lease_overlay = resolve_lease_overlay(args)
+    if lease_overlay is not None:
+        if getattr(args, "allowed_phy_ids", None) is None:
+            args.allowed_phy_ids = lease_overlay["ascend_rt_visible_devices"]
+        if getattr(args, "nnodes", None) is None:
+            args.nnodes = lease_overlay["nnodes"]
+        if getattr(args, "node_rank", None) is None:
+            args.node_rank = lease_overlay["node_rank"]
+        if getattr(args, "master_addr", None) is None and lease_overlay["master_addr"]:
+            args.master_addr = lease_overlay["master_addr"]
+        if getattr(args, "master_port", None) is None and lease_overlay["master_port"] is not None:
+            args.master_port = lease_overlay["master_port"]
+    args.nnodes = 1 if getattr(args, "nnodes", None) is None else int(args.nnodes)
+    args.node_rank = 0 if getattr(args, "node_rank", None) is None else int(args.node_rank)
+    args.master_addr = "127.0.0.1" if not getattr(args, "master_addr", None) else str(args.master_addr)
+    args.master_port = (
+        _DEFAULT_MASTER_PORT
+        if getattr(args, "master_port", None) is None
+        else int(args.master_port)
+    )
+    return lease_overlay
+
+
+def _execute_cli_plan(
+    plan: Mapping[str, Any],
+    args: argparse.Namespace,
+    *,
+    lease_overlay: Mapping[str, Any] | None = None,
+) -> int:
+    with scoped_lease_env(lease_overlay):
+        return _execute_cli_plan_in_env(plan, args, lease_overlay=lease_overlay)
+
+
+def _execute_cli_plan_in_env(
+    plan: Mapping[str, Any],
+    args: argparse.Namespace,
+    *,
+    lease_overlay: Mapping[str, Any] | None = None,
+) -> int:
     if args.dry_run:
-        summary = portable_receipt({
+        summary_payload: dict[str, Any] = {
             "schema": CAMPAIGN_SCHEMA,
             "status": "dry_run",
             "plan_id": plan.get("plan_id"),
@@ -1844,7 +1892,10 @@ def _execute_cli_plan(plan: Mapping[str, Any], args: argparse.Namespace) -> int:
                 }
                 for c in plan["cases"]
             ],
-        }, home=os.environ.get("HOME"))
+        }
+        if lease_overlay is not None:
+            summary_payload["lease"] = lease_receipt_metadata(lease_overlay)
+        summary = portable_receipt(summary_payload, home=os.environ.get("HOME"))
         _emit(summary, args.output)
         return 0
     if not args.allow_cpu_smoke:
@@ -1925,6 +1976,8 @@ def _execute_cli_plan(plan: Mapping[str, Any], args: argparse.Namespace) -> int:
             runtime.close()
     finally:
         close_context(context)
+    if lease_overlay is not None:
+        manifest = {**manifest, "lease": lease_receipt_metadata(lease_overlay)}
     _emit(manifest, args.output)
     return 0
 
@@ -1932,8 +1985,13 @@ def _execute_cli_plan(plan: Mapping[str, Any], args: argparse.Namespace) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry for ``mindie-profiler bench run-plan``."""
     args = _run_plan_parser().parse_args(list(argv or ()))
+    try:
+        lease_overlay = _prepare_campaign_lease(args)
+    except LeaseReceiptError as exc:
+        print(f"mindie-profiler bench run-plan: {exc}", file=sys.stderr)
+        return LEASE_USAGE_EXIT_CODE
     plan = load_campaign_plan(args.plan)
-    return _execute_cli_plan(plan, args)
+    return _execute_cli_plan(plan, args, lease_overlay=lease_overlay)
 
 
 def _sku_alias_parser() -> argparse.ArgumentParser:
@@ -1957,12 +2015,18 @@ def _sku_alias_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--out", "--output", dest="output", default=None)
+    add_lease_arguments(parser)
     return parser
 
 
 def main_sku(argv: Sequence[str] | None = None) -> int:
     """Thin zero-logic CLI alias for ``mindie-profiler bench sku``."""
     args = _sku_alias_parser().parse_args(list(argv or ()))
+    try:
+        lease_overlay = _prepare_campaign_lease(args)
+    except LeaseReceiptError as exc:
+        print(f"mindie-profiler bench sku: {exc}", file=sys.stderr)
+        return LEASE_USAGE_EXIT_CODE
     plan = build_l0_plan(sku=args.sku, domains=args.domain, dtypes=args.dtype)
     if args.limit is not None:
         if args.limit < 0:
@@ -1975,11 +2039,7 @@ def main_sku(argv: Sequence[str] | None = None) -> int:
     normalized = normalize_plan(plan)
     args.stage = "s0_local"
     args.world_size = 1
-    args.nnodes = 1
-    args.node_rank = 0
-    args.master_addr = "127.0.0.1"
-    args.master_port = _DEFAULT_MASTER_PORT
-    return _execute_cli_plan(normalized, args)
+    return _execute_cli_plan(normalized, args, lease_overlay=lease_overlay)
 
 
 def _subgraph_require(condition: bool, reason: str) -> None:
@@ -2288,6 +2348,7 @@ def _subgraph_parser() -> argparse.ArgumentParser:
     parser.add_argument("--observations", default=None, help="append observation rows here")
     parser.add_argument("--out", "--output", dest="output", default=None)
     parser.add_argument("--dry-run", action="store_true")
+    add_lease_arguments(parser)
     return parser
 
 
@@ -2338,6 +2399,11 @@ def _subgraph_rank_mismatch(plan: Mapping[str, Any], rank: int, world: int) -> b
 def main_subgraph(argv: Sequence[str] | None = None) -> int:
     """CLI entry for ``mindie-profiler bench subgraph`` routed through ``campaign_runner``."""
     args = _subgraph_parser().parse_args(list(argv or ()))
+    try:
+        lease_overlay = _prepare_campaign_lease(args)
+    except LeaseReceiptError as exc:
+        print(f"mindie-profiler bench subgraph: {exc}", file=sys.stderr)
+        return LEASE_USAGE_EXIT_CODE
     raw = _load_raw_plan_json(args.plan)
     is_v2 = str(raw.get("schema") or "") == PLAN_V2_SCHEMA
     if is_v2:
@@ -2353,11 +2419,7 @@ def main_subgraph(argv: Sequence[str] | None = None) -> int:
             )
         args.campaign_dir = args.campaign_dir or ".mindie-bench-campaign"
         args.world_size = int(normalized.get("world_size") or 1)
-        args.nnodes = 1
-        args.node_rank = 0
-        args.master_addr = "127.0.0.1"
-        args.master_port = _DEFAULT_MASTER_PORT
-        return _execute_cli_plan(normalized, args)
+        return _execute_cli_plan(normalized, args, lease_overlay=lease_overlay)
     plan = validate_subgraph_plan(raw)
     if args.stage:
         plan["stage"] = args.stage
@@ -2369,6 +2431,16 @@ def main_subgraph(argv: Sequence[str] | None = None) -> int:
             {**case, "execution_modes": resolve_case_execution_modes({**case, "execution_modes": None}, plan["execution_modes"])}
             for case in plan["cases"]
         ]
+    with scoped_lease_env(lease_overlay):
+        return _run_v1_subgraph_in_env(plan, args, lease_overlay=lease_overlay)
+
+
+def _run_v1_subgraph_in_env(
+    plan: dict[str, Any],
+    args: argparse.Namespace,
+    *,
+    lease_overlay: Mapping[str, Any] | None = None,
+) -> int:
     rank, world = _subgraph_rank_environment(plan)
     if _subgraph_rank_mismatch(plan, rank, world):
         _emit(
@@ -2386,12 +2458,8 @@ def main_subgraph(argv: Sequence[str] | None = None) -> int:
         if args.stage:
             normalized["stage"] = args.stage
         args.world_size = int(normalized.get("world_size") or 1)
-        args.nnodes = 1
-        args.node_rank = 0
-        args.master_addr = "127.0.0.1"
-        args.master_port = _DEFAULT_MASTER_PORT
-        return _execute_cli_plan(normalized, args)
-    summary = {
+        return _execute_cli_plan_in_env(normalized, args, lease_overlay=lease_overlay)
+    summary: dict[str, Any] = {
         "schema": SUBGRAPH_RUN_SCHEMA,
         "status": "dry_run",
         "plan_id": plan.get("plan_id"),
@@ -2411,6 +2479,8 @@ def main_subgraph(argv: Sequence[str] | None = None) -> int:
             for case in plan["cases"]
         ],
     }
+    if lease_overlay is not None:
+        summary["lease"] = lease_receipt_metadata(lease_overlay)
     if args.dry_run:
         _emit(portable_receipt(summary, home=os.environ.get("HOME")), args.output)
         return 0
@@ -2473,6 +2543,8 @@ def main_subgraph(argv: Sequence[str] | None = None) -> int:
             runtime.close()
     finally:
         close_context(context)
+    if lease_overlay is not None:
+        result = {**result, "lease": lease_receipt_metadata(lease_overlay)}
     output = f"{args.output}.rank{rank}.json" if args.output and world > 1 else args.output
     _emit(portable_receipt(result, home=os.environ.get("HOME")), output)
     return 0 if result["status"] == "ok" else _EXIT_ERR
