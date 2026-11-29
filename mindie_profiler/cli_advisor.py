@@ -46,14 +46,21 @@ def _host_ram_gib() -> float | None:
 
 def _catalog_facts() -> dict[str, Any]:
     try:
-        from .op_api_registry import operator_names
+        from .op_api_registry import catalog_summary
 
-        names = operator_names()
-        return {"present": True, "operator_count": len(names)}
+        summary = catalog_summary()
+        return {
+            "present": True,
+            "schema": summary["schema"],
+            "operator_count": summary["operator_count"],
+            "builder_count": summary["builder_count"],
+            "canonical_builder_count": summary["canonical_builder_count"],
+            "total_count": summary["total_count"],
+        }
     except TimeoutError:
         raise
-    except Exception as exc:  # missing/invalid packaged catalog is degraded
-        return {"present": False, "operator_count": 0, "error": type(exc).__name__}
+    except Exception as exc:  # missing/invalid packaged registry is degraded
+        return {"present": False, "operator_count": 0, "builder_count": 0, "error": type(exc).__name__}
 
 
 def _sim_facts() -> dict[str, Any]:

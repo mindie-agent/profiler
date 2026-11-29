@@ -2,9 +2,10 @@
 
 [Role]
   Check the actual allocated shapes, dtypes, captured values and bound scalar
-  attributes for every ``kind`` declared in ``op_api_catalog.json``.  Each
-  declared kind has an executable branch; an unknown kind fails closed instead
-  of silently returning no problems.
+  attributes for every ``kind`` declared in the unified
+  ``data/ascend_op_abi_registry.json`` (``mindie-op-abi-registry/3``) registry.
+  Each declared kind has an executable branch; an unknown kind fails closed
+  instead of silently returning no problems.
 
 [Invariants]
   * ``aclnnSwiGlu`` rejects an odd split dimension.
@@ -594,4 +595,22 @@ def precondition_problems(occurrence: dict[str, Any]) -> list[dict[str, Any]]:
     return handler(occurrence, attrs, allocations, by_name, plan, rules)
 
 
-__all__ = ["SUPPORTED_PRECONDITION_KINDS", "precondition_problems"]
+def declared_precondition_kinds(path: Any = None) -> frozenset[str]:
+    """Return executable precondition ``kind`` tags declared in the unified v3 registry."""
+    from .op_api_registry import load_catalog
+
+    doc = load_catalog(path)
+    kinds: set[str] = set()
+    for entry in (doc.get("operators") or {}).values():
+        if not isinstance(entry, dict):
+            continue
+        recipe = entry.get("repro_recipe")
+        if not isinstance(recipe, dict):
+            continue
+        rules = recipe.get("preconditions")
+        if isinstance(rules, dict) and isinstance(rules.get("kind"), str) and rules["kind"].strip():
+            kinds.add(rules["kind"].strip())
+    return frozenset(kinds)
+
+
+__all__ = ["SUPPORTED_PRECONDITION_KINDS", "declared_precondition_kinds", "precondition_problems"]

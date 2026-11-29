@@ -822,16 +822,10 @@ BUILDER_SPECS: dict[str, BuilderSpec] = {
 
 
 def export_builder_catalog() -> dict[str, Any]:
-    """Pure-CPU export of the canonical CANN + non-CANN ``BuilderSpec`` registry."""
-    return {
-        "schema": BUILDERS_CATALOG_SCHEMA,
-        "status": "ok",
-        "backends": list(HARDWARE_USABLE_ABI_BACKENDS),
-        "builder_count": len(BUILDER_SPECS),
-        "builders": {name: spec.to_catalog_entry() for name, spec in sorted(BUILDER_SPECS.items())},
-        "canonical_builders": sorted(CANONICAL_BUILDERS),
-        "collective_ops": sorted(set(COLLECTIVE_OPS)),
-    }
+    """Pure-CPU projection of canonical CANN + non-CANN builders from the v3 ABI registry."""
+    from ..op_api_registry import export_registry_builders
+
+    return export_registry_builders()
 
 
 __all__ = [

@@ -1,0 +1,287 @@
+"""Unified AscendOpAbiRegistry v3 CI integrity & paging contracts (PROF-G1).
+
+[Role]
+  Enforce the single-source ``mindie-op-abi-registry/3`` invariants across
+  ``data/ascend_op_abi_registry.json``, ``op_api_registry``, ``op_api_paging``,
+  ``cli_advisor``, ``repro_preconditions``, and ``bench abi --export-builders``.
+
+[Invariants]
+  * ``mindie_profiler/data/ascend_op_abi_registry.json`` is the sole operator
+    ABI/builder catalog JSON anywhere in ``mindie_profiler/`` and declares
+    ``schema == "mindie-op-abi-registry/3"``.
+  * 100% of ``CANONICAL_BUILDERS`` (106) and ``BUILDER_SPECS`` (127) in
+    ``mindie_profiler/bench/operators.py`` exist in the v3 registry with
+    exact metadata parity.
+  * ``inspect-op-abi`` paging (``--list``, ``--family``, ``--span A:B``,
+    ``--page N``) is deterministic, strictly ``<= 250`` tokens, and carries
+    zero MCP symbols.
+  * ``bench abi --export-builders`` projects from the unified v3 registry,
+    emitting ``schema == "mindie-bench-builders/1"``,
+    ``registry_schema == "mindie-op-abi-registry/3"``, a valid ``builders``
+    list, and ``builders_by_id`` keyed parity under the 256 KiB ceiling.
+  * ``lookup_by_abi_id`` and ``resolve_repro_recipe`` resolve both C-ABI
+    ``sha256:...`` and bench ``builder.<id>`` entries cleanly without prefix
+    matching.
+
+[Timeouts & Locks]
+  Pure in-memory & isolated-import verification (<1s); no NPU or network I/O.
+
+[Side-Effect Policy]
+  Read-only; temporary files (if any) stay under ``tmp_path``.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from mindie_profiler.__main__ import main as profiler_main
+from mindie_profiler import cli_advisor, op_api_paging, op_api_registry as registry
+from mindie_profiler.bench import abi as bench_abi, operators as bench_operators
+from mindie_profiler.repro_preconditions import (
+    SUPPORTED_PRECONDITION_KINDS,
+    declared_precondition_kinds,
+)
+from mindie_profiler.token_budget import estimate_tokens
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+PKG_ROOT = REPO_ROOT / "mindie_profiler"
+REGISTRY_FILE = PKG_ROOT / "data" / "ascend_op_abi_registry.json"
+
+
+def _approx_wire_tokens(text: str) -> int:
+    return max((len(text.encode("utf-8")) + 3) // 4, len(text.split()))
+
+
+def test_v3_registry_schema_and_single_json_ssot():
+    assert REGISTRY_FILE.is_file()
+    assert registry.registry_path() == REGISTRY_FILE
+    assert not (PKG_ROOT / "op_api_catalog.json").exists()
+
+    doc = registry.load_catalog()
+    assert doc["schema"] == "mindie-op-abi-registry/3"
+    assert registry.CATALOG_SCHEMA == "mindie-op-abi-registry/3"
+    assert registry.REGISTRY_SCHEMA == "mindie-op-abi-registry/3"
+    assert len(doc["operators"]) == 53
+    assert len(doc["builders"]) == 127
+
+    # Zero second operator catalog JSON files anywhere in mindie_profiler/
+    catalog_like_files: list[Path] = []
+    for json_path in sorted(PKG_ROOT.rglob("*.json")):
+        payload = json.loads(json_path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            continue
+        schema = str(payload.get("schema") or "")
+        is_op_catalog = (
+            "op-api-catalog" in schema
+            or "op-abi-registry" in schema
+            or (isinstance(payload.get("operators"), dict) and "c_abi_slots" in json_path.read_text(encoding="utf-8"))
+        )
+        if is_op_catalog:
+            catalog_like_files.append(json_path)
+    assert catalog_like_files == [REGISTRY_FILE]
+
+
+def test_100_percent_canonical_builders_and_specs_parity():
+    doc = registry.load_catalog()
+    reg_builders = doc["builders"]
+
+    # 100% of CANONICAL_BUILDERS present and flagged canonical
+    missing_canonical = sorted(set(bench_operators.CANONICAL_BUILDERS) - set(reg_builders))
+    assert missing_canonical == []
+    reg_canonical = {name for name, item in reg_builders.items() if item.get("canonical")}
+    assert reg_canonical == set(bench_operators.CANONICAL_BUILDERS)
+    assert len(reg_canonical) == 106
+    assert set(registry.builder_names(canonical_only=True)) == set(bench_operators.CANONICAL_BUILDERS)
+
+    # 100% of BUILDER_SPECS present with exact metadata parity
+    assert set(reg_builders) == set(bench_operators.BUILDER_SPECS)
+    assert set(registry.builder_names()) == set(bench_operators.BUILDER_SPECS)
+    for name, spec in bench_operators.BUILDER_SPECS.items():
+        reg_item = reg_builders[name]
+        spec_dict = spec.to_catalog_entry()
+        for key in (
+            "builder_id",
+            "backend_kind",
+            "upstream_abi",
+            "candidates",
+            "extra_modules",
+            "supported_archs",
+            "supported_dtypes",
+            "supports_cold_ring",
+            "supports_aclgraph",
+        ):
+            assert reg_item[key] == spec_dict[key], (name, key)
+        assert reg_item["surface"] in registry.SURFACES
+        assert reg_item["abi_id"] == f"builder.{name}"
+
+
+def test_inspect_op_abi_paging_bounds_and_zero_mcp(capsys):
+    # Zero MCP surface in op_api_registry and op_api_paging
+    for mod in (registry, op_api_paging):
+        for forbidden in ("MCP_TOOL_SPECS", "call_mcp_tool", "MCP_TOKEN_LIMIT"):
+            assert not hasattr(mod, forbidden), (mod.__name__, forbidden)
+
+    # CLI --list --page 1 & deterministic repeatability
+    assert profiler_main(["inspect-op-abi", "--list", "--page", "1"]) == 0
+    raw_p1 = capsys.readouterr().out
+    page1 = json.loads(raw_p1)
+    assert page1["schema"] == "mindie-op-abi-registry/3"
+    assert page1["page"] == 1
+    assert page1["total"] == 180
+    assert page1["next_page"] == 2
+    assert page1["receipt"]["within_budget"] is True
+    assert estimate_tokens(page1) <= 250
+    assert _approx_wire_tokens(raw_p1) <= 250
+
+    assert profiler_main(["inspect-op-abi", "--list", "--page", "1"]) == 0
+    assert capsys.readouterr().out == raw_p1
+
+    # CLI --family filtering stays <=250 tok across all pages
+    assert profiler_main(["inspect-op-abi", "--list", "--family", "attention", "--page", "1"]) == 0
+    raw_fam = capsys.readouterr().out
+    fam_page = json.loads(raw_fam)
+    assert fam_page["family"] == "attention"
+    assert fam_page["total"] == 41  # 20 C-ABI attention ops + 21 attention builders
+    assert all(item["family"] == "attention" for item in fam_page["items"])
+    assert estimate_tokens(fam_page) <= 250
+    assert _approx_wire_tokens(raw_fam) <= 250
+
+    # CLI --span A:B byte-offset pagination stays <=250 tok and traverses all 180 entries
+    assert profiler_main(["inspect-op-abi", "--span", "0:800"]) == 0
+    raw_span = capsys.readouterr().out
+    span_obj = json.loads(raw_span)
+    assert span_obj["schema"] == "mindie-op-abi-registry/3"
+    assert span_obj["span"][0] == 0
+    assert span_obj["span"][1] > 0
+    assert span_obj["next_offset"] == span_obj["span"][1]
+    assert span_obj["receipt"]["within_budget"] is True
+    assert estimate_tokens(span_obj) <= 250
+    assert _approx_wire_tokens(raw_span) <= 250
+
+    # Full deterministic span walk covers all 180 unique entries
+    offset = 0
+    seen_pairs: list[tuple[str, str]] = []
+    while True:
+        chunk = registry.inspect_op_abi_span(f"{offset}:{offset + 800}")
+        assert estimate_tokens(chunk) <= 250
+        assert chunk["receipt"]["within_budget"] is True
+        seen_pairs.extend((item["kind"], item["op"]) for item in chunk["items"])
+        if chunk["next_offset"] is None:
+            break
+        assert chunk["next_offset"] > offset
+        offset = chunk["next_offset"]
+    assert len(seen_pairs) == 180
+    assert len(set(seen_pairs)) == 180
+
+    # Single-entry --page 0 and exact entry --span also stay <=250 tok
+    assert profiler_main(["inspect-op-abi", "aclnnPagedAttention", "--page", "0"]) == 0
+    raw_entry_p0 = capsys.readouterr().out
+    entry_p0 = json.loads(raw_entry_p0)
+    assert entry_p0["page"] == 0
+    assert entry_p0["receipt"]["within_budget"] is True
+    assert estimate_tokens(entry_p0) <= 250
+
+    exact_span = entry_p0["artifact"]["span"]
+    assert profiler_main(["inspect-op-abi", "--span", f"{exact_span[0]}:{exact_span[1]}", "--page", "0"]) == 0
+    assert json.loads(capsys.readouterr().out) == entry_p0
+
+    # Invalid span / page fail closed with exit code 2
+    assert profiler_main(["inspect-op-abi", "--span", "bad-span"]) == 2
+    capsys.readouterr()
+    assert profiler_main(["inspect-op-abi", "--list", "--page", "0"]) == 2
+    capsys.readouterr()
+
+
+def test_bench_abi_export_builders_contract_and_abi_id_repro_lookup(capsys):
+    assert bench_abi.main(["--export-builders"]) == 0
+    raw = capsys.readouterr().out
+    exported = json.loads(raw)
+
+    assert exported["schema"] == "mindie-bench-builders/1"
+    assert exported["registry_schema"] == "mindie-op-abi-registry/3"
+    assert exported["builder_count"] == 127
+    assert exported["canonical_builder_count"] == 106
+    assert isinstance(exported["builders"], list)
+    assert len(exported["builders"]) == 127
+    assert isinstance(exported["builders_by_id"], dict)
+    assert len(exported["builders_by_id"]) == 127
+
+    compact_bytes = len(json.dumps(exported, separators=(",", ":")).encode("utf-8"))
+    assert compact_bytes < 256 * 1024
+
+    for item in exported["builders"]:
+        assert isinstance(item["op_name"], str) and item["op_name"].strip()
+        assert isinstance(item["abi_id"], str) and item["abi_id"].strip()
+        assert item["surface"] in registry.SURFACES
+        assert isinstance(item["supports_cold_ring"], bool)
+        assert exported["builders_by_id"][item["builder_id"]] == item
+
+    # Repro recipe lookup works by abi_id for C-ABI operators AND builders (including alias-colliding IDs)
+    paged_entry = registry.catalog_entry("aclnnPagedAttention")
+    assert paged_entry is not None
+    paged_abi = paged_entry["abi_id"]
+    resolved_op = registry.resolve_repro_recipe(paged_abi)
+    assert resolved_op is not None
+    assert resolved_op["kind"] == "operator"
+    assert resolved_op["name"] == "aclnnPagedAttention"
+    assert resolved_op["abi_id"] == paged_abi
+    assert resolved_op["repro_recipe"]["status"] == "ready"
+
+    resolved_builder = registry.resolve_repro_recipe("builder.grouped_matmul")
+    assert resolved_builder is not None
+    assert resolved_builder["kind"] == "builder"
+    assert resolved_builder["builder_id"] == "grouped_matmul"
+    assert resolved_builder["catalog_operator"] == "aclnnGroupedMatmulV4"
+    assert resolved_builder["catalog_repro_recipe"]["status"] == "ready"
+    assert resolved_builder["supports_cold_ring"] is True
+
+    # Alias-colliding builder abi_id resolves directly to the builder card without alias hijacking
+    matmul_builder_card = registry.inspect_op_abi("builder.matmul")
+    assert matmul_builder_card["card"]["builder_id"] == "matmul"
+    assert matmul_builder_card["card"]["abi_id"] == "builder.matmul"
+    assert matmul_builder_card["card"]["catalog_operator"] == "aclnnMatmul"
+
+    # Unknown / prefix-only selectors still fail closed
+    assert registry.lookup_by_abi_id("builder.does_not_exist") is None
+    assert registry.resolve_repro_recipe("aclnnMatmulBogusV999") is None
+
+
+def test_advisor_preconditions_and_dev_zero_ctx_isolation():
+    doc = cli_advisor.doctor_report()
+    assert doc["status"] == "ok"
+    cat = doc["op_api_catalog"]
+    assert cat["present"] is True
+    assert cat["schema"] == "mindie-op-abi-registry/3"
+    assert cat["operator_count"] == 53
+    assert cat["builder_count"] == 127
+    assert cat["canonical_builder_count"] == 106
+
+    declared = declared_precondition_kinds()
+    assert declared
+    assert declared <= SUPPORTED_PRECONDITION_KINDS
+
+    probe = (
+        f"import json, sys; sys.path.insert(0, {str(REPO_ROOT)!r})\n"
+        "from mindie_profiler import op_api_registry, op_api_paging, cli_advisor, repro_preconditions\n"
+        "from mindie_profiler.bench import operators\n"
+        "exp = operators.export_builder_catalog()\n"
+        "pg = op_api_registry.inspect_op_abi_list(page=1)\n"
+        "assert exp['registry_schema'] == 'mindie-op-abi-registry/3'\n"
+        "assert pg['receipt']['within_budget'] is True\n"
+        "leaked = sorted(m for m in ('torch', 'torch_npu', 'mindie_sim') if m in sys.modules)\n"
+        "print(json.dumps({'leaked': leaked}))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", probe],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    assert json.loads(proc.stdout)["leaked"] == []
