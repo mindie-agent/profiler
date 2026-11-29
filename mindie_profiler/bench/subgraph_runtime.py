@@ -111,6 +111,14 @@ def _case_group_sizes(cases: Sequence[Mapping[str, Any]], world_size: int) -> se
                 sizes.add((str(name), int(size)))
     return sizes
 
+def _explicit_case_group_name(case: Mapping[str, Any]) -> str:
+    return str(case.get("group") or case.get("case_id") or "group")
+
+
+def _explicit_node_group_name(node: Mapping[str, Any]) -> str:
+    return str(node.get("group") or node.get("route") or node.get("node_id") or "group")
+
+
 def _explicit_group_specs(cases: Sequence[Mapping[str, Any]]) -> list[tuple[str, tuple[int, ...], bool]]:
     specs: set[tuple[str, tuple[int, ...], bool]] = set()
     for case in cases:
@@ -118,14 +126,13 @@ def _explicit_group_specs(cases: Sequence[Mapping[str, Any]]) -> list[tuple[str,
             continue
         case_ranks = _rank_sequence(case.get("group_ranks")) or _rank_sequence(case.get("participants"))
         if case_ranks:
-            specs.add((str(case.get("group") or case.get("case_id") or "group"), case_ranks, False))
+            specs.add((_explicit_case_group_name(case), case_ranks, False))
         for node in case.get("nodes") or ():
             if not isinstance(node, Mapping):
                 continue
             ranks = _rank_sequence(node.get("group_ranks")) or _rank_sequence(node.get("participants"))
             if ranks:
-                name = str(node.get("group") or node.get("route") or node.get("node_id") or "group")
-                specs.add((name, ranks, not bool(case_ranks)))
+                specs.add((_explicit_node_group_name(node), ranks, not bool(case_ranks)))
     return sorted(specs)
 
 def _cosets_for_ranks(ranks: tuple[int, ...], world_size: int, *, spmd: bool) -> list[list[int]]:
@@ -289,22 +296,24 @@ class TorchJointRuntime:
         )
         captured_or_graph = None
         try:
-            self.synchronize()
-        except TimeoutError:
-            raise
-        except Exception:
-            pass
-        gc.collect() if full_gc else gc.collect(0)
-        reset_graph = getattr(graph_obj, "reset", None) if graph_obj is not None else None
-        if callable(reset_graph):
             try:
-                reset_graph()
+                self.synchronize()
             except TimeoutError:
                 raise
             except Exception:
                 pass
-        graph_obj = None
-        _empty_device_cache(self.torch, reclaim_virt_addr=reclaim_virt_addr)
+        finally:
+            gc.collect() if full_gc else gc.collect(0)
+            reset_graph = getattr(graph_obj, "reset", None) if graph_obj is not None else None
+            if callable(reset_graph):
+                try:
+                    reset_graph()
+                except TimeoutError:
+                    raise
+                except Exception:
+                    pass
+            graph_obj = None
+            _empty_device_cache(self.torch, reclaim_virt_addr=reclaim_virt_addr)
 
     def capture(
         self,
@@ -327,6 +336,7 @@ class TorchJointRuntime:
             pool = self._ensure_graph_pool()
             captured_ok = False
             should_retry = False
+            outputs: Any = None
             try:
                 with _enter_graph_ctx(graph_ctx, graph, pool):
                     outputs = call()
@@ -345,6 +355,10 @@ class TorchJointRuntime:
                 should_retry = attempt + 1 < attempts and is_oom
             finally:
                 if not captured_ok:
+                    # Drop local `outputs` before clearing executor refs and
+                    # resetting the graph, so tensors returned by `call()` prior
+                    # to an `__exit__` (capture_end) error never stay live.
+                    outputs = None
                     # Clear the cached graph pool FIRST (even before cleanup that may
                     # itself raise, e.g. TimeoutError, or on KeyboardInterrupt/SystemExit)
                     # so a wedged mempool is never reused by subsequent aclgraph captures.
@@ -764,16 +778,21 @@ def _case_group(case: Mapping[str, Any], runtime: Any, executor: Any) -> Any:
         return None
     ranks = _case_participating_ranks(case)
     name = str(case.get("group") or case.get("tier") or case.get("route") or "")
-    if ranks and len(ranks) > 1:
-        sig = ",".join(str(r) for r in ranks)
-        for prefix in (name, "group"):
+    explicit_case_name = _explicit_case_group_name(case)
+    sig = ",".join(str(r) for r in ranks) if ranks and len(ranks) > 1 else ""
+    if sig:
+        for prefix in (name, explicit_case_name, "group"):
             if prefix and f"{prefix}@{sig}" in groups:
                 return groups[f"{prefix}@{sig}"]
-        for node in case.get("nodes") or ():
-            if isinstance(node, Mapping):
-                n_name = str(node.get("group") or node.get("route") or "")
-                if n_name and f"{n_name}@{sig}" in groups:
-                    return groups[f"{n_name}@{sig}"]
+    for node in case.get("nodes") or ():
+        if not isinstance(node, Mapping):
+            continue
+        node_ranks = _rank_sequence(node.get("group_ranks")) or _rank_sequence(node.get("participants"))
+        node_sig = ",".join(str(r) for r in node_ranks) if len(node_ranks) > 1 else sig
+        if node_sig:
+            n_name = _explicit_node_group_name(node)
+            if n_name and f"{n_name}@{node_sig}" in groups:
+                return groups[f"{n_name}@{node_sig}"]
     return groups.get(name) if name else None
 
 
@@ -880,42 +899,44 @@ def _capture_and_time_graph(
         graph_obj = captured[0] if isinstance(captured, tuple) and captured else None
         captured = None
         sync = getattr(runtime, "synchronize", None)
-        if callable(sync):
-            try:
-                sync()
-            except TimeoutError:
-                raise
-            except Exception:
-                pass
-        _clear_timed_outputs()
-        if preserve_post_outputs and post_restore:
-            exec_outputs = getattr(executor, "outputs", None)
-            if isinstance(exec_outputs, dict):
-                exec_outputs.update(post_restore)
-        post_restore.clear()
-        if graph_obj is not None:
-            exc_tb = sys.exc_info()[2]
-            if exc_tb is not None and exc_tb.tb_next is not None:
-                traceback.clear_frames(exc_tb.tb_next)
-            captures_so_far = int(getattr(runtime, "_graph_captures", 0) or 0)
-            need_full_gc = (
-                exc_tb is not None
-                or (captures_so_far > 0 and captures_so_far % _GRAPH_GC_INTERVAL == 0)
-            )
-            exc_tb = None
-            gc.collect() if need_full_gc else gc.collect(0)
-            reset_graph = getattr(graph_obj, "reset", None)
-            if callable(reset_graph):
+        try:
+            if callable(sync):
                 try:
-                    reset_graph()
+                    sync()
                 except TimeoutError:
                     raise
                 except Exception:
                     pass
-            graph_obj = None
-            ctx_map = getattr(executor, "context", None)
-            torch_npu = ctx_map.get("torch_npu") if isinstance(ctx_map, Mapping) else None
-            _empty_device_cache(getattr(executor, "torch", None), torch_npu, reclaim_virt_addr=True)
+        finally:
+            _clear_timed_outputs()
+            if preserve_post_outputs and post_restore:
+                exec_outputs = getattr(executor, "outputs", None)
+                if isinstance(exec_outputs, dict):
+                    exec_outputs.update(post_restore)
+            post_restore.clear()
+            if graph_obj is not None:
+                exc_tb = sys.exc_info()[2]
+                if exc_tb is not None and exc_tb.tb_next is not None:
+                    traceback.clear_frames(exc_tb.tb_next)
+                captures_so_far = int(getattr(runtime, "_graph_captures", 0) or 0)
+                need_full_gc = (
+                    exc_tb is not None
+                    or (captures_so_far > 0 and captures_so_far % _GRAPH_GC_INTERVAL == 0)
+                )
+                exc_tb = None
+                gc.collect() if need_full_gc else gc.collect(0)
+                reset_graph = getattr(graph_obj, "reset", None)
+                if callable(reset_graph):
+                    try:
+                        reset_graph()
+                    except TimeoutError:
+                        raise
+                    except Exception:
+                        pass
+                graph_obj = None
+                ctx_map = getattr(executor, "context", None)
+                torch_npu = ctx_map.get("torch_npu") if isinstance(ctx_map, Mapping) else None
+                _empty_device_cache(getattr(executor, "torch", None), torch_npu, reclaim_virt_addr=True)
     ok = bool(was_captured and agree and (not isinstance(graph, Mapping) or graph.get("qualified", True)))
     return graph, {**dict(receipt), "policy": DECODE_GRAPH_POLICY}, agree, ok
 

@@ -1329,3 +1329,144 @@ def test_rc7_npugraph_capture_clears_pool_on_sigint_and_cleanup_timeout() -> Non
     assert torch_t.npu.pools_passed == [(0, 1), (0, 2)]
     rt_t.release_graph(cap_after[0], reclaim_virt_addr=True, full_gc=True)
 
+
+def test_rc1_r2_subset_group_lookup_and_deadline_consensus(tmp_path: Any) -> None:
+    """RC-1 (R2): unified subset group key, zero WORLD gather on strict subset, and deadline consensus."""
+    import threading
+    from unittest.mock import Mock, patch
+    from mindie_profiler.bench.campaign_store import seal_payload
+    from tests.test_bench_campaign_spine import FakeBackend, _CampaignProtocol, _make_v2_case, _make_v2_plan
+
+    raw = _make_v2_case(
+        acq="all", kind="collective", builder="all_reduce",
+        shape={"bytes": 4096, "group_size": 2}, abi_backend="hccl_mc2",
+        upstream_abi="hcclAllReduce", ordered_rank_placement=[0, 1],
+    )
+    case = campaign_runner.normalize_plan(_make_v2_plan([raw]))["cases"][0]
+    rt = subgraph_runtime.TorchJointRuntime(None, rank=0, world_size=4, cases=[case])
+    rt.dist = Mock()
+    rt._create_groups()
+    grp = subgraph_runtime._case_group(case, rt, None)
+    assert grp is not None and grp is rt.groups["n0@0,1"]
+    campaign_runner._collective_cache_hit_consensus(
+        False, runtime=rt, world_size=4, group=grp, group_size=2
+    )
+    rt.dist.all_gather_object.assert_called_once_with([False, False], False, group=grp)
+
+    # Strict subset with group=None must NEVER fall back to 4-rank WORLD gather.
+    rt_none = subgraph_runtime.TorchJointRuntime(None, rank=0, world_size=4, cases=[case])
+    rt_none.dist = Mock()
+    assert campaign_runner._collective_cache_hit_consensus(
+        True, runtime=rt_none, world_size=4, group=None, group_size=2
+    ) is False
+    assert rt_none.dist.all_gather_object.call_count == 0
+
+    # Skewed-clock deadline without reducer: never skip locally on rank 1 while rank 0 measures.
+    plan = seal_payload(dict(_make_v2_plan([raw]), world_size=2, budget_s=1), "plan_sha256")
+    bk = FakeBackend()
+    counts: list[int] = []
+    for rk, now in enumerate((0.9, 1.1)):
+        with (
+            patch.object(campaign_runner, "CampaignStore") as st,
+            patch.object(campaign_runner.time, "monotonic", side_effect=[0.0, now]),
+            patch.object(campaign_runner, "_execute_measured_case", return_value=({}, [], "cases")) as m,
+            patch.object(campaign_runner, "_merge_world_case_records", side_effect=StopIteration),
+        ):
+            st.return_value.ensure_bucket.return_value = {"env_fingerprint_id": "audit"}
+            try:
+                campaign_runner.run_campaign(
+                    plan, campaign_dir=tmp_path / "dl", env_fingerprint={}, rank=rk, world_size=2,
+                    force_remeasure=True, protocol=_CampaignProtocol(),
+                    executor=subgraph_runtime.OperatorExecutor(bk.torch, bk.context()),
+                )
+            except StopIteration:
+                pass
+            counts.append(m.call_count)
+    assert counts == [1, 1]
+
+    # Skewed-clock deadline WITH 2-rank consensus: both ranks agree to skip together (0 == 0).
+    lock = threading.Lock()
+    cond = threading.Condition(lock)
+    vals: dict[int, Any] = {}
+    epoch = [0]
+    last: list[Any] = [[]]
+
+    def _gather(out: list[Any], obj: Any, group: Any = None) -> None:
+        del group
+        rk = int(threading.current_thread().name.split("-")[1])
+        with cond:
+            my_ep = epoch[0]
+            vals[rk] = obj
+            if len(vals) == 2:
+                last[0] = [vals[0], vals[1]]
+                vals.clear()
+                epoch[0] += 1
+                cond.notify_all()
+            else:
+                while epoch[0] == my_ep:
+                    cond.wait(timeout=5.0)
+            out[:] = list(last[0])
+
+    dist_2 = types.SimpleNamespace(all_gather_object=_gather)
+    clocks = {0: iter([0.0, 0.9]), 1: iter([0.0, 1.1])}
+    agreed_measure: dict[int, int] = {}
+    errs: list[BaseException] = []
+
+    def _per_thread_monotonic() -> float:
+        return next(clocks[int(threading.current_thread().name.split("-")[1])])
+
+    with (
+        patch.object(campaign_runner, "CampaignStore") as st,
+        patch.object(campaign_runner.time, "monotonic", side_effect=_per_thread_monotonic),
+        patch.object(campaign_runner, "_execute_measured_case", return_value=({}, [], "cases")) as m_shared,
+        patch.object(campaign_runner, "_merge_world_case_records", side_effect=StopIteration),
+    ):
+        st.return_value.ensure_bucket.return_value = {"env_fingerprint_id": "audit"}
+
+        def _worker(rk: int) -> None:
+            try:
+                rt_w = types.SimpleNamespace(dist=dist_2, groups={"n0@0,1": object()}, rank=rk, world_size=2, initialized=True)
+                try:
+                    campaign_runner.run_campaign(
+                        plan, campaign_dir=tmp_path / "dl2", env_fingerprint={}, rank=rk, world_size=2,
+                        force_remeasure=True, protocol=_CampaignProtocol(), runtime=rt_w,
+                        executor=subgraph_runtime.OperatorExecutor(bk.torch, bk.context()),
+                    )
+                except StopIteration:
+                    pass
+                agreed_measure[rk] = m_shared.call_count
+            except BaseException as exc:  # pragma: no cover
+                errs.append(exc)
+
+        ts = [threading.Thread(target=_worker, args=(r,), name=f"r-{r}") for r in (0, 1)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(timeout=5.0)
+    assert not errs and agreed_measure == {0: 0, 1: 0} and m_shared.call_count == 0
+
+
+def test_rc7_r2_release_graph_sync_timeout_and_exit_failure_drop_outputs() -> None:
+    """RC-7 (R2): sync TimeoutError still calls graph.reset(); __exit__ failure drops outputs first."""
+    from unittest.mock import Mock, patch
+
+    t_sync = _PoolTrackingTorch()
+    rt_sync = subgraph_runtime.TorchJointRuntime(t_sync)
+    with patch.object(t_sync.npu, "synchronize", side_effect=TimeoutError("sync")):
+        with pytest.raises(TimeoutError, match="sync"):
+            rt_sync.capture(Mock(side_effect=KeyboardInterrupt), "a")
+    assert rt_sync._graph_pool is None
+    assert t_sync.npu.graphs_reset == 1
+    assert t_sync.npu.empty_cache_calls >= 1
+    assert t_sync.npu.live_allocations_at_reset_violations == 0
+
+    t_exit = _PoolTrackingTorch()
+    rt_exit = subgraph_runtime.TorchJointRuntime(t_exit)
+    with patch.object(_PoolTrackingGraphCtx, "__exit__", side_effect=RuntimeError("capture_end")):
+        cap, rcpt = rt_exit.capture(lambda: t_exit.npu.track_output((4, 8)), "b")
+    assert cap is None and rcpt["status"] == "capture_failed"
+    assert rt_exit._graph_pool is None
+    assert t_exit.npu.graphs_reset == 1
+    assert t_exit.npu.live_allocations_at_reset_violations == 0
+
+

@@ -607,12 +607,14 @@ def resolve_lease_overlay(
             nnodes=eff_nnodes,
             node_rank=eff_node_rank,
         )
+        ids_a: tuple[int, ...] | None = None
+        if eff_phy_ids is not None:
+            ids_a = parse_phy_id_list(
+                eff_phy_ids, field_name="--allowed-phy-ids", allow_ranges=True
+            )
         if eff_devices is not None:
             ids_b = parse_phy_id_list(eff_devices, field_name="--devices", allow_ranges=True)
-            if eff_phy_ids is not None:
-                ids_a = parse_phy_id_list(
-                    eff_phy_ids, field_name="--allowed-phy-ids", allow_ranges=True
-                )
+            if ids_a is not None:
                 if ids_a != ids_b:
                     raise LeaseReceiptError(
                         f"lease_receipt_conflict: --allowed-phy-ids={list(ids_a)} conflicts with --devices={list(ids_b)}"
@@ -680,6 +682,40 @@ def scoped_lease_env(overlay: Mapping[str, Any] | None) -> Iterator[dict[str, st
                 os.environ[key] = prior
 
 
+def build_standalone_override_env(
+    args: argparse.Namespace | Mapping[str, Any],
+) -> dict[str, str]:
+    """Build explicit env overrides from standalone CLI device/lease/Gang flags."""
+    extra: dict[str, str] = {}
+    phy_raw = effective_allowed_phy_ids(args)
+    if phy_raw is not None:
+        phy_str = ",".join(
+            str(x)
+            for x in parse_phy_id_list(
+                phy_raw, field_name="--allowed-phy-ids", allow_ranges=True
+            )
+        )
+        extra["ASCEND_RT_VISIBLE_DEVICES"] = phy_str
+        extra["MINDIE_ALLOWED_PHY_IDS"] = phy_str
+        extra["MINDIE_BENCH_ALLOWED_PHY_IDS"] = phy_str
+    fence_token = _arg_value(args, "fence_token", None)
+    if fence_token is not None:
+        extra["MINDIE_FENCE_TOKEN"] = str(fence_token)
+    master_addr = _arg_value(args, "master_addr", None)
+    if isinstance(master_addr, str) and master_addr.strip():
+        extra["MASTER_ADDR"] = master_addr.strip()
+    master_port = _arg_value(args, "master_port", None)
+    if master_port is not None:
+        extra["MASTER_PORT"] = str(master_port)
+    nnodes = _arg_value(args, "nnodes", None)
+    if nnodes is not None:
+        extra["NNODES"] = str(nnodes)
+    node_rank = _arg_value(args, "node_rank", None)
+    if node_rank is not None:
+        extra["NODE_RANK"] = str(node_rank)
+    return extra
+
+
 def effective_allowed_phy_ids(
     args: argparse.Namespace | Mapping[str, Any],
     overlay: Mapping[str, Any] | None = None,
@@ -722,6 +758,7 @@ __all__ = [
     "LeaseReceiptError",
     "add_lease_arguments",
     "apply_lease_env",
+    "build_standalone_override_env",
     "effective_allowed_phy_ids",
     "lease_receipt_metadata",
     "load_lease_file",

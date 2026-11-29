@@ -898,3 +898,197 @@ def test_rc2_failed_trial_without_remove_cleans_worktrees_and_atexit_trap(
     # Second invocation is a safe no-op.
     cb()
     assert len(_registered_worktrees(repo)) == 1
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process-group grandchild teardown test")
+def test_rc2_r2_sigterm_and_timeout_kill_pipe_holding_grandchild_without_hang(
+    tmp_path: Path,
+) -> None:
+    """RC-2(a) R2: pipe-holding grandchild is killed immediately on SIGTERM and timeout."""
+    import shlex
+
+    gc_pid_file = tmp_path / "grandchild.pid"
+    grandchild_script = tmp_path / "grandchild.py"
+    grandchild_script.write_text(
+        "import os, pathlib, sys, time\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "time.sleep(10)\n",
+        encoding="utf-8",
+    )
+    parent_script = tmp_path / "parent_sigterm.py"
+    parent_script.write_text(
+        "import os, pathlib, signal, subprocess, sys, time\n"
+        "pid_file = pathlib.Path(sys.argv[2])\n"
+        "subprocess.Popen([sys.executable, '-B', sys.argv[1], str(pid_file)])\n"
+        "deadline = time.monotonic() + 5.0\n"
+        "while not pid_file.exists() and time.monotonic() < deadline:\n"
+        "    time.sleep(0.01)\n"
+        "os.kill(os.getppid(), signal.SIGTERM)\n"
+        "time.sleep(10)\n",
+        encoding="utf-8",
+    )
+    old = po._install_cleanup_signal_traps({"cleaning": False, "signal": None})
+    t0 = time.monotonic()
+    try:
+        with pytest.raises(po._OverlayInterrupted):
+            po.subprocess_trial_runner(
+                shlex.join([sys.executable, "-B", str(parent_script), str(grandchild_script), str(gc_pid_file)])
+            )(
+                arm="base", tree=str(tmp_path), pythonpath=str(tmp_path),
+                env={}, trial=1, sequence=0,
+            )
+        blocked_s = time.monotonic() - t0
+    finally:
+        po._restore_signal_handlers(old)
+    assert blocked_s < 0.5
+    gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
+    dead = False
+    for _ in range(20):
+        try:
+            os.kill(gc_pid, 0)
+        except ProcessLookupError:
+            dead = True
+            break
+        time.sleep(0.02)
+    assert dead
+
+    # Timeout path also kills pipe-holding grandchild promptly without hanging communicate().
+    gc_to_pid_file = tmp_path / "grandchild_timeout.pid"
+    parent_to_script = tmp_path / "parent_timeout.py"
+    parent_to_script.write_text(
+        "import pathlib, subprocess, sys, time\n"
+        "pid_file = pathlib.Path(sys.argv[2])\n"
+        "subprocess.Popen([sys.executable, '-B', sys.argv[1], str(pid_file)])\n"
+        "time.sleep(10)\n",
+        encoding="utf-8",
+    )
+    t1 = time.monotonic()
+    with pytest.raises(TimeoutError):
+        po.subprocess_trial_runner(
+            [sys.executable, "-B", str(parent_to_script), str(grandchild_script), str(gc_to_pid_file)],
+            timeout_s=0.35,
+        )(
+            arm="base", tree=str(tmp_path), pythonpath=str(tmp_path),
+            env={}, trial=1, sequence=0,
+        )
+    assert time.monotonic() - t1 < 1.5
+    if gc_to_pid_file.exists():
+        gc_to_pid = int(gc_to_pid_file.read_text(encoding="utf-8").strip())
+        with pytest.raises(ProcessLookupError):
+            os.kill(gc_to_pid, 0)
+
+
+def test_rc2_r2_custom_overlay_root_atexit_retry_and_mixed_clock_exclusion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RC-2(b/c) R2: custom overlay root cleanup, atexit retry on transient OSError, mixed-clock exclusion."""
+    import atexit
+    from unittest.mock import patch
+
+    # 1. Custom non-/tmp overlay root planned by plan_overlay is removable by remove_overlay;
+    #    forbidden system/home roots are rejected BEFORE os.mkdir.
+    custom_root = os.path.join(os.path.abspath(os.sep), "virtual-scratch", "custom-overlay")
+    orig_isdir = os.path.isdir
+    with (
+        patch.object(po.os, "mkdir") as mk,
+        patch.object(po.os.path, "isdir", side_effect=lambda p: True if os.path.abspath(p) == os.path.dirname(custom_root) else orig_isdir(p)),
+        patch.object(po, "_git", return_value=b""),
+        patch.object(po, "_resolved_commit", side_effect=["a" * 40, "b" * 40, "a" * 40]),
+    ):
+        owned = po.plan_overlay(".", "base", "pr", overlay_id="t", overlay_root=custom_root)
+        assert mk.call_count == 1
+        res = po.remove_overlay(owned)
+        assert res["root_removed"] is True
+
+    with (
+        patch.object(po.os, "mkdir") as mk_bad,
+        patch.object(po, "_git", return_value=b""),
+        patch.object(po, "_resolved_commit", side_effect=["a" * 40, "b" * 40, "a" * 40]),
+    ):
+        with pytest.raises(ValueError, match="forbidden"):
+            po.plan_overlay(".", "base", "pr", overlay_id="badhome", overlay_root=str(Path.home() / "ovl"))
+        assert mk_bad.call_count == 0
+
+    # 2. _make_atexit_cleanup retries after transient PermissionError and only marks done on success.
+    with patch.object(po, "remove_overlay", side_effect=[PermissionError("busy"), {}]) as rm:
+        st = {"plan": owned, "done": False}
+        cb = po._make_atexit_cleanup(st)
+        cb()
+        assert rm.call_count == 1 and st["done"] is False
+        cb()
+        assert rm.call_count == 2 and st["done"] is True
+        cb()
+        assert rm.call_count == 2
+
+    # 3. main() keeps atexit cleanup registered if remove_overlay fails in finally during an error.
+    repo, base = _make_repo(tmp_path)
+    root_retry = tmp_path / "mindie_pr_overlay_retry"
+    registered: list[Any] = []
+    unregistered: list[Any] = []
+    orig_reg, orig_unreg = atexit.register, atexit.unregister
+    monkeypatch.setattr(atexit, "register", lambda fn, *a, **k: (registered.append(fn), orig_reg(fn, *a, **k))[1])
+    monkeypatch.setattr(atexit, "unregister", lambda fn: (unregistered.append(fn), orig_unreg(fn))[1])
+    orig_remove = po.remove_overlay
+    rm_attempts = [0]
+
+    def flaky_remove(plan_arg: Any) -> dict[str, Any]:
+        rm_attempts[0] += 1
+        if rm_attempts[0] == 1:
+            raise PermissionError("transient lock")
+        return orig_remove(plan_arg)
+
+    monkeypatch.setattr(po, "remove_overlay", flaky_remove)
+    try:
+        rc = po.main([
+            "--repo", str(repo), "--base", base, "--candidate", "HEAD",
+            "--overlay-id", "retry-cb", "--overlay-root", str(root_retry),
+            "--trial-cmd", f'"{Path(sys.executable).as_posix()}" -c "raise SystemExit(1)"',
+            "--trials", "1",
+        ])
+        # PermissionError propagates because in_flight is False when trials returned failed normally;
+        # either way atexit cleanup MUST still be registered to retry!
+        assert rc == 1
+    except PermissionError:
+        pass
+    assert len(registered) == 1 and registered[0] not in unregistered
+    registered[0]()
+    orig_unreg(registered[0])
+    assert not root_retry.exists()
+
+    # 4. Mixed-clock pairs (device_receipt vs wall) are excluded from pair_differences & run_paired_trials.
+    diff = po.pair_differences([
+        {"trial": 1, "arm": "base", "duration_ms": 1.0, "clock_source": "device_receipt"},
+        {"trial": 1, "arm": "pr", "duration_ms": 57.6, "clock_source": "wall"},
+        {"trial": 2, "arm": "base", "duration_ms": 1.0, "clock_source": "device_receipt"},
+        {"trial": 2, "arm": "pr", "duration_ms": 0.9, "clock_source": "device_receipt"},
+    ])
+    assert diff["eligible_pairs"] == 1
+    assert diff["excluded_pairs"] == 1
+    assert diff["excluded_clock_mismatch_count"] == 1
+    assert diff["excluded_output_mismatch_count"] == 0
+    assert diff["pairs"][0]["status"] == "excluded_clock_mismatch"
+    assert diff["paired_median_delta_ms"] == pytest.approx(-0.1)
+
+    plan_mixed = _fake_plan(tmp_path)
+    script = tmp_path / "mixed_clock_arm.py"
+    script.write_text(
+        "import json, os\n"
+        "if os.path.basename(os.getcwd()) == 'base':\n"
+        "    print(json.dumps({'duration_ms': 1.0, 'outputs_ok': True}))\n"
+        "else:\n"
+        "    print('plain log without json receipt')\n",
+        encoding="utf-8",
+    )
+    res_mixed = po.run_paired_trials(
+        plan_mixed,
+        po.subprocess_trial_runner([sys.executable, "-B", str(script)], timeout_s=30.0),
+        trials=1,
+    )
+    assert res_mixed["status"] == "failed"
+    assert res_mixed["differences"]["eligible_pairs"] == 0
+    assert res_mixed["differences"]["excluded_clock_mismatch_count"] == 1
+    assert {r["arm"]: r["clock_source"] for r in res_mixed["records"]} == {
+        "base": "device_receipt",
+        "pr": "wall",
+    }
+

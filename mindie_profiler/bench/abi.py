@@ -36,6 +36,7 @@ from ..lease_receipt import (
     LEASE_USAGE_EXIT_CODE,
     LeaseReceiptError,
     add_lease_arguments,
+    build_standalone_override_env,
     effective_allowed_phy_ids,
     lease_receipt_metadata,
     resolve_lease_overlay,
@@ -130,14 +131,15 @@ def resolve_local_rank(environ: Mapping[str, str] | None = None) -> int:
     return ordinal
 
 
-def parse_device_mask(raw: Any) -> tuple[int, ...]:
-    """Parse ``ASCEND_RT_VISIBLE_DEVICES``-style comma/range ordinals."""
+def _parse_ordered_device_mask(raw: Any) -> tuple[int, ...]:
+    """Parse ``ASCEND_RT_VISIBLE_DEVICES``-style comma/range ordinals preserving order."""
     if raw is None:
         return ()
     text = str(raw).strip()
     if not text:
         return ()
-    values: set[int] = set()
+    ordered: list[int] = []
+    seen: set[int] = set()
     for token in re.split(r"[,;]", text):
         token = token.strip()
         if not token:
@@ -155,10 +157,18 @@ def parse_device_mask(raw: Any) -> tuple[int, ...]:
             ) from exc
         if low > high or low < 0 or high > MAX_DEVICE_ORDINAL:
             raise ProfilerUsageError(f"bench_device_mask_invalid: {_bounded_text(token)!r}")
-        values.update(range(low, high + 1))
-        if len(values) > MAX_ALLOWED_PHY_IDS:
+        for phy in range(low, high + 1):
+            if phy not in seen:
+                seen.add(phy)
+                ordered.append(phy)
+        if len(ordered) > MAX_ALLOWED_PHY_IDS:
             raise ProfilerUsageError("bench_device_mask_invalid: too many ordinals")
-    return tuple(sorted(values))
+    return tuple(ordered)
+
+
+def parse_device_mask(raw: Any) -> tuple[int, ...]:
+    """Parse ``ASCEND_RT_VISIBLE_DEVICES``-style comma/range ordinals."""
+    return tuple(sorted(_parse_ordered_device_mask(raw)))
 
 
 def parse_allowed_phy_ids(raw: Any) -> tuple[int, ...]:
@@ -284,7 +294,8 @@ def bind_device(
     """Bind ``LOCAL_RANK`` then verify the physical die id (fail-closed)."""
     env = os.environ if environ is None else environ
     ordinal = resolve_local_rank(env)
-    mask = parse_device_mask(env.get(VISIBLE_DEVICES_ENV))
+    ordered_mask = _parse_ordered_device_mask(env.get(VISIBLE_DEVICES_ENV))
+    mask = tuple(sorted(ordered_mask))
     sparse_allowed = bool(
         sparse_visible_devices or sparse_unmasked or visible_device_map is not None
     )
@@ -297,6 +308,21 @@ def bind_device(
                 "because CANN exposes one visible ordinal per mask entry"
             )
     allowed = tuple(sorted(int(item) for item in (allowed_phy_ids or ())))
+    if allowed and ordered_mask:
+        if visible_device_map is not None and 0 <= ordinal < len(visible_device_map):
+            prebind_phy: int | None = int(visible_device_map[ordinal])
+        elif sparse_allowed and ordinal in ordered_mask and (sparse_visible_devices or ordinal >= len(ordered_mask)):
+            prebind_phy = ordinal
+        elif 0 <= ordinal < len(ordered_mask):
+            prebind_phy = ordered_mask[ordinal]
+        else:
+            prebind_phy = None
+        if prebind_phy is not None and prebind_phy not in allowed:
+            raise ProfilerUsageError(
+                f"bench_physical_die_not_allowed: ordinal {ordinal} maps via "
+                f"{VISIBLE_DEVICES_ENV}={list(ordered_mask)} to physical die "
+                f"{prebind_phy}, allowed {list(allowed)}"
+            )
     if torch is None or torch_npu is None:
         raise ProfilerUsageError("bench_device_binding_requires_torch_npu")
     setter = getattr(getattr(torch, "npu", None), "set_device", None)
@@ -737,7 +763,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             else os.environ.get(ALLOWED_PHY_IDS_ENV)
         )
     )
-    with scoped_lease_env(lease_overlay):
+    standalone_env = (
+        {}
+        if lease_overlay is not None
+        else build_standalone_override_env(args)
+    )
+    if lease_overlay is None and os.environ.get(VISIBLE_DEVICES_ENV, "").strip():
+        standalone_env.pop(VISIBLE_DEVICES_ENV, None)
+    env_overlay = lease_overlay if lease_overlay is not None else (standalone_env or None)
+    with scoped_lease_env(env_overlay):
         try:
             torch, torch_npu = _load_torch()
         except TimeoutError:

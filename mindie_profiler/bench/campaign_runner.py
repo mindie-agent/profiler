@@ -51,6 +51,7 @@ from ..lease_receipt import (
     LEASE_USAGE_EXIT_CODE,
     LeaseReceiptError,
     add_lease_arguments,
+    build_standalone_override_env,
     effective_allowed_phy_ids,
     lease_receipt_metadata,
     resolve_lease_overlay,
@@ -715,6 +716,8 @@ def _reduce_collective_repeats(
         return [(m, mq, ti, ri, us, None) for m, mq, ti, ri, us in raw_rows], None, False
     expected = [int(r) for r in part_ranks]
     expected_set = set(expected)
+    if case_group is None and len(expected) < int(world_size):
+        return [(m, mq, ti, ri, us, None) for m, mq, ti, ri, us in raw_rows], None, True
     target_size = len(expected) if case_group is not None else int(world_size)
     gathered: list[Any] = [None] * max(1, target_size)
     payload = (int(rank), [(m, bool(mq), int(ti), int(ri), float(us)) for m, mq, ti, ri, us in raw_rows])
@@ -1289,6 +1292,8 @@ def _collective_cache_hit_consensus(
     """Require unanimous rank agreement before skipping a multi-rank collective."""
     if world_size <= 1 or runtime is None:
         return local_hit
+    if group is None and group_size is not None and int(group_size) < int(world_size):
+        return False
     dist = getattr(runtime, "dist", None)
     all_gather_obj = getattr(dist, "all_gather_object", None) if dist is not None else None
     if callable(all_gather_obj):
@@ -1296,6 +1301,36 @@ def _collective_cache_hit_consensus(
         flags: list[Any] = [False] * max(1, size)
         _call_all_gather(dist, flags, bool(local_hit), group=group)
         return all(bool(item) for item in flags)
+    return False
+
+
+def _collective_deadline_exceeded_consensus(
+    local_exceeded: bool,
+    *,
+    runtime: Any,
+    executor: Any,
+    world_size: int,
+    group: Any = None,
+    group_size: int | None = None,
+) -> bool:
+    """Consensus OR/MAX of budget_s deadline expiry across participating ranks; never skip unreduced."""
+    if world_size <= 1:
+        return bool(local_exceeded)
+    if group is None and group_size is not None and int(group_size) < int(world_size):
+        return False
+    ctx = getattr(executor, "context", None) if executor is not None else None
+    dist = getattr(runtime, "dist", None) if runtime is not None else None
+    if dist is None and isinstance(ctx, Mapping) and ctx.get("dist_initialized"):
+        dist = ctx.get("dist")
+    all_gather_obj = getattr(dist, "all_gather_object", None) if dist is not None else None
+    if callable(all_gather_obj):
+        size = int(group_size) if (group is not None and group_size is not None) else int(world_size)
+        flags: list[Any] = [False] * max(1, size)
+        _call_all_gather(dist, flags, bool(local_exceeded), group=group)
+        return any(bool(item) for item in flags)
+    reducer = _make_probe_reducer(runtime, executor, group=group)
+    if callable(reducer):
+        return bool(reducer(1.0 if local_exceeded else 0.0) >= 0.5)
     return False
 
 
@@ -1337,7 +1372,7 @@ def _merge_world_case_records(
     has_gather = world_size > 1 and dist is not None and callable(getattr(dist, "all_gather_object", None))
     if not has_gather:
         merged = [local_records[i] for i in range(plan_case_count) if i in local_records]
-        return _unpack_merged_records(merged) + (True,)
+        return _unpack_merged_records(merged) + (world_size <= 1 or int(rank) == 0,)
     gathered: list[Any] = [None] * int(world_size)
     _call_all_gather(dist, gathered, (int(rank), local_records))
     by_idx: dict[int, tuple[int, dict[str, Any]]] = {}
@@ -1396,14 +1431,18 @@ def _share_sealed_manifest(
 ) -> dict[str, Any]:
     dist = getattr(runtime, "dist", None) if runtime is not None else None
     if world_size <= 1 or dist is None or not callable(getattr(dist, "all_gather_object", None)):
-        assert sealed is not None
+        if sealed is None:
+            raise ProfilerUsageError(
+                "bench_multirank_gather_unavailable: world_size > 1 requires distributed all_gather_object"
+            )
         return sealed
     gathered: list[Any] = [None] * int(world_size)
     _call_all_gather(dist, gathered, sealed if int(rank) == 0 else None)
     for item in gathered:
         if isinstance(item, Mapping):
             return dict(item)
-    assert sealed is not None
+    if sealed is None:
+        raise ProfilerUsageError("bench_multirank_manifest_missing_from_rank0")
     return sealed
 
 
@@ -1575,7 +1614,23 @@ def _run_normalized_campaign(
                 }
                 continue
 
-        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+        if deadline_monotonic is not None:
+            local_expired = time.monotonic() >= deadline_monotonic
+            deadline_hit = (
+                _collective_deadline_exceeded_consensus(
+                    local_expired,
+                    runtime=runtime,
+                    executor=executor,
+                    world_size=world_size,
+                    group=case_group,
+                    group_size=len(case_ranks) if case_ranks else world_size,
+                )
+                if is_comm_case and world_size > 1
+                else local_expired
+            )
+        else:
+            deadline_hit = False
+        if deadline_hit:
             blocked = _build_blocked_entry(
                 case_with_plan,
                 status="deadline_exceeded",
@@ -1852,6 +1907,9 @@ def _run_plan_parser() -> argparse.ArgumentParser:
 
 def _prepare_campaign_lease(args: argparse.Namespace) -> dict[str, Any] | None:
     lease_overlay = resolve_lease_overlay(args)
+    args._standalone_lease_env = (
+        build_standalone_override_env(args) if lease_overlay is None else {}
+    )
     eff_phy = effective_allowed_phy_ids(args, lease_overlay)
     if getattr(args, "allowed_phy_ids", None) is None and eff_phy is not None:
         args.allowed_phy_ids = eff_phy
@@ -1875,13 +1933,25 @@ def _prepare_campaign_lease(args: argparse.Namespace) -> dict[str, Any] | None:
     return lease_overlay
 
 
+def _effective_campaign_env_overlay(
+    args: argparse.Namespace,
+    lease_overlay: Mapping[str, Any] | None,
+) -> Mapping[str, Any] | None:
+    if lease_overlay is not None:
+        return lease_overlay
+    standalone = dict(getattr(args, "_standalone_lease_env", None) or {})
+    if os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "").strip():
+        standalone.pop("ASCEND_RT_VISIBLE_DEVICES", None)
+    return standalone or None
+
+
 def _execute_cli_plan(
     plan: Mapping[str, Any],
     args: argparse.Namespace,
     *,
     lease_overlay: Mapping[str, Any] | None = None,
 ) -> int:
-    with scoped_lease_env(lease_overlay):
+    with scoped_lease_env(_effective_campaign_env_overlay(args, lease_overlay)):
         return _execute_cli_plan_in_env(plan, args, lease_overlay=lease_overlay)
 
 
@@ -1891,6 +1961,13 @@ def _execute_cli_plan_in_env(
     *,
     lease_overlay: Mapping[str, Any] | None = None,
 ) -> int:
+    rank = int(os.environ.get("RANK", "0"))
+    world = int(os.environ.get("WORLD_SIZE", str(getattr(args, "world_size", 1) or 1)))
+    plan_rank = plan.get("rank")
+    is_rank_pinned_owner = (
+        plan_rank is not None and not isinstance(plan_rank, bool) and int(plan_rank) == rank
+    )
+    is_emitter = world <= 1 or rank == 0 or is_rank_pinned_owner
     if args.dry_run:
         summary_payload: dict[str, Any] = {
             "schema": CAMPAIGN_SCHEMA,
@@ -1913,7 +1990,8 @@ def _execute_cli_plan_in_env(
         if lease_overlay is not None:
             summary_payload["lease"] = lease_receipt_metadata(lease_overlay)
         summary = portable_receipt(summary_payload, home=os.environ.get("HOME"))
-        _emit(summary, args.output)
+        if is_emitter:
+            _emit(summary, args.output)
         return 0
     if not args.allow_cpu_smoke:
         bootstrap_vllm_ascend_custom_op_env(allow_cpu_smoke=False)
@@ -1923,7 +2001,8 @@ def _execute_cli_plan_in_env(
     except TimeoutError:
         raise
     except Exception as exc:
-        _emit({"schema": CAMPAIGN_SCHEMA, "status": "torch_npu_unavailable", "reason": str(exc)[:_REASON_LIMIT]}, args.output)
+        if is_emitter:
+            _emit({"schema": CAMPAIGN_SCHEMA, "status": "torch_npu_unavailable", "reason": str(exc)[:_REASON_LIMIT]}, args.output)
         return _EXIT_UNAVAIL
     from .abi import device_properties
     from .timing import admit_context, close_context
@@ -1946,8 +2025,6 @@ def _execute_cli_plan_in_env(
         allocate=bool(l2_bytes is not None and not args.allow_cpu_smoke),
         allow_cpu_smoke=bool(args.allow_cpu_smoke),
     )
-    rank = int(os.environ.get("RANK", "0"))
-    world = int(os.environ.get("WORLD_SIZE", str(args.world_size)))
     context.update({"rank": rank, "world_size": world, "l2_bytes": l2_bytes})
     if not args.allow_cpu_smoke:
         _calibrate_context_blocker(context, auto_unit_op=True)
@@ -1994,7 +2071,7 @@ def _execute_cli_plan_in_env(
             runtime.close()
     finally:
         close_context(context)
-    if world <= 1 or rank == 0:
+    if is_emitter:
         _emit(manifest, args.output)
     return 0
 
@@ -2448,7 +2525,7 @@ def main_subgraph(argv: Sequence[str] | None = None) -> int:
             {**case, "execution_modes": resolve_case_execution_modes({**case, "execution_modes": None}, plan["execution_modes"])}
             for case in plan["cases"]
         ]
-    with scoped_lease_env(lease_overlay):
+    with scoped_lease_env(_effective_campaign_env_overlay(args, lease_overlay)):
         return _run_v1_subgraph_in_env(plan, args, lease_overlay=lease_overlay)
 
 

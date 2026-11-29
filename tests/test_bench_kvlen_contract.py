@@ -1229,3 +1229,33 @@ def test_global_131k_page_pool_active_allocation_and_single_slot_cold_ring_evict
     finally:
         if orig_empty is not None:
             torch.empty = orig_empty
+
+
+def test_rc8_r2_shape_evidence_problem_rejects_aliased_batch_total_kv_len() -> None:
+    """RC-8 (R2): 101-token absorbed_mla execution accepts 101 and rejects 102 and 34."""
+    torch, _ = _make_full_npu_torch()
+    ctx = _make_context(torch, arch="A5")
+    ctx["_actual_shape"] = {}
+    shape = {"tokens": 3, "sequences": 3, "heads": 1, "kv_len": 101}
+    z = 576 * 512
+    case = {
+        "builder": "absorbed_mla",
+        "dtype": "bf16",
+        "shape": shape,
+        "strides": {"input": [101 * z, z, z, 512, 1]},
+    }
+    ops.build_operator_enqueue(torch, case, ctx)()
+    assert ctx["_actual_shape"]["kv_len"] == 34
+    assert ctx["_actual_shape"]["total_kv_tokens"] == 101
+    assert ctx["_actual_shape"]["kv_len_semantics"] == "batch_total"
+    assert [
+        shape_evidence_problem(dict(shape, kv_len=k), ctx["_actual_shape"])
+        for k in (101, 102, 34)
+    ] == [None, "mismatch", "mismatch"]
+
+    # When total_kv_tokens is absent, batch_total still rejects per-sequence equality (34 != 34*3).
+    no_total = {k: v for k, v in ctx["_actual_shape"].items() if k != "total_kv_tokens"}
+    assert shape_evidence_problem(dict(shape, kv_len=102), no_total) is None
+    assert shape_evidence_problem(dict(shape, kv_len=34), no_total) == "mismatch"
+    assert shape_evidence_problem(dict(shape, kv_len=101), no_total) == "mismatch"
+

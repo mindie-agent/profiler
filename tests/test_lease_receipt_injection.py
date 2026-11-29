@@ -1143,3 +1143,138 @@ def test_rc9_standalone_devices_override_across_t3_clis_and_fail_closed(
         ]
     ) == 2
     assert "conflict" in capsys.readouterr().err
+
+
+def test_rc3_r2_rank1_skips_early_out_writes_and_nongather_merge_is_not_writer(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RC-3 (R2): RANK=1, WORLD_SIZE=2 must never emit --out on dry-run/unavailable or write ungathered manifests."""
+    from unittest.mock import patch
+
+    out_path = tmp_path / "shared_dry_run.json"
+    monkeypatch.setenv("RANK", "1")
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    with patch.object(campaign_runner, "_atomic_write_json") as writer:
+        rc = campaign_runner.main_sku(["--limit", "1", "--dry-run", "--out", str(out_path)])
+        assert rc == 0
+        assert writer.call_count == 0
+    assert not out_path.exists()
+    assert capsys.readouterr().out == ""
+
+    # torch_npu_unavailable on RANK=1, WORLD_SIZE=2 also suppresses --out write and returns exit 3.
+    l0_plan = build_l0_plan(sku="DAV_2201", domains=[1], dtypes=["bf16"])
+    sliced = l0_plan["cases"][:1]
+    small_plan = seal_payload(
+        {**l0_plan, "cases": sliced, "reverse_index": {c["case_id"]: [] for c in sliced}},
+        "plan_sha256",
+    )
+    plan_path = tmp_path / "rc3_unavail_plan.json"
+    plan_path.write_text(json.dumps(small_plan), encoding="utf-8")
+    unavail_out = tmp_path / "shared_unavail.json"
+    monkeypatch.setitem(sys.modules, "torch_npu", None)
+    rc_unavail = campaign_runner.main(
+        [
+            "--plan", str(plan_path),
+            "--campaign-dir", str(tmp_path / "rc3_unavail_camp"),
+            "--allow-cpu-smoke",
+            "--out", str(unavail_out),
+        ]
+    )
+    assert rc_unavail == 3
+    assert not unavail_out.exists()
+    assert capsys.readouterr().out == ""
+
+    # _merge_world_case_records must never return is_writer=True for rank > 0 when gather is unavailable.
+    assert campaign_runner._merge_world_case_records(
+        {}, plan_case_count=0, rank=1, world_size=2, runtime=None
+    )[-1] is False
+    assert campaign_runner._merge_world_case_records(
+        {}, plan_case_count=0, rank=0, world_size=1, runtime=None
+    )[-1] is True
+
+
+def test_rc9_r2_pr_ab_standalone_overrides_and_invalid_allowed_phy_ids(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RC-9(a) R2: bench pr-ab injects standalone --devices/Gang flags and rejects invalid --allowed-phy-ids."""
+    repo, base = _make_git_repo(tmp_path)
+    env_dump = tmp_path / "pr_ab_standalone_env.jsonl"
+    trial_script = tmp_path / "standalone_probe.py"
+    trial_script.write_text(
+        "import json, os\n"
+        f"with open({str(env_dump)!r}, 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps({\n"
+        "        'vis': os.environ.get('ASCEND_RT_VISIBLE_DEVICES'),\n"
+        "        'phy': os.environ.get('MINDIE_ALLOWED_PHY_IDS'),\n"
+        "        'bphy': os.environ.get('MINDIE_BENCH_ALLOWED_PHY_IDS'),\n"
+        "        'tok': os.environ.get('MINDIE_FENCE_TOKEN'),\n"
+        "        'addr': os.environ.get('MASTER_ADDR'),\n"
+        "        'port': os.environ.get('MASTER_PORT'),\n"
+        "        'nnodes': os.environ.get('NNODES'),\n"
+        "        'nrank': os.environ.get('NODE_RANK'),\n"
+        "    }) + chr(10))\n"
+        "print(json.dumps({'duration_ms': 1.25, 'outputs_ok': True}))\n",
+        encoding="utf-8",
+    )
+    trial_cmd = f'"{Path(sys.executable).as_posix()}" "{trial_script.as_posix()}"'
+    overlay_root = tmp_path / "pr_ab_standalone_wt"
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "0")
+    monkeypatch.delenv("MINDIE_FENCE_TOKEN", raising=False)
+    rc = pr_overlay.main(
+        [
+            "--repo", str(repo),
+            "--base", base,
+            "--candidate", "HEAD",
+            "--overlay-id", "standalone-ovl",
+            "--overlay-root", str(overlay_root),
+            "--trial-cmd", trial_cmd,
+            "--trials", "1",
+            "--remove",
+            "--devices", "4,5",
+            "--fence-token", "17",
+            "--master-addr", "192.0.2.5",
+            "--master-port", "30100",
+            "--nnodes", "2",
+            "--node-rank", "1",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert "lease" not in payload
+    assert not overlay_root.exists()
+    assert os.environ["ASCEND_RT_VISIBLE_DEVICES"] == "0"
+    assert "MINDIE_FENCE_TOKEN" not in os.environ
+    seen = [json.loads(line) for line in env_dump.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(seen) == 2
+    for item in seen:
+        assert item == {
+            "vis": "4,5",
+            "phy": "4,5",
+            "bphy": "4,5",
+            "tok": "17",
+            "addr": "192.0.2.5",
+            "port": "30100",
+            "nnodes": "2",
+            "nrank": "1",
+        }
+
+    # Invalid standalone --allowed-phy-ids must fail closed with exit 2 (even without --lease-*).
+    assert pr_overlay.main(
+        [
+            "--repo", str(repo),
+            "--base", base,
+            "--candidate", "HEAD",
+            "--overlay-id", "bad-phy",
+            "--allowed-phy-ids", "not-a-device",
+        ]
+    ) == 2
+    assert "invalid" in capsys.readouterr().err.lower()
+    assert bench_main(["abi", "--allowed-phy-ids", "not-a-device"]) == 2
+    capsys.readouterr()
+    assert profiler_main(["fabric-probe", "--world-size", "2", "--allowed-phy-ids", "not-a-device"]) == 2
+    capsys.readouterr()
+

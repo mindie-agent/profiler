@@ -51,7 +51,7 @@ from .lease_receipt import (
     LeaseReceiptError,
     add_lease_arguments,
     apply_lease_env,
-    effective_allowed_phy_ids,
+    build_standalone_override_env,
     lease_receipt_metadata,
     parse_phy_id_list,
     resolve_lease_overlay,
@@ -741,25 +741,10 @@ def _build_repro_run_env(
     args: argparse.Namespace,
     lease_overlay: Mapping[str, Any] | None,
 ) -> dict[str, str]:
-    run_env = apply_lease_env(os.environ, lease_overlay)
-    if lease_overlay is None:
-        phy_raw = effective_allowed_phy_ids(args)
-        if phy_raw is not None:
-            phy_str = ",".join(str(x) for x in parse_phy_id_list(phy_raw))
-            run_env["ASCEND_RT_VISIBLE_DEVICES"] = phy_str
-            run_env["MINDIE_ALLOWED_PHY_IDS"] = phy_str
-            run_env["MINDIE_BENCH_ALLOWED_PHY_IDS"] = phy_str
-        if args.fence_token is not None:
-            run_env["MINDIE_FENCE_TOKEN"] = str(args.fence_token)
-        if args.master_addr:
-            run_env["MASTER_ADDR"] = str(args.master_addr)
-        if args.master_port is not None:
-            run_env["MASTER_PORT"] = str(args.master_port)
-        if args.nnodes is not None:
-            run_env["NNODES"] = str(args.nnodes)
-        if args.node_rank is not None:
-            run_env["NODE_RANK"] = str(args.node_rank)
-    return run_env
+    env_overlay = (
+        lease_overlay if lease_overlay is not None else build_standalone_override_env(args)
+    )
+    return apply_lease_env(os.environ, env_overlay)
 
 
 def _execute_repro_script(
