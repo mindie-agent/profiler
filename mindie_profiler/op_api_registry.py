@@ -246,8 +246,10 @@ def _registry_tables(path_str: str, mtime_ns: int, size: int) -> dict[str, Any]:
     paging_raw = doc.get("paging") if isinstance(doc.get("paging"), dict) else {}
     max_tokens = int(paging_raw.get("max_tokens") or CARD_TOKEN_LIMIT)
     default_span_bytes = int(paging_raw.get("default_span_bytes") or max_tokens)
+    cann_versions = tuple(str(item) for item in doc.get("cann_versions") or ())
     return {
         "abi_map": abi_map,
+        "cann_versions": cann_versions,
         "ndjson_bytes": ndjson_bytes,
         "ndjson_offsets": ndjson_offsets,
         "max_tokens": max_tokens,
@@ -305,7 +307,12 @@ def _validate_entry(name: str, entry: Mapping[str, Any], versions: set[str]) -> 
         raise ProfilerUsageError(f"{name}: no pinned source")
 
 
-def _validate_builder(name: str, entry: Mapping[str, Any], operators: Mapping[str, Any]) -> None:
+def _validate_builder(
+    name: str,
+    entry: Mapping[str, Any],
+    operators: Mapping[str, Any],
+    versions: set[str] | None = None,
+) -> None:
     if not isinstance(entry, dict):
         raise ProfilerUsageError(f"builder {name}: must be an object")
     for req in ("builder_id", "op_name", "abi_id", "family", "backend_kind", "upstream_abi"):
@@ -315,6 +322,12 @@ def _validate_builder(name: str, entry: Mapping[str, Any], operators: Mapping[st
         raise ProfilerUsageError(f"builder {name}: invalid surface")
     if not isinstance(entry.get("supports_cold_ring"), bool):
         raise ProfilerUsageError(f"builder {name}: supports_cold_ring must be bool")
+    if "cann_versions" in entry and entry["cann_versions"] is not None:
+        raw_versions = entry["cann_versions"]
+        if not isinstance(raw_versions, list) or not raw_versions:
+            raise ProfilerUsageError(f"builder {name}: invalid cann_versions")
+        if versions is not None and not set(map(str, raw_versions)) <= versions:
+            raise ProfilerUsageError(f"builder {name}: unknown CANN version tag")
     linked = entry.get("catalog_operator")
     if linked is not None and linked not in operators:
         raise ProfilerUsageError(f"builder {name}: linked catalog_operator {linked!r} missing")
@@ -361,7 +374,7 @@ def load_catalog(path: str | Path | None = None) -> dict[str, Any]:
         _validate_entry(str(name), entry, versions)
     _assert_unique_abi_ids(operators, builders)
     for b_id, entry in builders.items():
-        _validate_builder(str(b_id), entry, operators)
+        _validate_builder(str(b_id), entry, operators, versions)
     if len(operators) != len(index["spans"]):
         raise ProfilerUsageError("operator span index disagrees with parsed registry")
     if len(builders) != len(index["builder_spans"]):
@@ -603,6 +616,72 @@ def _require_supported_cann_version(
     return match
 
 
+def _require_registry_cann_version(
+    cann_version: str | None,
+    *,
+    path: str | Path | None = None,
+    context_label: str = "registry",
+) -> None:
+    if cann_version is None:
+        return
+    _index_obj, tables = _tables(path)
+    declared = tables["cann_versions"]
+    if str(cann_version) not in declared:
+        raise ProfilerUsageError(
+            f"{context_label} is not declared for CANN {cann_version}; "
+            f"declared: {', '.join(declared) or 'none'}"
+        )
+
+
+def _require_builder_cann_version(
+    builder_name: str,
+    entry: Mapping[str, Any],
+    *,
+    cann_version: str | None,
+    path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    if cann_version is None:
+        return None
+    declared_versions = entry.get("cann_versions")
+    if isinstance(declared_versions, (list, tuple)) and declared_versions:
+        versions = [str(item) for item in declared_versions]
+        if str(cann_version) not in versions:
+            raise ProfilerUsageError(
+                f"{builder_name} is not declared for CANN {cann_version}; "
+                f"declared: {', '.join(versions) or 'none'}"
+            )
+    linked_op = entry.get("catalog_operator")
+    if linked_op:
+        return _require_supported_cann_version(
+            str(linked_op),
+            cann_version=cann_version,
+            path=path,
+            context_label=f"{builder_name} ({linked_op})",
+        )
+    if not (isinstance(declared_versions, (list, tuple)) and declared_versions):
+        _require_registry_cann_version(
+            cann_version,
+            path=path,
+            context_label=builder_name,
+        )
+    return None
+
+
+def _require_entry_cann_version(
+    kind: str,
+    name: str,
+    entry: Mapping[str, Any],
+    *,
+    cann_version: str | None,
+    path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    if cann_version is None:
+        return None
+    if kind == "operator":
+        return _require_supported_cann_version(name, cann_version=cann_version, path=path)
+    return _require_builder_cann_version(name, entry, cann_version=cann_version, path=path)
+
+
 def resolve_repro_recipe(
     selector: str,
     *,
@@ -615,17 +694,13 @@ def resolve_repro_recipe(
         return None
     by_abi = lookup_by_abi_id(raw, path=path)
     if by_abi is not None:
-        if by_abi["kind"] == "operator":
-            _require_supported_cann_version(
-                by_abi["name"], cann_version=cann_version, path=path
-            )
-        elif by_abi.get("linked_operator"):
-            _require_supported_cann_version(
-                str(by_abi["linked_operator"]),
-                cann_version=cann_version,
-                path=path,
-                context_label=f"{by_abi['name']} ({by_abi['linked_operator']})",
-            )
+        _require_entry_cann_version(
+            by_abi["kind"],
+            by_abi["name"],
+            by_abi["entry"],
+            cann_version=cann_version,
+            path=path,
+        )
         return _repro_recipe_payload(
             by_abi["kind"], by_abi["name"], by_abi["entry"], by_abi["linked_entry"]
         )
@@ -639,14 +714,8 @@ def resolve_repro_recipe(
     if b_name is None:
         return None
     entry = _builder(index, b_name)
+    _require_builder_cann_version(b_name, entry, cann_version=cann_version, path=path)
     linked_op = entry.get("catalog_operator")
-    if linked_op:
-        _require_supported_cann_version(
-            str(linked_op),
-            cann_version=cann_version,
-            path=path,
-            context_label=f"{b_name} ({linked_op})",
-        )
     linked_entry = _entry(index, linked_op) if linked_op and linked_op in index["spans"] else None
     return _repro_recipe_payload("builder", b_name, entry, linked_entry)
 
@@ -864,7 +933,8 @@ def _span_name(index: Mapping[str, Any], span: Any) -> str:
 def resolve_op_abi_catalog_span(
     span: Any = None, *, op: str | None = None,
     op_name: str | None = None, catalog_sha256_16: str | None = None,
-    catalog_sha256: str | None = None, path: str | Path | None = None,
+    catalog_sha256: str | None = None, cann_version: str | None = None,
+    path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Resolve a byte-span reference to the full operator or builder constraints."""
     index = _index(path)
@@ -894,6 +964,7 @@ def resolve_op_abi_catalog_span(
             raise ProfilerUsageError("no operator occupies that catalog span")
         kind, name = found
     entry = _entry(index, name) if kind == "operator" else _builder(index, name)
+    _require_entry_cann_version(kind, name, entry, cann_version=cann_version, path=path)
     reference = _catalog_reference(index, name)
     return {"schema": CARD_SCHEMA, "api": name, "kind": kind,
             "abi_id": entry.get("abi_id"), "artifact": reference,
@@ -909,8 +980,9 @@ def inspect_op_abi(op_name: str | None = None, *,
     """Return the complete direct-call ABI card plus its registry span continuation."""
     if span is not None:
         resolved = resolve_op_abi_catalog_span(
-            span, catalog_sha256_16=catalog_sha256_16, path=path)
-        op_name = resolved["api"]
+            span, catalog_sha256_16=catalog_sha256_16,
+            cann_version=cann_version, path=path)
+        op_name = resolved["abi_id"] if resolved["kind"] == "builder" else resolved["api"]
     raw = _text(op_name)
     if not raw:
         raise ProfilerUsageError(f"operator not catalogued: {op_name!r}")
@@ -949,17 +1021,7 @@ def inspect_op_abi(op_name: str | None = None, *,
     if b_name is None:
         raise ProfilerUsageError(f"operator not catalogued: {op_name!r}")
     entry = _builder(index, b_name)
-    linked_op = entry.get("catalog_operator")
-    linked_match = (
-        _require_supported_cann_version(
-            str(linked_op),
-            cann_version=cann_version,
-            path=path,
-            context_label=f"{b_name} ({linked_op})",
-        )
-        if linked_op
-        else None
-    )
+    _require_builder_cann_version(b_name, entry, cann_version=cann_version, path=path)
     payload = {
         "schema": CARD_SCHEMA,
         "card": _builder_card(b_name, entry, index),
@@ -967,11 +1029,7 @@ def inspect_op_abi(op_name: str | None = None, *,
             "match": "builder",
             "source_sha256": [],
             "requested_version": cann_version,
-            "version_supported": (
-                True
-                if cann_version is None
-                else bool(linked_match is not None and linked_match["version_supported"])
-            ),
+            "version_supported": True,
         },
         "artifact": _catalog_reference(index, b_name),
     }
@@ -1005,10 +1063,12 @@ def inspect_op_abi_list(
     *,
     page: int = 1,
     family: str | None = None,
+    cann_version: str | None = None,
     path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Return a deterministic 1-based page (``<= 250`` tokens) over the v3 registry."""
     _index_obj, tables = _tables(path)
+    _require_registry_cann_version(cann_version, path=path)
     return list_registry_page(
         tables["ndjson_bytes"],
         tables["ndjson_offsets"],
@@ -1024,6 +1084,7 @@ def inspect_op_abi_span(
     *,
     page: int | None = None,
     family: str | None = None,
+    cann_version: str | None = None,
     path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Read a deterministic byte-offset span (``<= 250`` tokens) from the v3 registry."""
@@ -1034,8 +1095,12 @@ def inspect_op_abi_span(
         if exact is not None:
             kind, name = exact
             entry = _entry(index, name) if kind == "operator" else _builder(index, name)
+            _require_entry_cann_version(
+                kind, name, entry, cann_version=cann_version, path=path
+            )
             artifact = _catalog_reference(index, name)
             return span_page(name, artifact, entry, 0 if page is None else page)
+    _require_registry_cann_version(cann_version, path=path)
     return read_registry_span(
         tables["ndjson_bytes"],
         tables["ndjson_offsets"],
@@ -1117,14 +1182,18 @@ def main(argv: list[str] | None = None) -> int:
 
     compact_wire = False
     if args.span is not None:
-        payload = inspect_op_abi_span(args.span, page=args.page, family=args.family)
+        payload = inspect_op_abi_span(
+            args.span, page=args.page, family=args.family, cann_version=args.version
+        )
         compact_wire = True
     elif args.list or not selected_op:
         page_num = 1 if args.page is None else args.page
-        payload = inspect_op_abi_list(page=page_num, family=args.family)
+        payload = inspect_op_abi_list(
+            page=page_num, family=args.family, cann_version=args.version
+        )
         compact_wire = True
     elif args.page is not None:
-        resolved = resolve_op_abi_catalog_span(op=selected_op)
+        resolved = resolve_op_abi_catalog_span(op=selected_op, cann_version=args.version)
         payload = span_page(resolved["api"], resolved["artifact"], resolved["entry"], args.page)
         compact_wire = True
     else:

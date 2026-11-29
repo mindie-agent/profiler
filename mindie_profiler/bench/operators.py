@@ -456,7 +456,7 @@ def resolve_builder_strict(
                 reason="unmodeled_structure_triple",
                 code="unmodeled_structure_triple",
             )
-        return ("mhc_stream_mix", f"mhc_{rec}_kernel")
+        return ("mhc_stream_mix", "mhc_hc_combine_kernel")
     if fam == "attn_res_prefix":
         return ("attn_res_prefix", "aclnnAttnResFwd")
 

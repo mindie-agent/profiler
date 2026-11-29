@@ -704,7 +704,7 @@ def test_builder_export_determinism_zero_legacy_refs_and_dev_zero_ctx(capsys, tm
     assert builder_ids == sorted(operators.BUILDER_SPECS)
     # Independent frozen SHA-256 lock of the unified v3 builder catalog export
     canon_bytes = json.dumps(catalog, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    assert hashlib.sha256(canon_bytes).hexdigest() == "eabecfe11e517ce587d8b5645fa04e8fd28936f068e020a8ff489bf420abcb5d"
+    assert hashlib.sha256(canon_bytes).hexdigest() == "6f912032b2198f046ed0efa5e64bd3b8be57c3d8454ce0d8f3e1a82b25c09482"
 
     repo_root = Path(__file__).resolve().parents[1]
     retired_files = (

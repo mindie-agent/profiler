@@ -17105,7 +17105,7 @@
           "sha256": null
         }
       ],
-      "abi_id": "sha256:1db80e6e442196d77a6a4781d37e3463d511f08f8273f471b6b6133afb80fb78",
+      "abi_id": "sha256:3c5b3a6ccdb74ff2b50a592f2113875f294cdd387043dcf12df8df447d1cabdc",
       "c_abi_slots": {
         "kind": "torch_schema",
         "symbol": null,
@@ -17119,20 +17119,68 @@
             "declared_type": "const aclTensor *"
           },
           {
-            "c_name": "gamma",
-            "name": "gamma",
+            "c_name": "hc_fn",
+            "name": "hc_fn",
+            "cat": "tensor",
+            "optional": false,
+            "mutable": false,
+            "declared_type": "const aclTensor *"
+          },
+          {
+            "c_name": "hc_scale",
+            "name": "hc_scale",
+            "cat": "tensor",
+            "optional": false,
+            "mutable": false,
+            "declared_type": "const aclTensor *"
+          },
+          {
+            "c_name": "hc_base",
+            "name": "hc_base",
+            "cat": "tensor",
+            "optional": false,
+            "mutable": false,
+            "declared_type": "const aclTensor *"
+          },
+          {
+            "c_name": "pre_mix",
+            "name": "pre_mix",
             "cat": "tensor",
             "optional": true,
             "mutable": false,
             "declared_type": "const aclTensor *"
           },
           {
-            "c_name": "residual",
-            "name": "residual",
-            "cat": "tensor",
+            "c_name": "hc_mult",
+            "name": "hc_mult",
+            "cat": "int",
             "optional": true,
             "mutable": false,
-            "declared_type": "const aclTensor *"
+            "declared_type": "int64_t"
+          },
+          {
+            "c_name": "hc_sinkhorn_iters",
+            "name": "hc_sinkhorn_iters",
+            "cat": "int",
+            "optional": true,
+            "mutable": false,
+            "declared_type": "int64_t"
+          },
+          {
+            "c_name": "norm_eps",
+            "name": "norm_eps",
+            "cat": "float",
+            "optional": true,
+            "mutable": false,
+            "declared_type": "double"
+          },
+          {
+            "c_name": "hc_eps",
+            "name": "hc_eps",
+            "cat": "float",
+            "optional": true,
+            "mutable": false,
+            "declared_type": "double"
           },
           {
             "c_name": "y",
@@ -17143,24 +17191,48 @@
             "declared_type": "aclTensor *"
           },
           {
-            "c_name": "epsilon",
-            "name": "epsilon",
-            "cat": "float",
+            "c_name": "post",
+            "name": "post",
+            "cat": "tensor",
+            "optional": false,
+            "mutable": true,
+            "declared_type": "aclTensor *"
+          },
+          {
+            "c_name": "comb_frag",
+            "name": "comb_frag",
+            "cat": "tensor",
+            "optional": false,
+            "mutable": true,
+            "declared_type": "aclTensor *"
+          },
+          {
+            "c_name": "pre",
+            "name": "pre",
+            "cat": "tensor",
             "optional": true,
-            "mutable": false,
-            "declared_type": "double"
+            "mutable": true,
+            "declared_type": "aclTensor *"
           }
         ],
         "input_slots": [
           "x",
-          "gamma",
-          "residual"
+          "hc_fn",
+          "hc_scale",
+          "hc_base",
+          "pre_mix"
         ],
         "output_slots": [
-          "y"
+          "y",
+          "post",
+          "comb_frag",
+          "pre"
         ],
         "attr_slots": [
-          "epsilon"
+          "hc_mult",
+          "hc_sinkhorn_iters",
+          "norm_eps",
+          "hc_eps"
         ],
         "slot_specs": {
           "inputs": [
@@ -17176,10 +17248,10 @@
               ]
             },
             {
-              "name": "gamma",
-              "c_name": "gamma",
+              "name": "hc_fn",
+              "c_name": "hc_fn",
               "cat": "tensor",
-              "optional": true,
+              "optional": false,
               "role": "weight",
               "dtypes": [],
               "layouts": [
@@ -17187,15 +17259,38 @@
               ]
             },
             {
-              "name": "residual",
-              "c_name": "residual",
+              "name": "hc_scale",
+              "c_name": "hc_scale",
+              "cat": "tensor",
+              "optional": false,
+              "role": "scale",
+              "dtypes": [],
+              "layouts": [
+                "ND"
+              ]
+            },
+            {
+              "name": "hc_base",
+              "c_name": "hc_base",
+              "cat": "tensor",
+              "optional": false,
+              "role": "weight",
+              "dtypes": [],
+              "layouts": [
+                "ND"
+              ]
+            },
+            {
+              "name": "pre_mix",
+              "c_name": "pre_mix",
               "cat": "tensor",
               "optional": true,
               "role": "activation",
               "dtypes": [],
               "layouts": [
                 "ND"
-              ]
+              ],
+              "undefined_means_null": true
             }
           ],
           "outputs": [
@@ -17208,23 +17303,65 @@
               "dtypes": [],
               "layouts": [
                 "ND"
-              ]
+              ],
+              "mutable": true
+            },
+            {
+              "name": "post",
+              "c_name": "post",
+              "cat": "tensor",
+              "optional": false,
+              "role": "activation",
+              "dtypes": [],
+              "layouts": [
+                "ND"
+              ],
+              "mutable": true
+            },
+            {
+              "name": "comb_frag",
+              "c_name": "comb_frag",
+              "cat": "tensor",
+              "optional": false,
+              "role": "activation",
+              "dtypes": [],
+              "layouts": [
+                "ND"
+              ],
+              "mutable": true
+            },
+            {
+              "name": "pre",
+              "c_name": "pre",
+              "cat": "tensor",
+              "optional": true,
+              "role": "activation",
+              "dtypes": [],
+              "layouts": [
+                "ND"
+              ],
+              "mutable": true
             }
           ]
         },
         "pinned": false,
         "signature_status": "declared_public_api_not_header_verified",
-        "returns": 1
+        "returns": 4
       },
       "flatten_adapter": {
         "rule": "declared_public_callable_order",
         "input_slots": [
           "x",
-          "gamma",
-          "residual"
+          "hc_fn",
+          "hc_scale",
+          "hc_base",
+          "pre_mix"
         ],
         "output_slots": [
-          "y"
+          "y",
+          "post",
+          "comb_frag",
+          "pre"
         ],
         "tensor_list_fill": null,
         "basis": "declared public API slot order; not certified against an unseen capture",
@@ -17237,15 +17374,17 @@
         "supported": false,
         "positional": [
           "x",
-          "gamma",
-          "residual"
+          "hc_fn",
+          "hc_scale",
+          "hc_base",
+          "pre_mix"
         ],
         "keyword": {},
         "tensor_lists": {},
         "metadata_tensors": {},
         "output_buffers": [],
         "mutable_aliases": [],
-        "returns": 1,
+        "returns": 4,
         "multi_rank_required": false,
         "preconditions": null,
         "limitation": "declared public API without a pinned single-op reproducer",
@@ -17284,7 +17423,7 @@
           "sha256": null
         }
       ],
-      "abi_id": "sha256:1663f38e8c4052ff61a2a315fd87c9556a481a61e7d526f14e7fd8a24486752d",
+      "abi_id": "sha256:93077df87ebabc41a57f083d27664dc9f9cfbe1d358a4961a9954766c36abe5e",
       "c_abi_slots": {
         "kind": "torch_schema",
         "symbol": null,
@@ -17298,18 +17437,26 @@
             "declared_type": "const aclTensor *"
           },
           {
-            "c_name": "gamma",
-            "name": "gamma",
+            "c_name": "residual",
+            "name": "residual",
             "cat": "tensor",
-            "optional": true,
+            "optional": false,
             "mutable": false,
             "declared_type": "const aclTensor *"
           },
           {
-            "c_name": "residual",
-            "name": "residual",
+            "c_name": "post",
+            "name": "post",
             "cat": "tensor",
-            "optional": true,
+            "optional": false,
+            "mutable": false,
+            "declared_type": "const aclTensor *"
+          },
+          {
+            "c_name": "comb",
+            "name": "comb",
+            "cat": "tensor",
+            "optional": false,
             "mutable": false,
             "declared_type": "const aclTensor *"
           },
@@ -17320,27 +17467,18 @@
             "optional": false,
             "mutable": true,
             "declared_type": "aclTensor *"
-          },
-          {
-            "c_name": "epsilon",
-            "name": "epsilon",
-            "cat": "float",
-            "optional": true,
-            "mutable": false,
-            "declared_type": "double"
           }
         ],
         "input_slots": [
           "x",
-          "gamma",
-          "residual"
+          "residual",
+          "post",
+          "comb"
         ],
         "output_slots": [
           "y"
         ],
-        "attr_slots": [
-          "epsilon"
-        ],
+        "attr_slots": [],
         "slot_specs": {
           "inputs": [
             {
@@ -17355,21 +17493,32 @@
               ]
             },
             {
-              "name": "gamma",
-              "c_name": "gamma",
+              "name": "residual",
+              "c_name": "residual",
               "cat": "tensor",
-              "optional": true,
-              "role": "weight",
+              "optional": false,
+              "role": "activation",
               "dtypes": [],
               "layouts": [
                 "ND"
               ]
             },
             {
-              "name": "residual",
-              "c_name": "residual",
+              "name": "post",
+              "c_name": "post",
               "cat": "tensor",
-              "optional": true,
+              "optional": false,
+              "role": "activation",
+              "dtypes": [],
+              "layouts": [
+                "ND"
+              ]
+            },
+            {
+              "name": "comb",
+              "c_name": "comb",
+              "cat": "tensor",
+              "optional": false,
               "role": "activation",
               "dtypes": [],
               "layouts": [
@@ -17387,7 +17536,8 @@
               "dtypes": [],
               "layouts": [
                 "ND"
-              ]
+              ],
+              "mutable": true
             }
           ]
         },
@@ -17399,8 +17549,9 @@
         "rule": "declared_public_callable_order",
         "input_slots": [
           "x",
-          "gamma",
-          "residual"
+          "residual",
+          "post",
+          "comb"
         ],
         "output_slots": [
           "y"
@@ -17416,8 +17567,9 @@
         "supported": false,
         "positional": [
           "x",
-          "gamma",
-          "residual"
+          "residual",
+          "post",
+          "comb"
         ],
         "keyword": {},
         "tensor_lists": {},
@@ -17463,68 +17615,167 @@
           "sha256": null
         }
       ],
-      "abi_id": "sha256:993c06481c0ba875316f92a7d4f6aebf7c70f34012cc4134d11a60984907fd6f",
+      "abi_id": "sha256:6fc1f68599d1bbcee8fc8f04252993d59f44f1433e8c10d6a9dd5dd1a73eb923",
       "c_abi_slots": {
         "kind": "torch_schema",
         "symbol": null,
         "parameters": [
           {
-            "c_name": "x",
-            "name": "x",
+            "c_name": "prefix_sum",
+            "name": "prefix_sum",
             "cat": "tensor",
             "optional": false,
             "mutable": false,
             "declared_type": "const aclTensor *"
           },
           {
-            "c_name": "gamma",
-            "name": "gamma",
+            "c_name": "addend",
+            "name": "addend",
             "cat": "tensor",
             "optional": true,
             "mutable": false,
             "declared_type": "const aclTensor *"
           },
           {
-            "c_name": "residual",
-            "name": "residual",
-            "cat": "tensor",
-            "optional": true,
-            "mutable": false,
-            "declared_type": "const aclTensor *"
-          },
-          {
-            "c_name": "y",
-            "name": "y",
+            "c_name": "block_residual",
+            "name": "block_residual",
             "cat": "tensor",
             "optional": false,
             "mutable": true,
             "declared_type": "aclTensor *"
           },
           {
-            "c_name": "epsilon",
-            "name": "epsilon",
+            "c_name": "proj_weight",
+            "name": "proj_weight",
+            "cat": "tensor",
+            "optional": false,
+            "mutable": false,
+            "declared_type": "const aclTensor *"
+          },
+          {
+            "c_name": "norm_weight",
+            "name": "norm_weight",
+            "cat": "tensor",
+            "optional": false,
+            "mutable": false,
+            "declared_type": "const aclTensor *"
+          },
+          {
+            "c_name": "norm_eps",
+            "name": "norm_eps",
             "cat": "float",
             "optional": true,
             "mutable": false,
             "declared_type": "double"
+          },
+          {
+            "c_name": "num_valid_blocks",
+            "name": "num_valid_blocks",
+            "cat": "int",
+            "optional": false,
+            "mutable": false,
+            "declared_type": "int64_t"
+          },
+          {
+            "c_name": "output_norm_weight",
+            "name": "output_norm_weight",
+            "cat": "tensor",
+            "optional": true,
+            "mutable": false,
+            "declared_type": "const aclTensor *"
+          },
+          {
+            "c_name": "output_norm_eps",
+            "name": "output_norm_eps",
+            "cat": "float",
+            "optional": true,
+            "mutable": false,
+            "declared_type": "double"
+          },
+          {
+            "c_name": "block_write_idx",
+            "name": "block_write_idx",
+            "cat": "int",
+            "optional": true,
+            "mutable": false,
+            "declared_type": "int64_t"
+          },
+          {
+            "c_name": "return_materialized",
+            "name": "return_materialized",
+            "cat": "bool",
+            "optional": true,
+            "mutable": false,
+            "declared_type": "bool"
+          },
+          {
+            "c_name": "mix",
+            "name": "mix",
+            "cat": "bool",
+            "optional": true,
+            "mutable": false,
+            "declared_type": "bool"
+          },
+          {
+            "c_name": "optimize_prefill",
+            "name": "optimize_prefill",
+            "cat": "bool",
+            "optional": true,
+            "mutable": false,
+            "declared_type": "bool"
+          },
+          {
+            "c_name": "hidden_states",
+            "name": "hidden_states",
+            "cat": "tensor",
+            "optional": false,
+            "mutable": true,
+            "declared_type": "aclTensor *"
+          },
+          {
+            "c_name": "prefix_out",
+            "name": "prefix_out",
+            "cat": "tensor",
+            "optional": false,
+            "mutable": true,
+            "declared_type": "aclTensor *"
+          },
+          {
+            "c_name": "materialized",
+            "name": "materialized",
+            "cat": "tensor",
+            "optional": false,
+            "mutable": true,
+            "declared_type": "aclTensor *"
           }
         ],
         "input_slots": [
-          "x",
-          "gamma",
-          "residual"
+          "prefix_sum",
+          "addend",
+          "block_residual",
+          "proj_weight",
+          "norm_weight",
+          "output_norm_weight"
         ],
         "output_slots": [
-          "y"
+          "hidden_states",
+          "prefix_out",
+          "materialized"
         ],
         "attr_slots": [
-          "epsilon"
+          "norm_eps",
+          "num_valid_blocks",
+          "output_norm_eps",
+          "block_write_idx",
+          "return_materialized",
+          "mix",
+          "optimize_prefill"
         ],
         "slot_specs": {
           "inputs": [
             {
-              "name": "x",
-              "c_name": "x",
+              "name": "prefix_sum",
+              "c_name": "prefix_sum",
               "cat": "tensor",
               "optional": false,
               "role": "activation",
@@ -17534,10 +17785,34 @@
               ]
             },
             {
-              "name": "gamma",
-              "c_name": "gamma",
+              "name": "addend",
+              "c_name": "addend",
               "cat": "tensor",
               "optional": true,
+              "role": "activation",
+              "dtypes": [],
+              "layouts": [
+                "ND"
+              ],
+              "undefined_means_null": true
+            },
+            {
+              "name": "block_residual",
+              "c_name": "block_residual",
+              "cat": "tensor",
+              "optional": false,
+              "role": "activation",
+              "dtypes": [],
+              "layouts": [
+                "ND"
+              ],
+              "mutable": true
+            },
+            {
+              "name": "proj_weight",
+              "c_name": "proj_weight",
+              "cat": "tensor",
+              "optional": false,
               "role": "weight",
               "dtypes": [],
               "layouts": [
@@ -17545,44 +17820,86 @@
               ]
             },
             {
-              "name": "residual",
-              "c_name": "residual",
+              "name": "norm_weight",
+              "c_name": "norm_weight",
               "cat": "tensor",
-              "optional": true,
-              "role": "activation",
+              "optional": false,
+              "role": "weight",
               "dtypes": [],
               "layouts": [
                 "ND"
               ]
+            },
+            {
+              "name": "output_norm_weight",
+              "c_name": "output_norm_weight",
+              "cat": "tensor",
+              "optional": true,
+              "role": "weight",
+              "dtypes": [],
+              "layouts": [
+                "ND"
+              ],
+              "undefined_means_null": true
             }
           ],
           "outputs": [
             {
-              "name": "y",
-              "c_name": "y",
+              "name": "hidden_states",
+              "c_name": "hidden_states",
               "cat": "tensor",
               "optional": false,
               "role": "activation",
               "dtypes": [],
               "layouts": [
                 "ND"
-              ]
+              ],
+              "mutable": true
+            },
+            {
+              "name": "prefix_out",
+              "c_name": "prefix_out",
+              "cat": "tensor",
+              "optional": false,
+              "role": "activation",
+              "dtypes": [],
+              "layouts": [
+                "ND"
+              ],
+              "mutable": true
+            },
+            {
+              "name": "materialized",
+              "c_name": "materialized",
+              "cat": "tensor",
+              "optional": false,
+              "role": "activation",
+              "dtypes": [],
+              "layouts": [
+                "ND"
+              ],
+              "mutable": true
             }
           ]
         },
         "pinned": false,
         "signature_status": "declared_public_api_not_header_verified",
-        "returns": 1
+        "returns": 3
       },
       "flatten_adapter": {
         "rule": "declared_public_callable_order",
         "input_slots": [
-          "x",
-          "gamma",
-          "residual"
+          "prefix_sum",
+          "addend",
+          "block_residual",
+          "proj_weight",
+          "norm_weight",
+          "output_norm_weight"
         ],
         "output_slots": [
-          "y"
+          "hidden_states",
+          "prefix_out",
+          "materialized"
         ],
         "tensor_list_fill": null,
         "basis": "declared public API slot order; not certified against an unseen capture",
@@ -17594,16 +17911,20 @@
         "surface_kind": "torch_npu_op",
         "supported": false,
         "positional": [
-          "x",
-          "gamma",
-          "residual"
+          "prefix_sum",
+          "addend",
+          "block_residual",
+          "proj_weight",
+          "norm_weight"
         ],
         "keyword": {},
         "tensor_lists": {},
         "metadata_tensors": {},
         "output_buffers": [],
-        "mutable_aliases": [],
-        "returns": 1,
+        "mutable_aliases": [
+          "block_residual"
+        ],
+        "returns": 3,
         "multi_rank_required": false,
         "preconditions": null,
         "limitation": "declared public API without a pinned single-op reproducer",
@@ -18954,6 +19275,8 @@
       "backend_kind": "cann_aclnn",
       "upstream_abi": "aclnnAttnResFwd",
       "candidates": [
+        "npu_attn_res_fwd",
+        "attn_res_fwd",
         "attn_res_prefix"
       ],
       "extra_modules": [],
@@ -18973,7 +19296,7 @@
       "canonical": true,
       "collective": false,
       "catalog_operator": "AttnResFwd",
-      "catalog_abi_id": "sha256:993c06481c0ba875316f92a7d4f6aebf7c70f34012cc4134d11a60984907fd6f",
+      "catalog_abi_id": "sha256:6fc1f68599d1bbcee8fc8f04252993d59f44f1433e8c10d6a9dd5dd1a73eb923",
       "c_abi_slots": {
         "kind": "torch_schema",
         "symbol": "aclnnAttnResFwd",
@@ -20503,6 +20826,7 @@
       "backend_kind": "cann_aclnn",
       "upstream_abi": "aclnnHcPost",
       "candidates": [
+        "npu_hc_post",
         "hc_post"
       ],
       "extra_modules": [],
@@ -20522,7 +20846,7 @@
       "canonical": true,
       "collective": false,
       "catalog_operator": "HcPost",
-      "catalog_abi_id": "sha256:1663f38e8c4052ff61a2a315fd87c9556a481a61e7d526f14e7fd8a24486752d",
+      "catalog_abi_id": "sha256:93077df87ebabc41a57f083d27664dc9f9cfbe1d358a4961a9954766c36abe5e",
       "c_abi_slots": {
         "kind": "torch_schema",
         "symbol": "aclnnHcPost",
@@ -20548,6 +20872,9 @@
       "backend_kind": "cann_aclnn",
       "upstream_abi": "aclnnHcPre",
       "candidates": [
+        "npu_hc_pre_v2",
+        "npu_hc_pre_v3",
+        "npu_hc_pre",
         "hc_pre"
       ],
       "extra_modules": [],
@@ -20567,7 +20894,7 @@
       "canonical": true,
       "collective": false,
       "catalog_operator": "HcPre",
-      "catalog_abi_id": "sha256:1db80e6e442196d77a6a4781d37e3463d511f08f8273f471b6b6133afb80fb78",
+      "catalog_abi_id": "sha256:3c5b3a6ccdb74ff2b50a592f2113875f294cdd387043dcf12df8df447d1cabdc",
       "c_abi_slots": {
         "kind": "torch_schema",
         "symbol": "aclnnHcPre",
@@ -21563,10 +21890,13 @@
       "backend_kind": "vllm_ascend_csrc",
       "upstream_abi": "mhc_hc_combine_kernel",
       "candidates": [
-        "mhc_stream_mix"
+        "npu_mhc_stream_mix",
+        "mhc_stream_mix",
+        "hc_gate_mix",
+        "qwen4_exp_ascend_hc_gate_mix"
       ],
       "extra_modules": [
-        "vllm_ascend.ops"
+        "vllm_ascend.ops.triton.qwen4_exp.hc"
       ],
       "supported_archs": [
         "A2",
