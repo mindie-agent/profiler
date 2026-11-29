@@ -21,7 +21,7 @@ def main(argv=None):
         description="Stream-extract a deduplicated kernel and tensor-shape catalogue from existing captures.",
     )
     parser.add_argument("--manifest", default=None, help="read-only source manifest JSON (<= 1 MiB)")
-    parser.add_argument("--root", action="append", default=[], metavar="DIR",
+    parser.add_argument("--root", "--remote-root", dest="root", action="append", default=[], metavar="DIR",
                         help="capture root (repeatable); synthesizes an in-memory manifest")
     parser.add_argument("--output-dir", required=True, help="destination directory for kernels.sqlite and variants.jsonl")
     parser.add_argument("--source-timeout-s", type=float, default=300, help="per-source scan deadline in seconds (default: 300)")

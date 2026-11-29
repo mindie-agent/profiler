@@ -22,7 +22,7 @@ import sys
 import time
 from mindie_profiler.process_memory import peak_rss_bytes
 
-from mindie_profiler.decode_segmentation import auto_segment_decode_forwards, _norm, _norm_start, _anchor, _Row, is_aicpu_controller
+from decode_segmentation import auto_segment_decode_forwards, _norm, _norm_start, _anchor, _Row, is_aicpu_controller
 from mindie_profiler.events import Observation, QueryStats, SourceRef, Window
 from mindie_profiler.normalized import kernel_rows, shapes, row_from_event
 from mindie_profiler.native_tensor_abi import native_tensor_contract

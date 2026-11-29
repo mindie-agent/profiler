@@ -1192,7 +1192,7 @@ def test_round3_astra_10_to_18_closure(monkeypatch) -> None:
             {"torch_npu": v1_npu, "device": {"ordinal": 0}, "soc_arch": "A3"},
         )
 
-    # #14: incre_flash_attention uneven tokens (3 across 2 seqs) & fusion_attention causal batched pairs (2x2 -> 6).
+    # #14: incre_flash_attention uneven tokens (3 across 2 seqs, per-seq kv_len=10) & fusion_attention causal batched pairs (2x2 -> 6).
     torch.calls.clear()
     ifa_ctx = _make_context(torch, arch="A5")
     ifa_ctx["_actual_shape"] = {}
@@ -1204,8 +1204,9 @@ def test_round3_astra_10_to_18_closure(monkeypatch) -> None:
     )()
     _n, ifa_args, ifa_kw = [c for c in torch.calls if c[0] == "npu_fused_infer_attention_score"][-1]
     assert ifa_args[0].shape == (2, 2, 512)
+    assert ifa_args[1].shape == (2, 10, 128)
     assert ifa_kw["actual_seq_lengths"] == [2, 1] and sum(ifa_kw["actual_seq_lengths"]) == 3
-    assert ifa_kw["actual_seq_lengths_kv"] == [5, 5]
+    assert ifa_kw["actual_seq_lengths_kv"] == [10, 10]
     assert ifa_ctx["_actual_shape"]["q_len"] == 2 and ifa_ctx["_actual_shape"]["actual_seq_lengths"] == [2, 1]
 
     torch.calls.clear()
@@ -1214,7 +1215,7 @@ def test_round3_astra_10_to_18_closure(monkeypatch) -> None:
     ops.build_operator_enqueue(
         torch,
         {"builder": "fusion_attention", "dtype": "bf16", "causal": True,
-         "shape": {"tokens": 4, "sequences": 2, "heads": 4, "kv_heads": 1, "head_dim": 128, "seq_len": 4}},
+         "shape": {"tokens": 4, "sequences": 2, "heads": 4, "kv_heads": 1, "head_dim": 128, "seq_len": 2}},
         fa_ctx,
     )()
     _n, _fa_a, fa_kw = [c for c in torch.calls if c[0] == "npu_fusion_attention"][-1]

@@ -13,9 +13,9 @@ from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
 
-from mindie_profiler.body_matrix_contracts import (
+from mindie_profiler.observed_contracts.matrix import (
     matrix_contract_diagnostic, matrix_contract_scope, observed_matrix_contract)
-from mindie_profiler.body_moe_contracts import moe_fusion_contract, moe_fusion_scope
+from mindie_profiler.observed_contracts.moe import moe_fusion_contract, moe_fusion_scope
 from mindie_profiler.native_tensor_abi import native_tensor_contract, native_tensor_diagnostic
 from mindie_profiler.normalized import kernel_rows
 

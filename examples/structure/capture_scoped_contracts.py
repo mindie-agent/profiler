@@ -18,8 +18,8 @@ from collections import Counter
 from dataclasses import dataclass
 from math import ceil
 from capture_scoped_geometry import local_expert_rows, routing_basis
-from mindie_profiler.body_matrix_contracts import observed_matrix_contract
-from mindie_profiler.body_moe_contracts import moe_fusion_contract
+from mindie_profiler.observed_contracts.matrix import observed_matrix_contract
+from mindie_profiler.observed_contracts.moe import moe_fusion_contract
 from mindie_profiler.native_tensor_abi import (
     native_tensor_contract, native_tensor_diagnostic)
 ALLTOALL_KIND = "vllm_ascend_alltoall_tp_slice"

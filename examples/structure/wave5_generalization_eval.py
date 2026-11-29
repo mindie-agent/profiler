@@ -35,7 +35,8 @@ import sys
 import tempfile
 import time
 
-from mindie_profiler import decode_segmentation
+import decode_segmentation
+import mindie_profiler
 from mindie_profiler.events import PARSER_VERSION
 import mindie_sim
 from runtime_identity import simulator_identity
@@ -76,14 +77,15 @@ def _bounded_workers(value: int) -> int:
 
 
 _PARSER_SOURCES = ("decode_segmentation.py", "decode_active_event.py", "communication_bounds.py", "events.py", "prefill.py")
+_LOCAL_PARSER_SOURCES = frozenset({"decode_segmentation.py", "decode_active_event.py", "prefill.py"})
 
 
 def _parser_identity(prof_root: Path | None = None, struct_dir: Path | None = None) -> str:
-    prof_root = prof_root or Path(decode_segmentation.__file__).resolve().parent
-    struct_dir = struct_dir or STRUCT_DIR
+    prof_root = prof_root or Path(mindie_profiler.__file__).resolve().parent
+    struct_dir = struct_dir or Path(decode_segmentation.__file__).resolve().parent
     digest = sha256(PARSER_VERSION.encode("utf-8"))
     for name in _PARSER_SOURCES:
-        mod_path = (struct_dir if name == "prefill.py" else prof_root) / name
+        mod_path = (struct_dir if name in _LOCAL_PARSER_SOURCES else prof_root) / name
         payload = mod_path.read_bytes()
         if not payload:
             raise ValueError(f"parser source is empty: {mod_path}")

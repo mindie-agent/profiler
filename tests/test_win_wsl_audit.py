@@ -12,7 +12,8 @@ from unittest import mock
 
 import pytest
 
-from mindie_profiler import _host_exec, kernel_inventory, native_capture_shm, tensor_cast_provider, vllm_online_evidence
+from mindie_profiler import _host_exec, kernel_inventory, native_capture_shm
+from tests import vllm_online_evidence
 
 
 def test_normalize_git_repo_arg_strips_only_safe_extended_prefixes(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -145,22 +146,6 @@ def test_which_native_skips_pe_and_preserves_timeout_on_posix_and_windows(
     with mock.patch("mindie_profiler._host_exec.os.stat", side_effect=TimeoutError("posix stat deadline")):
         with pytest.raises(TimeoutError, match="posix stat deadline"):
             _host_exec.which_native("git", path=str(lin_dir))
-
-
-def test_tensor_cast_run_git_executes_resolved_native_binary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(tensor_cast_provider, "which_native", lambda cmd: "/usr/bin/git")
-    captured: dict[str, object] = {}
-
-    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        captured["cmd"] = cmd
-        captured["kwargs"] = kwargs
-        return subprocess.CompletedProcess(cmd, 0, stdout="a" * 40 + "\n", stderr="")
-
-    monkeypatch.setattr(tensor_cast_provider.subprocess, "run", fake_run)
-    commit = tensor_cast_provider.read_source_commit(tmp_path)
-    assert commit == "a" * 40
-    assert isinstance(captured["cmd"], list) and captured["cmd"][0] == "/usr/bin/git"
-    assert captured["kwargs"]["encoding"] == "utf-8"
 
 
 def _pid_alive(pid: int) -> bool:

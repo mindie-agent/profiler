@@ -32,13 +32,12 @@ module never writes workspace state, reads ``.vaws-local``, or imports VAWS.
 
 from __future__ import annotations
 
-import argparse
 import errno
 import http.client
 import json
 import os
+import re
 import socket
-import sys
 import tempfile
 import threading
 import uuid
@@ -51,7 +50,6 @@ from urllib.parse import urlsplit
 from .collect_transport import (
     RECONCILE_SCHEMA, mark_unknown, reconcile_identity as _reconcile_identity,
 )
-from .events import ProfilerUsageError
 
 SCHEMA_VERSION = "mindie-profiler-window/1"
 CONTROL_SCHEMA = "mindie-profile-control/1"
@@ -230,8 +228,21 @@ def _as_injection(value: ProfileWindowInjection | Mapping[str, Any]) -> ProfileW
     )
 
 
+_DISALLOWED_URL_CHARS_RE = re.compile(r"[\x00-\x20\x7f]")
+_STDLIB_HTTP_CONNECTION = http.client.HTTPConnection
+
+
+def _has_disallowed_url_chars(value: str) -> bool:
+    return bool(_DISALLOWED_URL_CHARS_RE.search(value)) or any(ch.isspace() for ch in value)
+
+
 def _endpoint_parts(endpoint: str) -> tuple[Any, list[dict[str, str]]]:
     issues: list[dict[str, str]] = []
+    if _has_disallowed_url_chars(endpoint):
+        return None, [{
+            "code": "endpoint_invalid",
+            "message": "endpoint must not contain whitespace or control characters",
+        }]
     try:
         parts = urlsplit(endpoint)
     except ValueError as exc:
@@ -240,10 +251,29 @@ def _endpoint_parts(endpoint: str) -> tuple[Any, list[dict[str, str]]]:
         issues.append({"code": "endpoint_scheme", "message": "endpoint must be http or https"})
     if not parts.hostname:
         issues.append({"code": "endpoint_host", "message": "endpoint has no host"})
+    elif _has_disallowed_url_chars(parts.hostname):
+        issues.append({"code": "endpoint_host", "message": "endpoint host must not contain whitespace or control characters"})
+    else:
+        try:
+            parts.hostname.encode("ascii")
+        except UnicodeEncodeError:
+            try:
+                parts.hostname.encode("idna")
+            except UnicodeError as exc:
+                issues.append({"code": "endpoint_host", "message": f"invalid endpoint host: {exc}"})
+    if parts.path and (_has_disallowed_url_chars(parts.path) or not parts.path.isascii()):
+        issues.append({"code": "endpoint_path", "message": "endpoint path contains disallowed characters"})
     if parts.username or parts.password:
         issues.append({"code": "endpoint_userinfo", "message": "endpoint must not carry userinfo"})
     if parts.query or parts.fragment:
         issues.append({"code": "endpoint_query", "message": "endpoint must not carry query or fragment"})
+    try:
+        port = parts.port
+    except ValueError as exc:
+        issues.append({"code": "endpoint_port", "message": str(exc)})
+    else:
+        if port is not None and port <= 0:
+            issues.append({"code": "endpoint_port", "message": "endpoint port must be in 1..65535"})
     if issues:
         return None, issues
     return parts, []
@@ -387,10 +417,21 @@ def post_profile_action(
     target = _action_url(endpoint, action)
     result["target"] = target
     connection_class = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
-    connection = connection_class(parts.hostname, port, timeout=timeout)
+    connection: Any = None
     try:
+        connection = connection_class(parts.hostname, port, timeout=timeout)
+        orig_send = (
+            getattr(connection, "send", None)
+            if isinstance(connection, _STDLIB_HTTP_CONNECTION)
+            else None
+        )
+        if callable(orig_send):
+            def _tracked_send(data: Any) -> Any:
+                result["sent"] = True
+                return orig_send(data)
+
+            connection.send = _tracked_send  # type: ignore[method-assign]
         connection.connect()
-        result["sent"] = True
         connection.request(
             "POST",
             path,
@@ -401,6 +442,7 @@ def post_profile_action(
                 "User-Agent": "mindie-profiler-window/1",
             },
         )
+        result["sent"] = True
         response = connection.getresponse()
         raw = response.read(max_response_bytes + 1)
         body, truncated = _body_excerpt(raw, max_response_bytes)
@@ -432,13 +474,24 @@ def post_profile_action(
                 request_id=request_id, action=action, endpoint=endpoint,
                 execution_id=execution_id, started_at=started_at,
             )
+    except http.client.InvalidURL as exc:
+        result["error"] = {
+            "code": "endpoint_invalid",
+            "message": f"{type(exc).__name__}: {exc}",
+        }
     except (http.client.RemoteDisconnected, http.client.BadStatusLine, http.client.IncompleteRead, http.client.HTTPException) as exc:
-        mark_unknown(
-            result, code="response_lost",
-            message=f"{type(exc).__name__}: {exc}",
-            request_id=request_id, action=action, endpoint=endpoint,
-            execution_id=execution_id, started_at=started_at,
-        )
+        if result["sent"]:
+            mark_unknown(
+                result, code="response_lost",
+                message=f"{type(exc).__name__}: {exc}",
+                request_id=request_id, action=action, endpoint=endpoint,
+                execution_id=execution_id, started_at=started_at,
+            )
+        else:
+            result["error"] = {
+                "code": "request_failed",
+                "message": f"{type(exc).__name__}: {exc}",
+            }
     except (ConnectionRefusedError, socket.gaierror) as exc:
         if result["sent"]:
             # ``getresponse()`` may refuse/close after the POST reached the
@@ -469,7 +522,8 @@ def post_profile_action(
         else:
             result["error"] = {"code": "transport_failed", "message": str(exc)}
     finally:
-        connection.close()
+        if connection is not None:
+            connection.close()
         result["finished_at"] = _utc_now()
     return result
 
@@ -542,21 +596,31 @@ class ProfileController:
     @classmethod
     def from_receipt(cls, path: str | Path, *, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> "ProfileController":
         data = load_receipt(path)
+        raw_check = data.get("window_check")
+        if raw_check is not None and not isinstance(raw_check, Mapping):
+            raise ValueError("receipt window_check must be a JSON object")
+        raw_injection = raw_check.get("injection") if isinstance(raw_check, Mapping) else {}
+        if raw_injection is not None and not isinstance(raw_injection, Mapping):
+            raise ValueError("receipt window_check.injection must be a JSON object")
+        inj = raw_injection or {}
         injection = ProfileWindowInjection(
-            enabled=bool((data.get("window_check") or {}).get("injection", {}).get("enabled")),
-            framework=str((data.get("window_check") or {}).get("injection", {}).get("framework") or "vllm"),
-            profiler=str((data.get("window_check") or {}).get("injection", {}).get("profiler") or "torch"),
+            enabled=bool(inj.get("enabled")),
+            framework=str(inj.get("framework") or "vllm"),
+            profiler=str(inj.get("profiler") or "torch"),
             profile_dir=str(data.get("profile_dir") or ""),
             endpoint=str(data.get("endpoint") or ""),
             execution_id=str(data.get("execution_id") or ""),
-            api_server_count=(data.get("window_check") or {}).get("injection", {}).get("api_server_count"),
-            export_type=(data.get("window_check") or {}).get("injection", {}).get("export_type"),
+            api_server_count=inj.get("api_server_count"),
+            export_type=inj.get("export_type"),
             source="receipt",
         )
+        raw_actions = data.get("actions")
+        if raw_actions is not None and not isinstance(raw_actions, list):
+            raise ValueError("receipt actions must be a JSON list")
         controller = cls(injection, timeout=timeout, receipt_path=path, persist=False)
         controller.state = str(data.get("state") or controller.state)
         controller.pending_unknown = data.get("pending_unknown")
-        controller.actions = list(data.get("actions") or [])
+        controller.actions = list(raw_actions or [])
         controller.window_check = data.get("window_check") or controller.window_check
         controller.last_error = data.get("last_error")
         return controller
@@ -727,57 +791,6 @@ def load_receipt(path: str | Path) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError("receipt must be a JSON object")
     return value
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--endpoint", required=True)
-    parser.add_argument("--execution-id", required=True)
-    parser.add_argument("--profile-dir", required=True)
-    parser.add_argument("--action", choices=ALLOWED_ACTIONS, required=True)
-    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SECONDS)
-    parser.add_argument("--receipt")
-    parser.add_argument("--profiler-config", default=None)
-    return parser
-
-
-def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    receipt = Path(args.receipt) if args.receipt else None
-    if receipt is not None and receipt.is_file():
-        retained = load_receipt(receipt)
-        mismatches = [
-            field for field in ("endpoint", "execution_id")
-            if str(retained.get(field) or "") != str(getattr(args, field))
-        ]
-        if mismatches:
-            raise ProfilerUsageError(
-                "receipt does not match the CLI "
-                + "/".join(mismatches)
-                + f": receipt={ {field: retained.get(field) for field in mismatches}!r}"
-            )
-        controller = ProfileController.from_receipt(
-            receipt, timeout=args.timeout)
-    else:
-        if args.profiler_config:
-            injection = profile_window_from_serve_args(
-                ["--profiler-config", args.profiler_config],
-                endpoint=args.endpoint,
-                execution_id=args.execution_id,
-            )
-        else:
-            injection = ProfileWindowInjection(
-                enabled=True, framework="vllm", profiler="torch", profile_dir=args.profile_dir,
-                endpoint=args.endpoint, execution_id=args.execution_id, source="cli",
-            )
-        controller = ProfileController(injection, timeout=args.timeout, receipt_path=args.receipt)
-    result = controller.start() if args.action == "start_profile" else controller.stop()
-    print(json.dumps(result, ensure_ascii=False))
-    return 0 if result["status"] == "ok" else 1
-
-
-if __name__ == "__main__":
-    sys.exit(main())
 
 
 __all__ = [

@@ -26,7 +26,7 @@
 
 from __future__ import annotations
 
-import argparse, hashlib, json, math, os, uuid
+import argparse, hashlib, json, math, os, sys, uuid
 from collections.abc import Mapping, Sequence
 from functools import lru_cache
 from pathlib import Path
@@ -38,6 +38,15 @@ from .fabric_probe_fit import (
     PROFILE_SCHEMA, fit_calibrated_fabric_profile, parse_fabric_probe_samples,
 )
 from .fabric_probe_supervisor import render_fabric_probe_script, supervise_probe_processes
+from .lease_receipt import (
+    LEASE_USAGE_EXIT_CODE,
+    LeaseReceiptError,
+    add_lease_arguments,
+    effective_allowed_phy_ids,
+    lease_receipt_metadata,
+    resolve_lease_overlay,
+    scoped_lease_env,
+)
 from .repro_values import bounded_count, bounded_mapping, bounded_sequence, load_cli_json
 
 _PRESETS_PATH = Path(__file__).parent / "knowledge" / "fabric_probe_presets.json"
@@ -1017,7 +1026,7 @@ def build_fabric_probe_plan_from_args(args: argparse.Namespace) -> dict[str, Any
     topology = load_cli_json(args.topology) if args.topology else None
     from .bench.abi import resolve_allowed_phy_ids
 
-    resolved = resolve_allowed_phy_ids(args.allowed_phy_ids)
+    resolved = resolve_allowed_phy_ids(effective_allowed_phy_ids(args))
     phy_ids = list(resolved) if resolved else None
     return build_fabric_probe_plan(
         world_size=args.world_size,
@@ -1055,13 +1064,43 @@ def main(argv: list[str] | None = None) -> int:
     ):
         parser.add_argument(flag, default=None)
     parser.add_argument("--nnodes", type=int, default=None)
-    parser.add_argument("--node-rank", type=int, default=0)
+    parser.add_argument("--node-rank", type=int, default=None)
     parser.add_argument("--master-port", type=int, default=None)
     parser.add_argument("--allow-cpu-smoke", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--output", "-o", default=None)
+    add_lease_arguments(parser)
     args = parser.parse_args(list(argv or ()))
+    try:
+        lease_overlay = resolve_lease_overlay(args)
+    except LeaseReceiptError as exc:
+        print(f"mindie-profiler fabric-probe: {exc}", file=sys.stderr)
+        return LEASE_USAGE_EXIT_CODE
+    if lease_overlay is not None:
+        if args.allowed_phy_ids is None:
+            args.allowed_phy_ids = lease_overlay["ascend_rt_visible_devices"]
+        if args.nnodes is None and lease_overlay["has_gang"]:
+            args.nnodes = lease_overlay["nnodes"]
+        if args.node_rank is None and lease_overlay["has_gang"]:
+            args.node_rank = lease_overlay["node_rank"]
+        if args.master_addr is None and lease_overlay["master_addr"]:
+            args.master_addr = lease_overlay["master_addr"]
+        if args.master_port is None and lease_overlay["master_port"] is not None:
+            args.master_port = lease_overlay["master_port"]
+        if args.nodes is None and args.placement is None and lease_overlay["nnodes"] > 1:
+            args.nodes = lease_overlay["nnodes"]
+    with scoped_lease_env(lease_overlay):
+        return _execute_fabric_probe_cli(args, lease_overlay=lease_overlay)
+
+
+def _execute_fabric_probe_cli(
+    args: argparse.Namespace,
+    *,
+    lease_overlay: Mapping[str, Any] | None = None,
+) -> int:
     plan = build_fabric_probe_plan_from_args(args)
+    if lease_overlay is not None:
+        plan["lease"] = lease_receipt_metadata(lease_overlay)
     if args.emit_bench_plan:
         bench_plan = fabric_plan_to_bench_plan_v2(plan, sku=args.sku or "declared")
         Path(args.emit_bench_plan).write_text(
@@ -1079,13 +1118,14 @@ def main(argv: list[str] | None = None) -> int:
             json.dumps(bench_plan, indent=2, sort_keys=True, allow_nan=False) + "\n",
         )
         eff_nnodes = int(args.nnodes) if args.nnodes is not None else int(os.environ.get("NNODES") or 1)
+        eff_node_rank = int(args.node_rank) if args.node_rank is not None else int(os.environ.get("NODE_RANK") or 0)
         cli_argv = [
             "--plan", str(plan_target),
             "--campaign-dir", str(args.campaign_dir),
             "--stage", "s1_joint",
             "--world-size", str(int(plan["world_size"])),
             "--nnodes", str(eff_nnodes),
-            "--node-rank", str(int(args.node_rank)),
+            "--node-rank", str(eff_node_rank),
         ]
         if args.master_addr:
             cli_argv.extend(["--master-addr", str(args.master_addr)])
@@ -1098,6 +1138,12 @@ def main(argv: list[str] | None = None) -> int:
                 "--allowed-phy-ids",
                 ",".join(str(int(v)) for v in plan["allowed_phy_ids"]),
             ])
+        if args.lease_file is not None:
+            cli_argv.extend(["--lease-file", str(args.lease_file)])
+        if args.lease_json is not None:
+            cli_argv.extend(["--lease-json", str(args.lease_json)])
+        if args.fence_token is not None:
+            cli_argv.extend(["--fence-token", str(int(args.fence_token))])
         if args.allow_cpu_smoke:
             cli_argv.append("--allow-cpu-smoke")
         if args.dry_run:
@@ -1110,9 +1156,13 @@ def main(argv: list[str] | None = None) -> int:
         payload = emit_fabric_probe_script(
             plan, output_path=args.script, sku=args.sku or "declared"
         )
+        if lease_overlay is not None:
+            payload = {**payload, "lease": lease_receipt_metadata(lease_overlay)}
     if args.samples:
         records = parse_fabric_probe_samples(Path(args.samples).read_text(encoding="utf-8"))
         payload = fit_calibrated_fabric_profile(plan, records)
+        if lease_overlay is not None:
+            payload = {**payload, "lease": lease_receipt_metadata(lease_overlay)}
         if args.output is None:
             print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False))
             return 0 if payload["status"] == "calibrated" else _EXIT_ERR

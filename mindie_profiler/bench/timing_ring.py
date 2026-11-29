@@ -25,7 +25,13 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from ..events import ProfilerUsageError
 from .abi import bind_device, measure_memory, vram_budget
-from .operators_common import _account_alloc_bytes
+from .operators_common import (
+    _account_alloc_bytes,
+    _is_live_torch_npu_runtime,
+    bootstrap_vllm_ascend_custom_op_env,
+    ensure_triton_device_properties,
+    ensure_vllm_ascend_custom_ops,
+)
 from .profiles import profile_section
 
 CONTEXT_SCHEMA = "mindie-bench-context/1"
@@ -39,6 +45,8 @@ CACHELINE_BYTES = int(_CFG["cacheline_bytes"])
 GEMM_LOCK_SIZE = int(_CFG["gemm_lock_size"])
 GEMM_LOCK_REPEATS = int(_CFG["gemm_lock_repeats"])
 BLOCKER_UNIT_SIZE = int(_CFG["blocker_unit_size"])
+BLOCKER_UNIT_SIZES = tuple(int(v) for v in (_CFG.get("blocker_unit_sizes") or (BLOCKER_UNIT_SIZE,)))
+_BLOCKER_MIN_UNIT_SIZE = int(_CFG["blocker_min_unit_size"])
 L2_RING_MULTIPLE = int(_CFG["l2_ring_multiple"])
 DEFAULT_SLOT_BYTES = int(_CFG["default_slot_bytes"])
 _ROUND_US = int(_CFG["round_us_digits"])
@@ -296,6 +304,21 @@ class ColdRing:
         )
         return sliced, {**receipt, "slice_bytes": size, "view_fallback": fallback}
 
+    def release_hot(self, *, max_retained_bytes: int | None = None) -> bool:
+        """Drop oversized hot-control storage between cases so peak allocations never stick."""
+        if self._hot_buffer is None:
+            return False
+        limit = (
+            int(self.plan["slot_stride_bytes"])
+            if max_retained_bytes is None
+            else max(0, int(max_retained_bytes))
+        )
+        if self._hot_capacity <= limit:
+            return False
+        self._hot_buffer = None
+        self._hot_capacity = 0
+        return True
+
     def close(self) -> None:
         self._buffer = None
         self._hot_buffer = None
@@ -313,12 +336,20 @@ class ColdRing:
 
 
 def make_blocker_unit_op(
-    torch: Any, ordinal: int, *, size: int = BLOCKER_UNIT_SIZE
+    torch: Any,
+    ordinal: int,
+    *,
+    size: int = BLOCKER_UNIT_SIZE,
+    cap_bytes: int = 0,
 ) -> Callable[[], Any]:
     dtype = getattr(torch, "bfloat16", None)
     device = f"npu:{int(ordinal)}"
-    left = torch.randn(size, size, dtype=dtype, device=device)
-    right = torch.randn(size, size, dtype=dtype, device=device)
+    eff_size = max(_BLOCKER_MIN_UNIT_SIZE, int(size))
+    if int(cap_bytes) > 0:
+        while eff_size > _BLOCKER_MIN_UNIT_SIZE and eff_size * eff_size * BF16_ELEMENT_BYTES * 2 > int(cap_bytes):
+            eff_size //= 2
+    left = torch.randn(eff_size, eff_size, dtype=dtype, device=device)
+    right = torch.randn(eff_size, eff_size, dtype=dtype, device=device)
     matmul = getattr(torch, "mm", None) or getattr(torch, "matmul", None)
     if not callable(matmul):
         raise ProfilerUsageError("bench_blocker_unit_unavailable: torch.mm is absent")
@@ -410,6 +441,15 @@ def build_admitted_context(
 ) -> dict[str, Any]:
     """Bind, admit the S0 envelope, lock clocks and size the cold ring."""
     torch_npu = torch_npu if torch_npu is not None else getattr(torch, "npu", None)
+    bootstrap_ctx = {
+        "torch": torch,
+        "torch_npu": torch_npu,
+        "allow_cpu_smoke": bool(allow_cpu_smoke),
+    }
+    if not allow_cpu_smoke:
+        if _is_live_torch_npu_runtime(torch, bootstrap_ctx):
+            bootstrap_vllm_ascend_custom_op_env(allow_cpu_smoke=False)
+        ensure_vllm_ascend_custom_ops(torch, bootstrap_ctx)
     binding = bind_device(
         torch=torch,
         torch_npu=torch_npu,
@@ -418,6 +458,8 @@ def build_admitted_context(
         resolver=resolver,
         sparse_visible_devices=sparse_visible_devices,
     )
+    if not allow_cpu_smoke:
+        ensure_triton_device_properties(torch, bootstrap_ctx)
     memory = measure_memory(torch_npu, binding["ordinal"], torch=torch)
     if free_bytes is not None:
         memory = {
@@ -477,10 +519,36 @@ def close_context(context: Mapping[str, Any]) -> None:
     ring = context.get("ring")
     if isinstance(ring, ColdRing):
         ring.close()
+    if isinstance(context, dict):
+        graph_rt = context.pop("_graph_runtime", None)
+        closer = getattr(graph_rt, "close", None)
+        if callable(closer):
+            try:
+                closer()
+            except TimeoutError:
+                raise
+            except Exception:
+                pass
+        context.pop("blocker", None)
+        context.pop("blocker_unit_op", None)
+    torch_handle = context.get("torch")
+    for holder in (
+        getattr(torch_handle, "npu", None) if torch_handle is not None else None,
+        context.get("torch_npu"),
+    ):
+        cleaner = getattr(holder, "empty_cache", None) if holder is not None else None
+        if callable(cleaner):
+            try:
+                cleaner()
+                break
+            except TimeoutError:
+                raise
+            except Exception:
+                continue
 
 
 __all__ = [
-    "CONTEXT_SCHEMA", "ColdRing", "HOT_CONTROL_OFFSET", "RING_SCHEMA",
-    "build_admitted_context", "close_context", "cold_ring_plan",
+    "BLOCKER_UNIT_SIZES", "CONTEXT_SCHEMA", "ColdRing", "HOT_CONTROL_OFFSET",
+    "RING_SCHEMA", "build_admitted_context", "close_context", "cold_ring_plan",
     "lock_clock", "make_blocker_unit_op", "resolve_l2_bytes",
 ]

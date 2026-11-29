@@ -28,18 +28,16 @@ No subprocess, network, lock, sleep, or unbounded read.  At most
 ``max_files`` files and ``max_header_bytes`` per header are examined.
 
 [Side-Effect Policy]
-The model directory is opened read-only.  This module only returns data; its
-CLI writes JSON to stdout and never modifies model files.
+The model directory is opened read-only.  This module only returns data and
+never modifies model files; CLI usage is exposed via ``mindie-profiler memory weights``.
 """
 
 from __future__ import annotations
 
-import argparse
 import json
 import math
 import stat
 import struct
-import sys
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -205,8 +203,29 @@ def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+_HEADER_LEN_FMT = "<Q"
+_HEADER_LEN_BYTES = struct.calcsize(_HEADER_LEN_FMT)
+
+
 def _header_path(path: str | Path) -> Path:
     return Path(path)
+
+
+def _read_exact(handle: Any, size: int) -> bytes:
+    """Read up to ``size`` bytes from an unbuffered binary stream without over-reading."""
+    chunks: list[bytes] = []
+    remaining = size
+    while remaining > 0:
+        chunk = handle.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    if not chunks:
+        return b""
+    if len(chunks) == 1:
+        return chunks[0]
+    return b"".join(chunks)
 
 
 def read_safetensors_header(
@@ -230,22 +249,22 @@ def read_safetensors_header(
         size = file_path.stat().st_size
         if not stat.S_ISREG(file_path.stat().st_mode):
             raise SafetensorsError(f"not a regular file: {file_path}")
-        with file_path.open("rb") as handle:
-            prefix = handle.read(8)
-            if len(prefix) != 8:
+        with file_path.open("rb", buffering=0) as handle:
+            prefix = _read_exact(handle, _HEADER_LEN_BYTES)
+            if len(prefix) != _HEADER_LEN_BYTES:
                 raise SafetensorsError(f"truncated length prefix: {file_path}")
-            (header_len,) = struct.unpack("<Q", prefix)
+            (header_len,) = struct.unpack(_HEADER_LEN_FMT, prefix)
             if header_len == 0:
                 raise SafetensorsError(f"empty header: {file_path}")
             if header_len > max_header_bytes:
                 raise SafetensorsError(
                     f"header length {header_len} exceeds bound {max_header_bytes}: {file_path}"
                 )
-            if header_len > size - 8:
+            if header_len > size - _HEADER_LEN_BYTES:
                 raise SafetensorsError(
-                    f"header length {header_len} exceeds file payload size {size - 8}: {file_path}"
+                    f"header length {header_len} exceeds file payload size {size - _HEADER_LEN_BYTES}: {file_path}"
                 )
-            raw = handle.read(header_len)
+            raw = _read_exact(handle, header_len)
     except TimeoutError:
         raise
     except OSError as exc:
@@ -259,7 +278,7 @@ def read_safetensors_header(
     if not isinstance(header, dict):
         raise SafetensorsError(f"header is not a JSON object: {file_path}")
     if with_sizes:
-        return header, header_len + 8, size - header_len - 8
+        return header, header_len + _HEADER_LEN_BYTES, size - header_len - _HEADER_LEN_BYTES
     return header
 
 
@@ -506,19 +525,33 @@ def classify_shard_strategy(name: str, category: str) -> str:
     raise UnresolvedShardError([name], categories={name: category})
 
 
+def _resolve_ep(
+    tp: int,
+    dp: int,
+    ep: int | None,
+    enable_expert_parallel: bool,
+) -> int:
+    if not _is_int(tp) or tp <= 0:
+        raise ValueError("tp must be a positive integer")
+    if not _is_int(dp) or dp <= 0:
+        raise ValueError("dp must be a positive integer")
+    if ep is not None:
+        if not _is_int(ep) or ep <= 0:
+            raise ValueError("ep must be a positive integer")
+        return ep
+    return tp * dp if enable_expert_parallel else tp
+
+
 def compute_per_device_bytes(
     tensors: Iterable[Mapping[str, Any]],
     *,
     tp: int = 1,
     dp: int = 1,
+    ep: int | None = None,
     enable_expert_parallel: bool = False,
 ) -> dict[str, Any]:
     """Sum inferred per-device bytes for already-classified tensors."""
-    if not _is_int(tp) or tp <= 0:
-        raise ValueError("tp must be a positive integer")
-    if not _is_int(dp) or dp <= 0:
-        raise ValueError("dp must be a positive integer")
-    ep = tp * dp if enable_expert_parallel else tp
+    ep = _resolve_ep(tp, dp, ep, enable_expert_parallel)
     total = 0.0
     per_device = 0.0
     categories: dict[str, dict[str, Any]] = {}
@@ -601,6 +634,7 @@ def inspect_weights(
     *,
     tp: int = 1,
     dp: int = 1,
+    ep: int | None = None,
     enable_expert_parallel: bool = False,
     max_header_bytes: int = DEFAULT_MAX_HEADER_BYTES,
     max_files: int = DEFAULT_MAX_FILES,
@@ -608,6 +642,7 @@ def inspect_weights(
     include_tensors: bool = True,
 ) -> dict[str, Any]:
     """Inspect every top-level ``*.safetensors`` file in read-only mode."""
+    effective_ep = _resolve_ep(tp, dp, ep, enable_expert_parallel)
     root = Path(model_dir)
     result: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -618,6 +653,7 @@ def inspect_weights(
         "unit": "byte",
         "tp": tp,
         "dp": dp,
+        "ep": effective_ep,
         "enable_expert_parallel": bool(enable_expert_parallel),
         "files": [],
         "tensors": [],
@@ -705,7 +741,7 @@ def inspect_weights(
         return result
 
     per_device = compute_per_device_bytes(
-        all_tensors, tp=tp, dp=dp, enable_expert_parallel=enable_expert_parallel
+        all_tensors, tp=tp, dp=dp, ep=ep, enable_expert_parallel=enable_expert_parallel
     )
     result.update({
         "status": "ok" if not result["errors"] else "partial",
@@ -723,36 +759,6 @@ def inspect_weights(
         "tensors": all_tensors if include_tensors else [],
     })
     return result
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("model_dir")
-    parser.add_argument("--tp", type=int, default=1)
-    parser.add_argument("--dp", type=int, default=1)
-    parser.add_argument("--enable-expert-parallel", action="store_true")
-    parser.add_argument("--no-tensors", action="store_true")
-    return parser
-
-
-def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    try:
-        result = inspect_weights(
-            args.model_dir,
-            tp=args.tp,
-            dp=args.dp,
-            enable_expert_parallel=args.enable_expert_parallel,
-            include_tensors=not args.no_tensors,
-        )
-    except ValueError as exc:
-        result = {"schema_version": SCHEMA_VERSION, "status": "error", "error": str(exc)}
-    print(json.dumps(result, ensure_ascii=False))
-    return 0 if result.get("status") in ("ok", "partial") else 1
-
-
-if __name__ == "__main__":
-    sys.exit(main())
 
 
 __all__ = [

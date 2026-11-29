@@ -43,10 +43,8 @@ from mindie_profiler import (
     cann_abi,
     repro_retention,
     repro_storage,
-    sources_trace,
     storage_locks,
 )
-from mindie_profiler.events import ProfilerSchemaError
 from mindie_profiler.fabric_probe import build_fabric_probe_plan
 
 import fabric_probe_harness as probe
@@ -223,68 +221,6 @@ def test_stage_artifacts_prunes_expired_slots_opportunistically(tmp_path, monkey
     assert not expired.exists()
     assert Path(result["short_artifact_path"]).is_file()
     assert repro_storage.resolve_repro_artifact(result["artifact_id"])["resolved"] is True
-
-
-def test_failed_index_build_removes_private_database_and_sidecars(tmp_path):
-    trace = tmp_path / "trace_view.json"
-    trace.write_text('[{"name": "kernel_0", "ts": 0},', encoding="utf-8")
-    with pytest.raises(ProfilerSchemaError):
-        sources_trace.build_trace_index(trace)
-    index = sources_trace.index_path_for(trace)
-    assert not index.exists()
-    assert not Path(f"{index}-wal").exists()
-    assert not Path(f"{index}-shm").exists()
-    assert not list(tmp_path.glob(f".{index.name}.tmp.*"))
-    assert not list(tmp_path.glob(".*.tmp.*"))
-
-
-def test_open_index_closes_connection_when_a_pragma_fails(tmp_path, monkeypatch):
-    database = tmp_path / "sidecar.sqlite3"
-    broker = SimpleNamespace(closed=False)
-
-    def broken_execute(*args, **kwargs):
-        raise sqlite3.OperationalError("pragma failed")
-
-    broker.execute = broken_execute
-    broker.close = lambda: broker.__setattr__("closed", True)
-    monkeypatch.setattr(sources_trace.sqlite3, "connect", lambda *args, **kwargs: broker)
-    with pytest.raises(sqlite3.OperationalError, match="pragma failed"):
-        sources_trace._open_index(database)
-    assert broker.closed is True
-
-
-def test_index_wal_is_bounded_and_checkpointed_on_close(tmp_path):
-    database = tmp_path / "sidecar.sqlite3"
-    con = sources_trace._open_index(database)
-    try:
-        assert con.execute("PRAGMA journal_size_limit").fetchone()[0] == (
-            sources_trace.WAL_JOURNAL_SIZE_LIMIT)
-        con.execute("CREATE TABLE payload(value BLOB)")
-        con.execute("INSERT INTO payload VALUES (?)", (b"x" * 200_000,))
-        con.commit()
-    finally:
-        sources_trace._close_index(con)
-    wal = Path(f"{database}-wal")
-    assert not wal.exists() or wal.stat().st_size <= sources_trace.WAL_JOURNAL_SIZE_LIMIT
-
-
-def test_successful_index_build_leaves_a_bounded_wal_and_valid_sidecar(tmp_path):
-    trace = tmp_path / "trace_view.json"
-    trace.write_text(
-        '[{"name": "a", "ts": 0, "dur": 1}, {"name": "b", "ts": 2, "dur": 1}]',
-        encoding="utf-8",
-    )
-    facts = sources_trace.build_trace_index(trace)
-    index = Path(facts["index_path"])
-    assert facts["rebuilt"] is True and facts["event_count"] == 2
-    assert index.is_file()
-    wal = Path(f"{index}-wal")
-    assert not wal.exists() or wal.stat().st_size <= sources_trace.WAL_JOURNAL_SIZE_LIMIT
-    assert sources_trace.index_is_valid(index, trace) is True
-    rebuilt = sources_trace.build_trace_index(trace, force=True)
-    assert rebuilt["rebuilt"] is True
-    index_wal = Path(f"{rebuilt['index_path']}-wal")
-    assert not index_wal.exists() or index_wal.stat().st_size <= sources_trace.WAL_JOURNAL_SIZE_LIMIT
 
 
 def _probe_plan():
@@ -847,140 +783,6 @@ def test_cann_abi_threaded_builds_keep_stable_lock_and_unique_temps(tmp_path, mo
     assert not list(cache.glob(".*.tmp.*"))
     assert (cache / cann_abi._BUILD_LOCK_NAME).is_file()
     assert all(lock_path.is_file() for lock_path in legacy_locks)
-
-
-def test_trace_index_threaded_rebuilds_use_unique_temporary_databases(tmp_path, monkeypatch):
-    trace = tmp_path / "trace_view.json"
-    trace.write_text('[{"name": "a", "ts": 0, "dur": 1}]', encoding="utf-8")
-    builds: list[Path] = []
-    original_build_path = sources_trace._build_path
-
-    def recorded_build_path(index):
-        path = original_build_path(index)
-        builds.append(path)
-        return path
-
-    monkeypatch.setattr(sources_trace, "_build_path", recorded_build_path)
-    results, errors = [], []
-
-    def rebuild():
-        try:
-            results.append(sources_trace.build_trace_index(trace, force=True))
-        except BaseException as exc:  # noqa: BLE001 - surfaced below
-            errors.append(exc)
-
-    threads = [threading.Thread(target=rebuild) for _ in range(2)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(15.0)
-
-    index = sources_trace.index_path_for(trace)
-    assert not errors and len(results) == 2
-    assert len(builds) == 2 and len(set(builds)) == 2
-    assert sources_trace.index_is_valid(index, trace) is True
-    assert not list(tmp_path.glob(f".{index.name}.tmp.*"))
-
-
-# ------------------------------------------------------------ trace fault gates
-def _zombie_trace_build(index: Path, token: str) -> Path:
-    candidate = index.parent / f".{index.name}.tmp.4242.{token}"
-    candidate.write_bytes(b"stale trace build")
-    old = time.time() - 7 * 3600
-    os.utime(candidate, (old, old))
-    return candidate
-
-
-def test_stale_trace_build_with_fresh_wal_or_held_lock_is_not_swept(tmp_path):
-    trace = tmp_path / "trace_view.json"
-    trace.write_text("[]", encoding="utf-8")
-    index = sources_trace.index_path_for(trace)
-    fresh_wal = _zombie_trace_build(index, uuid.uuid4().hex)
-    wal = Path(f"{fresh_wal}-wal")
-    wal.write_bytes(b"fresh write")
-    held = _zombie_trace_build(index, uuid.uuid4().hex)
-    held_lock = Path(f"{held}.lock")
-    started, release = threading.Event(), threading.Event()
-
-    def holder():
-        with storage_locks.exclusive_lock(held_lock, blocking=True):
-            started.set()
-            release.wait(5.0)
-
-    thread = threading.Thread(target=holder)
-    thread.start()
-    assert started.wait(5.0)
-    try:
-        sources_trace.build_trace_index(trace, force=True)
-    finally:
-        release.set()
-        thread.join(5.0)
-
-    assert fresh_wal.exists()
-    assert wal.exists()
-    assert held.exists()
-    assert held_lock.exists()
-
-    sources_trace.build_trace_index(trace, force=True)
-    assert not held.exists()
-    assert not held_lock.exists()
-    assert fresh_wal.exists()  # Its fresh WAL still proves recent activity.
-
-
-@pytest.mark.skipif(os.name == "nt", reason="legacy PID liveness is uncertain on Windows")
-def test_stale_legacy_tokenless_trace_build_is_swept_only_after_its_pid_exits(tmp_path):
-    trace = tmp_path / "trace_view.json"
-    trace.write_text("[]", encoding="utf-8")
-    index = sources_trace.index_path_for(trace)
-    dead = subprocess.Popen([sys.executable, "-c", "pass"])
-    dead.wait(timeout=10)
-    dead_build = tmp_path / f".{index.name}.tmp.{dead.pid}"
-    live_build = tmp_path / f".{index.name}.tmp.{os.getpid()}"
-    old = time.time() - 7 * 3600
-    for candidate in (dead_build, live_build):
-        candidate.write_bytes(b"legacy stale trace build")
-        os.utime(candidate, (old, old))
-    sources_trace.build_trace_index(trace, force=True)
-    assert not dead_build.exists()
-    assert live_build.is_file()
-
-
-@pytest.mark.parametrize("crash_after_replace", [False, True])
-def test_trace_publish_interruption_never_pairs_new_database_with_old_wal(
-        tmp_path, monkeypatch, crash_after_replace):
-    trace = tmp_path / "trace_view.json"
-    trace.write_text('[{"name": "a", "ts": 0, "dur": 1}]', encoding="utf-8")
-    index = sources_trace.index_path_for(trace)
-    con = sqlite3.connect(index)
-    con.execute("CREATE TABLE legacy(value)")
-    con.execute("INSERT INTO legacy VALUES ('old')")
-    con.commit()
-    con.close()
-    stale_wal = Path(f"{index}-wal")
-    stale_wal.write_bytes(b"stale old wal from the previous database")
-    real_replace = os.replace
-
-    def interrupted_replace(src, dst, *args, **kwargs):
-        if Path(dst) == index and ".tmp." in Path(src).name:
-            if crash_after_replace:
-                real_replace(src, dst, *args, **kwargs)
-            raise KeyboardInterrupt("simulated crash during trace publish")
-        return real_replace(src, dst, *args, **kwargs)
-
-    monkeypatch.setattr(sources_trace.os, "replace", interrupted_replace)
-    with pytest.raises(KeyboardInterrupt):
-        sources_trace.build_trace_index(trace, force=True)
-
-    assert not stale_wal.exists()
-    assert not (index.exists() and stale_wal.exists())
-    assert index.exists() is crash_after_replace
-
-    monkeypatch.setattr(sources_trace.os, "replace", real_replace)
-    facts = sources_trace.build_trace_index(trace, force=True)
-    assert facts["rebuilt"] is True
-    assert sources_trace.index_is_valid(index, trace) is True
-    assert not Path(f"{index}-wal").exists()
-    assert not Path(f"{index}-shm").exists()
 
 
 def test_temp_workspace_stays_registered_until_removal_is_confirmed(tmp_path, monkeypatch):

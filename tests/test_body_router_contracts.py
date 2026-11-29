@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from mindie_profiler.body_router_contracts import (
+from mindie_profiler.observed_contracts.matrix import (
     observed_router_contract, router_contract_diagnostic, router_contract_scope,
 )
 from mindie_profiler.normalized import kernel_rows

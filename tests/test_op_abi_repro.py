@@ -72,12 +72,18 @@ from native_abi_fixtures import (
 
 def test_catalog_schema_and_counts():
     summary = catalog_summary()
-    assert summary["schema"] == "mindie-op-api-catalog/2"
+    assert summary["schema"] == "mindie-op-abi-registry/3"
     assert summary["operator_count"] == 53
+    assert summary["builder_count"] == 127
+    assert summary["canonical_builder_count"] == 106
+    assert summary["total_count"] == 180
     assert summary["pinned_signatures"] >= 20
     assert set(summary["padding_modes"]) == {
         "masked_varlen", "grouped_prefix", "full_padded_tensor"}
     assert len(operator_names()) == 53
+    op_abi_ids = {name: catalog_entry(name)["abi_id"] for name in operator_names()}
+    assert len(set(op_abi_ids.values())) == 53
+    assert len({op_abi_ids["HcPre"], op_abi_ids["HcPost"], op_abi_ids["AttnResFwd"]}) == 3
 
 def test_exact_versioned_lookup_and_alias():
     match = catalog_operator("aclnnGroupedMatmulV4", cann_version="9.0")
@@ -247,8 +253,8 @@ def test_r2_missing_and_unverified_versions_are_unknown_abi():
     assert wrong["issues"][0]["code"] == "unknown_abi_unverified_cann_version"
 
 def test_r2_sources_are_sha_pinned_and_flattening_is_declared():
-    catalog = json.loads((Path(__file__).parents[1] / "mindie_profiler"
-                          / "op_api_catalog.json").read_text())
+    catalog = json.loads((Path(__file__).parents[1] / "mindie_profiler" / "data"
+                          / "ascend_op_abi_registry.json").read_text())
     checked = 0
     for name, entry in catalog["operators"].items():
         adapter = entry["flatten_adapter"]
@@ -265,8 +271,8 @@ def test_r2_sources_are_sha_pinned_and_flattening_is_declared():
     assert catalog["source_pins"]["vllm-ascend"]["head"].startswith("6e3299ab49")
 
 def test_r2_surface_kinds_are_separated():
-    catalog = json.loads((Path(__file__).parents[1] / "mindie_profiler"
-                          / "op_api_catalog.json").read_text())
+    catalog = json.loads((Path(__file__).parents[1] / "mindie_profiler" / "data"
+                          / "ascend_op_abi_registry.json").read_text())
     for entry in catalog["operators"].values():
         assert entry["surface"] in {"aclnn_c_api", "torch_npu_op", "vllm_ascend_op",
                                     "hccl_collective"}
@@ -275,8 +281,8 @@ def test_r2_surface_kinds_are_separated():
 
 # ------------------------------------------------------------------- R3
 def test_r3_every_pinned_c_signature_matches_its_header():
-    catalog = json.loads((Path(__file__).parents[1] / "mindie_profiler"
-                          / "op_api_catalog.json").read_text())
+    catalog = json.loads((Path(__file__).parents[1] / "mindie_profiler" / "data"
+                          / "ascend_op_abi_registry.json").read_text())
     checked = 0
     for name, entry in catalog["operators"].items():
         source = entry["sources"][0]

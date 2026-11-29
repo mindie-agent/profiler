@@ -37,7 +37,8 @@ from dsh_scoped_prefill import (
     write_dsh_markdown as _write_markdown,
 )
 from decode import _automatic_scenarios, _model_config, _source, capture_metadata, compact_observation
-from mindie_profiler.decode_segmentation import auto_segment_decode_forwards
+from decode_segmentation import auto_segment_decode_forwards
+from mindie_profiler import events as _profiler_events
 from mindie_profiler.events import PARSER_VERSION
 import mindie_sim
 from mindie_sim.backends.ascend import A3_NODE_RANKS_FULL, normalize_ascend_machine
@@ -487,12 +488,16 @@ _PARSER_SOURCES = (
 )
 
 
+_LOCAL_PARSER_SOURCES = frozenset({"decode_segmentation.py", "decode_active_event.py"})
+
+
 def _parser_identity(prof_root: Path | None = None) -> str:
     if prof_root is None:
-        prof_root = Path(auto_segment_decode_forwards.__code__.co_filename).resolve().parent
+        prof_root = Path(_profiler_events.__file__).resolve().parent
+    struct_root = Path(auto_segment_decode_forwards.__code__.co_filename).resolve().parent
     digest = sha256(PARSER_VERSION.encode("utf-8"))
     for name in _PARSER_SOURCES:
-        mod_path = prof_root / name
+        mod_path = (struct_root if name in _LOCAL_PARSER_SOURCES else prof_root) / name
         payload = mod_path.read_bytes()
         if not payload:
             raise ValueError(f"parser source is empty: {mod_path}")

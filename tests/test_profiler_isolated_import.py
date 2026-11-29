@@ -1,28 +1,26 @@
-"""Isolated-import and modeling-inputs bundle contract tests.
+"""Isolated-import and standalone firewall contract tests.
 
 [Role]
-  Prove that ``mindie_profiler``, its CLI shim, and ``modeling_inputs`` import
-  under ``python -I`` without ``mindie_sim``, and pin bundle extraction/writes.
+  Prove that ``mindie_profiler`` and its CLI shim import under ``python -I``
+  without ``mindie_sim``, and enforce the zero-private-``mindie_sim`` firewall.
 
 [Invariants]
   * The subprocess path contains only this repository; no site package or
     ``mindie_sim`` import is allowed to satisfy the import.
-  * Extracted observations preserve names, shapes, dtypes and durations.
+  * ``mindie_profiler`` carries zero ``mindie-sim`` hard dependency and zero
+    private ``mindie_sim.*`` imports.
 
 [Timeouts & Locks]
   Subprocess imports use a 10s timeout; no locks or sleeps.
 
 [Side-Effect Policy]
-  The subprocess only imports/prints.  Bundle writes target pytest ``tmp_path``.
+  The subprocess only imports/prints; read-only AST inspection over the repo.
 """
 from __future__ import annotations
 
-import json
 from pathlib import Path
 import subprocess
 import sys
-
-from mindie_profiler import modeling_inputs as mi
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -37,15 +35,15 @@ def _isolated(code: str) -> subprocess.CompletedProcess:
     )
 
 
-def test_isolated_python_import_of_package_cli_and_modeling_inputs():
+def test_isolated_python_import_of_package_and_cli():
     code = (
         "import sys; "
         f"sys.path.insert(0, {str(REPO_ROOT)!r}); "
         "import mindie_profiler; "
-        "import mindie_profiler.modeling_inputs as m; "
+        "from mindie_profiler.hardware_presets import HardwareSpec; "
         "from mindie_profiler.cli import main; "
         "assert 'mindie_sim' not in sys.modules; "
-        "assert m.SCHEMA_VERSION == 'mindie-modeling-inputs/1'; "
+        "assert HardwareSpec.from_sku('a3').peak_flops_per_s > 0; "
         "assert callable(main); "
         "print('ISOLATED_IMPORT_OK')"
     )
@@ -54,51 +52,13 @@ def test_isolated_python_import_of_package_cli_and_modeling_inputs():
     assert proc.stdout.strip() == "ISOLATED_IMPORT_OK"
 
 
-def test_operator_family_classification_is_deterministic():
-    assert mi.classify_operator_family("aclnnMatMul") == "matmul"
-    assert mi.classify_operator_family("aclnnGroupedMatmul") == "matmul"
-    assert mi.classify_operator_family("aclnnAdd") == "elementwise"
-    assert mi.classify_operator_family("aclnnRmsNorm") == "rmsnorm"
-    assert mi.classify_operator_family("HcomAllReduce") == "communication"
-    assert mi.classify_operator_family("vendor::unknown_kernel") == "unknown"
-    assert set(mi.OPERATOR_FAMILIES) >= {"matmul", "rmsnorm", "elementwise", "copy"}
-
-
-def test_extract_and_write_modeling_inputs_bundle(tmp_path):
-    source = [
-        {"name": "aclnnMatMul", "input_shapes": '"2,4,8"', "input_dtypes": "DT_BF16",
-         "input_formats": "ND", "duration_ns": 120, "rank": 0, "device_id": 0},
-        {"operator_name": "aclnnRelu", "shape": [2, 4, 8], "dtype": "float16", "duration": 30},
-    ]
-    bundle = mi.extract_modeling_inputs(source)
-
-    assert isinstance(bundle, mi.ModelingInputsBundle)
-    assert bundle.schema_version == mi.SCHEMA_VERSION
-    assert len(bundle) == 2
-    assert bundle.observations[0].family == "matmul"
-    assert bundle.observations[0].shape == (2, 4, 8)
-    assert bundle.observations[0].dtype == "bfloat16"
-    assert bundle.observations[0].duration_ns == 120
-    assert bundle.observations[1].family == "elementwise"
-
-    target = mi.write_modeling_inputs_bundle(bundle, tmp_path / "modeling-inputs.json")
-    payload = json.loads(Path(target).read_text(encoding="utf-8"))
-    assert payload["schema_version"] == mi.SCHEMA_VERSION
-    assert payload["observation_count"] == 2
-    assert [item["family"] for item in payload["observations"]] == ["matmul", "elementwise"]
-
-    round_trip = mi.extract_modeling_inputs(tmp_path / "modeling-inputs.json")
-    assert len(round_trip) == 2
-    assert round_trip.observations[0].name == "aclnnMatMul"
-
-
 def test_profiler_standalone_zero_mindie_sim_dependency_firewall():
     import ast
     import tomllib
-    from mindie_profiler import body_moe_contracts
+    from mindie_profiler.observed_contracts import moe as moe_contracts
 
-    assert callable(body_moe_contracts.moe_fusion_contract)
-    assert callable(body_moe_contracts.moe_fusion_scope)
+    assert callable(moe_contracts.moe_fusion_contract)
+    assert callable(moe_contracts.moe_fusion_scope)
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     deps = list(pyproject.get("project", {}).get("dependencies", []))
@@ -135,7 +95,6 @@ def test_profiler_standalone_zero_mindie_sim_dependency_firewall():
         "sys.meta_path.insert(0, _BlockSim())\n"
         f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
         "from mindie_profiler import hardware_presets, observed_contracts, native_abi_model\n"
-        "from mindie_profiler.sim_modeling_provider import MindieSimModelingProvider\n"
         "from mindie_profiler.sim_structure_ingress import subgraph_efficiency_summary\n"
         "from mindie_profiler.cli_advisor import doctor_report\n"
         "import mindie_profiler.bench\n"
@@ -144,7 +103,6 @@ def test_profiler_standalone_zero_mindie_sim_dependency_firewall():
         "peaks = hardware_presets.resolve_hardware_peaks('Ascend910_9362')\n"
         "assert peaks['hbm_peak_bytes_per_s'] == 1.6e12\n"
         "assert callable(observed_contracts.observed_contract)\n"
-        "assert MindieSimModelingProvider().available() is True\n"
         "plan, err = native_abi_model.build_plan({\n"
         "    'api': {'namespace': 'aclnn', 'entry': 'aclnnMatmul'},\n"
         "    'tensors': {\n"
@@ -165,4 +123,3 @@ def test_profiler_standalone_zero_mindie_sim_dependency_firewall():
     proc = _isolated(code)
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "STANDALONE_FIREWALL_OK"
-

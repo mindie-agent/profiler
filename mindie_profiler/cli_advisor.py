@@ -1,20 +1,14 @@
-"""Product advisor commands: ``version``, ``doctor`` and ``remote-guide``.
+"""Product advisor commands: ``version`` and ``doctor``.
 
 [Role]
-  Publish machine-readable package/environment readiness and the exact
-  in-place remote workflow for multi-GB Ascend captures, plus confined bundle
-  staging for a remote host.
+  Publish machine-readable package and environment readiness for Ascend
+  profiling capture and offline analysis.
 [Invariants]
   * No command imports ``torch``/``torch_npu`` or initializes a CANN context.
-  * ``remote-guide`` never recommends copying raw ``msprof`` directories and
-    emits the complete C16 ``export-sim-case`` argv (phase and runtime facts).
-  * ``--stage-dir`` refuses ``/``, ``$HOME``, the current directory and the
-    package/repository source; only an owned leaf is created and populated.
 [Timeouts & Locks]
   Bounded local metadata reads only; no locks, network or subprocesses.
 [Side-Effect Policy]
-  ``doctor``/``version`` write nothing; ``remote-guide`` writes only the
-  explicitly requested confined stage directory.
+  ``doctor`` and ``version`` write nothing.
 """
 from __future__ import annotations
 
@@ -28,7 +22,6 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from . import __version__
-from .events import ProfilerUsageError
 
 PACKAGE_NAME = "mindie-profiler"
 
@@ -53,14 +46,36 @@ def _host_ram_gib() -> float | None:
 
 def _catalog_facts() -> dict[str, Any]:
     try:
-        from .op_api_registry import operator_names
+        from .op_api_registry import catalog_summary
 
-        names = operator_names()
-        return {"present": True, "operator_count": len(names)}
+        summary = catalog_summary()
+        return {
+            "present": True,
+            "schema": summary["schema"],
+            "operator_count": summary["operator_count"],
+            "builder_count": summary["builder_count"],
+            "canonical_builder_count": summary["canonical_builder_count"],
+            "total_count": summary["total_count"],
+        }
     except TimeoutError:
         raise
-    except Exception as exc:  # missing/invalid packaged catalog is degraded
-        return {"present": False, "operator_count": 0, "error": type(exc).__name__}
+    except Exception as exc:  # missing/invalid packaged registry is degraded
+        return {"present": False, "operator_count": 0, "builder_count": 0, "error": type(exc).__name__}
+
+
+def _has_submodule(search_locations: Any, fullname: str) -> bool:
+    if sys.modules.get(fullname) is not None:
+        return True
+    if not search_locations:
+        return False
+    import importlib.machinery
+
+    try:
+        return importlib.machinery.PathFinder.find_spec(fullname, list(search_locations)) is not None
+    except TimeoutError:
+        raise
+    except (ImportError, OSError, ValueError):
+        return False
 
 
 def _sim_facts() -> dict[str, Any]:
@@ -86,12 +101,13 @@ def _sim_facts() -> dict[str, Any]:
         raise
     except Exception:
         ver = None
+    locs = spec.submodule_search_locations
     return {
         "installed": True,
         "optional": True,
         "version": ver,
-        "structure_api_ready": importlib.util.find_spec("mindie_sim.structure") is not None,
-        "cohort_comparison_ready": importlib.util.find_spec("mindie_sim.cohort_accuracy") is not None,
+        "structure_api_ready": _has_submodule(locs, "mindie_sim.structure"),
+        "cohort_comparison_ready": _has_submodule(locs, "mindie_sim.cohort_accuracy"),
     }
 
 
@@ -144,133 +160,6 @@ def doctor_report() -> dict[str, Any]:
     }
 
 
-def _protected_stage_roots() -> list[tuple[Path, bool]]:
-    cwd = Path.cwd().resolve()
-    return [
-        (Path("/").resolve(), False),
-        (Path.home().resolve(), False),
-        (cwd, True),
-        (Path(__file__).resolve().parent, True),
-        (cwd / "mindie_profiler", True),
-    ]
-
-
-def _validate_stage_dir(value: str) -> Path:
-    candidate = Path(value).expanduser().resolve()
-    for protected, subtree in _protected_stage_roots():
-        if candidate == protected or (subtree and protected in candidate.parents):
-            raise ProfilerUsageError(
-                f"refusing to stage into a protected root: {candidate}")
-    if candidate.suffix == ".py":
-        raise ProfilerUsageError(f"refusing to stage onto a Python source file: {candidate}")
-    if candidate.exists() and not candidate.is_dir():
-        raise ProfilerUsageError(f"stage directory is not a directory: {candidate}")
-    return candidate
-
-
-def _stage_bundle(stage_dir: str) -> dict[str, Any]:
-    target = _validate_stage_dir(stage_dir)
-    package = Path(__file__).resolve().parent
-    destination = target / "mindie_profiler"
-    destination.mkdir(parents=True, exist_ok=True)
-    (destination / "knowledge").mkdir(parents=True, exist_ok=True)
-    copied = 0
-    for source in sorted(package.glob("*.py")):
-        shutil.copy2(source, destination / source.name)
-        copied += 1
-    for name in ("op_api_catalog.json",):
-        source = package / name
-        if source.is_file():
-            shutil.copy2(source, destination / name)
-            copied += 1
-    for source in sorted((package / "knowledge").glob("*.json")):
-        shutil.copy2(source, destination / "knowledge" / source.name)
-        copied += 1
-    for pattern in ("_cann9_capture_*.c", "_cann9_capture_*.h"):
-        for source in sorted(package.glob(pattern)):
-            shutil.copy2(source, destination / source.name)
-            copied += 1
-    return {"stage_dir": str(target), "destination": str(destination), "files": copied}
-
-
-def _export_argv(root: str, model: str, hardware: str, sequences: int) -> list[str]:
-    return [
-        "export-sim-case", root, "--rank", "auto",
-        "--model", model, "--hardware", hardware, "--tp", "8",
-        "--phase", "decode",
-        "--concurrency", str(sequences), "--prompt-tokens", "4096", "--output-tokens", "128",
-        "--max-num-seqs", str(sequences), "--max-num-batched-tokens", "32",
-        "--max-model-len", "8192", "--kv-block-size", "128",
-        "--enable-chunked-prefill", "--output", "/tmp/sim_case.json",
-    ]
-
-
-def remote_guide_report(
-    root: str, *, stage_dir: str | None = None, ranks: int = 8,
-    model: str = "qwen3.5-35b-a3b", hardware: str = "a3",
-) -> dict[str, Any]:
-    staged = _stage_bundle(stage_dir) if stage_dir else None
-    sequence_count = max(1, int(ranks))
-    inventory = ["inventory", "--root", root, "--jobs", "auto",
-                 "--output", "/tmp/prof_inventory.json"]
-    analyze = ["analyze", "--root", root, "--auto-step", "--jobs", "auto",
-               "--hardware", hardware, "--output", "/tmp/prof_summary.json"]
-    export = _export_argv(root, model, hardware, sequence_count)
-    structure = ["structure", "/tmp/sim_case.json", "--phase", "decode", "--tokens", "1",
-                 "--sequences", str(sequence_count), "--context", "4096",
-                 "--output", "/tmp/structure.json"]
-    closed_loop = ["analyze", "--root", root, "--auto-step", "--structure",
-                   "/tmp/structure.json", "--sim-case", "/tmp/sim_case.json",
-                   "--phase", "decode", "--tokens", "1", "--sequences",
-                   str(sequence_count), "--context", "4096",
-                   "--output", "/tmp/closed_loop.json"]
-    return {
-        "status": "ok",
-        "bundle_staged": bool(staged),
-        "stage": staged,
-        "remote_profiler_execution_guide": {
-            "anti_pattern_warning": (
-                "NEVER copy raw multi-GB msprof / ASCEND_PROFILER_OUTPUT directories "
-                "over SCP/SFTP. Always run inventory, analyze, and export-sim-case "
-                "IN-PLACE on the remote Ascend host/container and transfer only the "
-                "resulting KB-sized JSON summaries."),
-            "step_1_discover_and_inventory_in_place": {
-                "tool": "mcp__mindie-tools__remote-dev__remote_bash",
-                "argv": inventory,
-                "command": "mindie-profiler " + " ".join(inventory),
-            },
-            "step_2_steady_state_analyze_in_place": {
-                "tool": "mcp__mindie-tools__remote-dev__remote_bash",
-                "argv": analyze,
-                "command": "mindie-profiler " + " ".join(analyze),
-            },
-            "step_3_export_sim_case_in_place": {
-                "tool": "mcp__mindie-tools__remote-dev__remote_bash",
-                "argv": export,
-                "command": "mindie-profiler " + " ".join(export),
-            },
-            "step_4_closed_loop_sim_predict_and_cohort_compare": {
-                "forward": [
-                    "mindie-sim predict /tmp/sim_case.json",
-                    "mindie-sim efficiency /tmp/sim_case.json",
-                ],
-                "reverse_structure": {
-                    "argv": structure,
-                    "command": "mindie-sim " + " ".join(structure),
-                },
-                "reverse_analyze": {
-                    "argv": closed_loop,
-                    "command": "mindie-profiler " + " ".join(closed_loop),
-                },
-                "transfer": "pull only /tmp/sim_case.json (< 30 KB) with remote_read/scp",
-            },
-            "compute_placement": (
-                "Run heavy multi-SKU sweeps with --jobs auto on the remote multi-core "
-                "host; retain large profiling captures on their source host."),
-        },
-    }
-
-
 def version_main(argv: Sequence[str] | None = None) -> int:
     raw = list(argv or ())
     report = version_report()
@@ -286,29 +175,7 @@ def doctor_main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
-def remote_guide_main(argv: Sequence[str] | None = None) -> int:
-    import argparse
-
-    parser = argparse.ArgumentParser(
-        prog="mindie-profiler remote-guide",
-        description="Print in-place remote profiling guidance; never copy raw captures.")
-    parser.add_argument("--root", required=True, help="remote capture directory")
-    parser.add_argument("--stage-dir", default=None, help="confined local bundle directory")
-    parser.add_argument("--ranks", type=int, default=8, help="declared sequence/rank count")
-    parser.add_argument("--model", default="qwen3.5-35b-a3b", help="declared catalog model")
-    parser.add_argument("--hardware", default="a3", help="declared Ascend SKU/alias")
-    args = parser.parse_args(list(argv or ()))
-    return _emit_guide(args)
-
-
-def _emit_guide(args: Any) -> int:
-    _json_print(remote_guide_report(
-        args.root, stage_dir=args.stage_dir, ranks=args.ranks,
-        model=args.model, hardware=args.hardware))
-    return 0
-
-
 __all__ = [
-    "doctor_main", "doctor_report", "remote_guide_main", "remote_guide_report",
+    "doctor_main", "doctor_report",
     "version_main", "version_report",
 ]

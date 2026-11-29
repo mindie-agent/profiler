@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from mindie_profiler.body_fusion_contracts import (
+from mindie_profiler.observed_contracts.fusion import (
     observed_fusion_contract, fusion_contract_diagnostic, fusion_contract_scope,
 )
 from mindie_profiler.native_tensor_abi import native_tensor_contract

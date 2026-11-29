@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from mindie_profiler.decode_segmentation import _Row, _anchor, _query_geometry, auto_segment_decode_forwards
+from examples.structure.decode_segmentation import _Row, _anchor, _query_geometry, auto_segment_decode_forwards
 from mindie_profiler.normalized import kernel_rows
 from mindie_profiler.tensor_contracts import observed_contract, observed_contract_scope
 

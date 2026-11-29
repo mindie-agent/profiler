@@ -32,7 +32,7 @@ from mindie_profiler.sim_structure_ingress import (
     resolve_case_geometry, subgraph_efficiency_summary,
 )
 from mindie_profiler.sql import open_readonly, string_ids_map
-from mindie_profiler.sources_trace import build_trace_index, query_trace_events
+from mindie_profiler.sources_trace import _ns_from_us, iter_trace_events
 from mindie_profiler.structure_cohorts import CohortAccumulator
 from mindie_profiler.wait_provenance import WaitOverlapIndex
 
@@ -256,14 +256,18 @@ def test_receipt_state_is_restored_before_persist_and_stop_is_sent(
                 "endpoint": endpoint, "execution_id": kwargs["execution_id"]}
 
     monkeypatch.setattr(collect, "post_profile_action", fake_action)
-    assert collect.main([
-        "--endpoint", injection.endpoint, "--execution-id", "exec",
-        "--profile-dir", "/tmp/p", "--action", "stop_profile",
-        "--receipt", str(receipt)]) == 0
+    from mindie_profiler import cli_capture
+
+    monkeypatch.setattr(cli_capture, "post_profile_action", fake_action)
+    assert cli_capture.main([
+        "http", "stop", "--endpoint", injection.endpoint, "--execution-id", "exec",
+        "--profile-dir", "/tmp/p", "--receipt", str(receipt)]) == 0
     assert calls == ["stop_profile"]
 
 
 def test_receipt_mismatch_is_explicit(tmp_path):
+    from mindie_profiler import cli_capture
+
     receipt = tmp_path / "receipt.json"
     controller = ProfileController(
         ProfileWindowInjection(
@@ -274,10 +278,9 @@ def test_receipt_mismatch_is_explicit(tmp_path):
     controller.state = "open"
     controller._persist()
     with pytest.raises(ProfilerUsageError, match="receipt does not match"):
-        collect.main([
-            "--endpoint", "http://127.0.0.1:9", "--execution-id", "other",
-            "--profile-dir", "/tmp/p", "--action", "stop_profile",
-            "--receipt", str(receipt)])
+        cli_capture.main([
+            "http", "stop", "--endpoint", "http://127.0.0.1:9", "--execution-id", "other",
+            "--profile-dir", "/tmp/p", "--receipt", str(receipt)])
 
 
 def test_lost_response_after_send_is_unknown(monkeypatch):
@@ -337,7 +340,7 @@ def test_steps_file_preserves_decimal_microsecond_boundaries(tmp_path):
     assert window.end_ns == 1794498607945365529
 
 
-def test_trace_points_and_numeric_string_ts_survive_the_index(tmp_path):
+def test_trace_points_and_numeric_string_ts_survive_streaming(tmp_path):
     trace = tmp_path / "trace_view.json"
     trace.write_text(json.dumps([
         {"name": "flow_start", "ph": "s", "ts": "1763456164889915.460",
@@ -347,13 +350,11 @@ def test_trace_points_and_numeric_string_ts_survive_the_index(tmp_path):
         {"name": "kernel", "ph": "X", "ts": 1763456164889915.460,
          "dur": 10, "pid": 1, "tid": 2},
     ]), encoding="utf-8")
-    index = build_trace_index(trace)["index_path"]
-    rows = query_trace_events(
-        index, start_ns=1763456164889915460,
-        end_ns=1763456164890000001, limit=10)
-    assert [row["name"] for row in rows] == ["flow_start", "kernel", "flow_end"]
-    assert rows[0]["ts"] is not None and rows[0]["end_ns"] is None
-    assert rows[2]["ts"] is not None
+    rows = list(iter_trace_events(trace))
+    assert [row["name"] for row in rows] == ["flow_start", "flow_end", "kernel"]
+    assert _ns_from_us(rows[0]["ts"]) == 1763456164889915460
+    assert _ns_from_us(rows[1]["ts"]) == 1763456164890000000
+    assert _ns_from_us(rows[2]["ts"]) == 1763456164889915500
 
 
 def test_sql_interrupt_is_not_an_empty_string_map():
@@ -415,16 +416,6 @@ def test_zero_duration_join_after_idle_gap_keeps_true_overlap():
         diagnostic = diagnose_region(region)
         assert diagnostic.code == "OK"
         assert diagnostic.overlap_pct == 100.0
-
-
-def test_aclgraph_cli_exits_nonzero_on_failed_tool(capsys):
-    from mindie_profiler.aclgraph_mcp import main
-
-    assert main([
-        "--tool", "aclgraph_diagnose",
-        "--args-json", '{"region": {"nodes": []}}']) == 1
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["ok"] == 0 and payload["err"] == "EREGION"
 
 
 def test_native_capture_caps_cold_shim_build_to_remaining_budget(monkeypatch):
@@ -841,7 +832,7 @@ def test_r3_unregistered_qualified_sku_never_falls_back_to_default_bandwidth():
 
 
 def test_r3_hardware_spec_rejects_unimplemented_fp8_on_a3():
-    from mindie_profiler.modeling_inputs import HardwareSpec
+    from mindie_profiler.hardware_presets import HardwareSpec
 
     with pytest.raises(ProfilerUsageError, match="hardware_compute_dtype_unsupported"):
         HardwareSpec.from_sku("Ascend910_9392", dtype="fp8_e4m3")
@@ -1020,10 +1011,7 @@ def test_r3_correlate_auto_step_ignores_skipped_second_rank_without_steps(tmp_pa
     assert result["rank_selection"]["skipped_ranks"] == ["rank_1"]
 
 
-def test_r3_trace_instant_zero_dur_and_nan_decimal_timestamp(tmp_path, monkeypatch):
-    from mindie_profiler import sources_trace_stream
-    from mindie_profiler.sources_trace import build_trace_index, query_trace_events
-
+def test_r3_trace_instant_zero_dur_and_nan_decimal_timestamp(tmp_path):
     trace = tmp_path / "trace_view.json"
     trace.write_text(
         '[{"name":"inst","ph":"i","ts":10.0,"dur":0,"pid":1,"tid":1,'
@@ -1031,15 +1019,10 @@ def test_r3_trace_instant_zero_dur_and_nan_decimal_timestamp(tmp_path, monkeypat
         '{"name":"exact","ph":"X","ts":1794498607945364.529,"dur":1.0,"pid":1,"tid":1}]\n',
         encoding="utf-8",
     )
-    facts = build_trace_index(trace)
-    idx = facts["index_path"]
-    assert query_trace_events(idx, start_ns=0, end_ns=10_000, name_pattern="inst") == []
-    right = query_trace_events(idx, start_ns=10_000, end_ns=20_000, name_pattern="inst")
-    assert len(right) == 1 and right[0]["ts_ns"] == 10_000
-
-    exact = query_trace_events(idx, name_pattern="exact")
-    assert len(exact) == 1
-    assert exact[0]["ts_ns"] == 1794498607945364529
+    rows = list(iter_trace_events(trace))
+    assert [row["name"] for row in rows] == ["inst", "exact"]
+    assert _ns_from_us(rows[0]["ts"]) == 10_000
+    assert _ns_from_us(rows[1]["ts"]) == 1794498607945364529
 
 
 def test_r3_derived_outer_timeout_caps_cold_shim_compilation(monkeypatch):
@@ -1089,7 +1072,7 @@ def test_r4_sku_prefix_digit_host_and_token_range_description():
 
 
 def test_r4_mxfp8_resolves_fp8_cube_on_a5_and_fails_on_a3():
-    from mindie_profiler.modeling_inputs import HardwareSpec
+    from mindie_profiler.hardware_presets import HardwareSpec
 
     a5 = HardwareSpec.from_sku("Ascend950DT_9581", dtype="w8a8_mxfp8")
     assert a5.peak_flops_per_s == pytest.approx(865.0752e12)

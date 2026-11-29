@@ -23,8 +23,8 @@ from pathlib import Path
 
 import pytest
 
-from mindie_profiler.decode_active_event import _MAX_POOL_ENTRIES
-from mindie_profiler.decode_segmentation import (
+from examples.structure.decode_active_event import _MAX_POOL_ENTRIES
+from examples.structure.decode_segmentation import (
     _FieldShare, _Row, _active_event, _communication_bounds, _head, _norm, _scope,
     auto_segment_decode_forwards,
 )

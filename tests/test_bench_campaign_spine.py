@@ -550,7 +550,10 @@ def test_campaign_diff_and_builder_catalog_export(tmp_path, capsys):
     assert abi.main(["--export-builders"]) == 0
     exported = json.loads(capsys.readouterr().out)
     assert exported["schema"] == operators.BUILDERS_CATALOG_SCHEMA
+    assert exported["registry_schema"] == "mindie-op-abi-registry/3"
     assert exported["builder_count"] == len(operators.BUILDER_SPECS)
+    assert isinstance(exported["builders"], list)
+    assert isinstance(exported["builders_by_id"], dict)
 
 
 def test_bench_package_has_zero_mindie_sim_imports():
@@ -692,13 +695,16 @@ def test_builder_export_determinism_zero_legacy_refs_and_dev_zero_ctx(capsys, tm
     assert out_a == out_b
     catalog = json.loads(out_a)
     assert catalog["schema"] == operators.BUILDERS_CATALOG_SCHEMA
+    assert catalog["registry_schema"] == "mindie-op-abi-registry/3"
     assert catalog["builder_count"] == 127 == len(operators.BUILDER_SPECS)
     assert catalog["backends"] == list(operators.HARDWARE_USABLE_ABI_BACKENDS)
-    builder_ids = list(catalog["builders"].keys())
+    assert isinstance(catalog["builders"], list)
+    assert [item["builder_id"] for item in catalog["builders"]] == sorted(operators.BUILDER_SPECS)
+    builder_ids = list(catalog["builders_by_id"].keys())
     assert builder_ids == sorted(operators.BUILDER_SPECS)
-    # Independent frozen SHA-256 lock of the canonical 1916caa builder catalog
+    # Independent frozen SHA-256 lock of the unified v3 builder catalog export
     canon_bytes = json.dumps(catalog, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    assert hashlib.sha256(canon_bytes).hexdigest() == "87a4ae2c61dc2b8b5f73cce5496eeffd9d2ab695fa6cb08197159942b165bf30"
+    assert hashlib.sha256(canon_bytes).hexdigest() == "6f912032b2198f046ed0efa5e64bd3b8be57c3d8454ce0d8f3e1a82b25c09482"
 
     repo_root = Path(__file__).resolve().parents[1]
     retired_files = (

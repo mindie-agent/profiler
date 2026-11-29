@@ -251,7 +251,7 @@ def test_r4_13_a2_int8_mc2_combine_forwards_comm_alg_to_setup_dispatch_and_combi
 
 
 def test_r4_14_multi_query_causal_incre_flash_attention_binds_right_aligned_mask() -> None:
-    """#14: Multi-query causal incre_flash_attention binds right-aligned mask & sparse_mode=3 (14 pairs)."""
+    """#14: Multi-query causal incre_flash_attention binds right-aligned mask & sparse_mode=3 with per-seq kv_len."""
     torch = _StubTorch()
     triu_diagonals: list[int] = []
 
@@ -282,14 +282,16 @@ def test_r4_14_multi_query_causal_incre_flash_attention_binds_right_aligned_mask
     ops.build_operator_enqueue(torch, case, ctx)()
     _n, args, kw = [c for c in torch.calls if c[0] == "npu_fused_infer_attention_score"][-1]
     assert args[0].shape == (2, 2, 512)
+    assert args[1].shape == (2, 10, 128)
     assert kw["actual_seq_lengths"] == [2, 1]
-    assert kw["actual_seq_lengths_kv"] == [5, 5]
+    assert kw["actual_seq_lengths_kv"] == [10, 10]
     assert kw["sparse_mode"] == 3
     assert kw["atten_mask"].shape == (2048, 2048)
     assert kw["atten_mask"].dtype == _DT_UINT8
     assert triu_diagonals == [1]
     assert ctx["_actual_shape"]["sparse_mode"] == 3
-    assert ctx["_actual_shape"]["query_key_pairs"] == 14
+    # Per-seq kv_len=10 with q_lens=[2, 1]: right-aligned causal pairs = (9 + 10) + 10 = 29.
+    assert ctx["_actual_shape"]["query_key_pairs"] == 29
     assert timing.estimate_working_set_bytes(case) >= 2048 * 2048
 
 

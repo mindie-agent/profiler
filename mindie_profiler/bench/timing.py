@@ -37,7 +37,13 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from ..events import ProfilerUsageError
 from .abi import parse_allowed_phy_ids
-from .operators_common import FA_CAUSAL_MASK_BYTES
+from .operators_common import (
+    FA_CAUSAL_MASK_BYTES,
+    OP_CFG,
+    dim_int,
+    resolve_indexer_head_dims,
+    resolve_kv_sequence_geometry,
+)
 from .operators_recurrent_state import chunk_kda_working_set_bytes, indexed_kda_working_set_bytes
 from .profiles import profile_section
 from .timing_ring import (
@@ -72,11 +78,26 @@ REPEATS = int(_CFG["repeats"])
 BLOCKER_TARGET_MS = float(_CFG["blocker_target_ms"])
 BLOCKER_MAX_REPEATS = int(_CFG["blocker_max_repeats"])
 BLOCKER_UNIT_SIZE = int(_CFG["blocker_unit_size"])
+BLOCKER_MAX_HOLD_MS = float(_CFG["blocker_max_hold_ms"])
 _BLOCKER_CAL_WARMUPS = int(_CFG["blocker_cal_warmups"])
 _BLOCKER_CAL_BURST = int(_CFG["blocker_cal_burst"])
+_BLOCKER_DEVICE_HOST_RATIO = float(_CFG["blocker_device_host_ratio"])
+_BLOCKER_SAFETY_FACTOR = float(_CFG["blocker_safety_factor"])
+_BLOCKER_ADAPT_UTIL_RATIO = float(_CFG["blocker_adapt_util_ratio"])
+_BLOCKER_QUAL_MARGIN = float(_CFG["blocker_qual_margin"])
+_BLOCKER_MAX_RETRIES = int(_CFG["blocker_max_retries"])
+_BLOCKER_MAX_BURST_REPEATS = int(_CFG["blocker_max_burst_repeats"])
+_BLOCKER_BIMODAL_MIN_ENQUEUE_US = float(_CFG["blocker_bimodal_min_enqueue_us"])
+_BLOCKER_BIMODAL_HOST_FLOOR_RATIO = float(_CFG["blocker_bimodal_host_floor_ratio"])
+_BLOCKER_BIMODAL_TAIL_RATIO = float(_CFG["blocker_bimodal_tail_ratio"])
+_BLOCKER_BIMODAL_CV_PCT = float(_CFG["blocker_bimodal_cv_pct"])
+_BLOCKER_HOST_FLOOR_LOW_RATIO = float(_CFG["blocker_host_floor_low_ratio"])
+_BLOCKER_HOST_FLOOR_HIGH_RATIO = float(_CFG["blocker_host_floor_high_ratio"])
+_BLOCKER_HOST_FLOOR_DROP_RATIO = float(_CFG["blocker_host_floor_drop_ratio"])
 _HOST_DISPATCH_SATURATION_RATIO = float(_CFG["host_dispatch_saturation_ratio"])
 _CAL_LOW_RATIO = float(_CFG["blocker_cal_low_ratio"])
 _CAL_HIGH_RATIO = float(_CFG["blocker_cal_high_ratio"])
+_US_PER_MS = math.sqrt(float(HZ_PER_MHZ))
 SMALL_OP_US = float(_CFG["small_op_us"])
 SMALL_COLLECTIVE_BYTES = int(_CFG["small_collective_bytes"])
 L2_RING_MULTIPLE = int(_CFG["l2_ring_multiple"])
@@ -106,9 +127,56 @@ HOST_FALLBACK = "host_fallback"
 
 _SHAPE_ELEMENT_KEYS = (
     "tokens", "m", "n", "k", "e", "rows", "width", "heads", "head_dim",
-    "seq_len", "block_size", "sequences", "state_len", "latent", "rope", "length",
+    "kv_len", "seq_len", "block_size", "sequences", "state_len", "latent", "rope", "length",
 )
 _SHAPE_BYTE_KEYS = ("bytes", "row_bytes", "expert_bytes", "l2_span_bytes")
+_KV_WIDTH_BUILDERS = frozenset({
+    "kv_compress_epilog", "scatter_pa_kv_cache", "scatter_index_cache",
+    "lightning_indexer", "pool_key_indexer", "mla_kv_compressor",
+    "key_pool", "indexer_quant_cache",
+})
+
+
+def _kv_width_working_set_bytes(
+    case: Mapping[str, Any],
+    shape: Mapping[str, Any],
+    *,
+    builder: str,
+    tokens: int,
+    width: int,
+    elem_bytes: int,
+) -> int:
+    """Estimate active per-step working set for KV-width cache/indexer builders."""
+    seq_mode = "phase_aware" if builder in {"lightning_indexer", "pool_key_indexer"} else "one"
+    def_blk = (
+        int(OP_CFG["kv_compress_page_tokens_default"])
+        if builder == "kv_compress_epilog"
+        else (
+            int(OP_CFG["qli_v2_block_size"])
+            if builder == "lightning_indexer"
+            else None
+        )
+    )
+    geom = resolve_kv_sequence_geometry(
+        {**case, "shape": shape},
+        builder=builder,
+        tokens_override=tokens,
+        default_sequences_mode=seq_mode,
+        default_block_size=def_blk,
+    )
+    if builder == "lightning_indexer":
+        idx_heads, idx_hd = resolve_indexer_head_dims(case, shape, width)
+        return (tokens * idx_heads + geom.total_blocks * geom.block_size) * idx_hd * elem_bytes
+    if builder == "pool_key_indexer":
+        idx_heads, idx_hd = resolve_indexer_head_dims(case, shape, width)
+        pool_size = dim_int(shape, "pool_size", int(OP_CFG["pool_key_size_default"]))
+        pool_rows = max(1, (geom.total_kv_tokens + pool_size - 1) // pool_size)
+        return (tokens * idx_heads + pool_rows) * idx_hd * elem_bytes
+    if builder == "kv_compress_epilog":
+        return tokens * width * elem_bytes + geom.total_blocks * geom.block_size * width
+    if builder == "scatter_pa_kv_cache":
+        return (tokens + 2 * geom.total_blocks * geom.block_size) * width * elem_bytes
+    return (tokens + geom.total_kv_tokens) * width * elem_bytes
 
 
 def estimate_working_set_bytes(case: Mapping[str, Any]) -> int:
@@ -140,20 +208,45 @@ def estimate_working_set_bytes(case: Mapping[str, Any]) -> int:
     m, n, k = (_positive_int(shape.get(key)) for key in ("m", "n", "k"))
     tokens, width = _positive_int(shape.get("tokens")), _positive_int(shape.get("width"))
     heads, head_dim = _positive_int(shape.get("heads")), _positive_int(shape.get("head_dim"))
-    seq_len = _positive_int(shape.get("seq_len")) or tokens
     kv_heads = _positive_int(shape.get("kv_heads")) or heads
     builder = str(case.get("builder") or "")
     if builder == "chunk_kda_fwd":
         shaped = chunk_kda_working_set_bytes(case)
+    elif builder == "absorbed_mla" and tokens is not None and heads is not None:
+        geom = resolve_kv_sequence_geometry(
+            {**case, "shape": shape},
+            builder="absorbed_mla",
+            default_sequences_mode="decode_tokens",
+        )
+        latent = (
+            _positive_int(shape.get("kv_lora_rank"))
+            or _positive_int(shape.get("latent"))
+            or int(OP_CFG["mla_latent_dim"])
+        )
+        rope = (
+            _positive_int(shape.get("qk_rope_head_dim"))
+            or _positive_int(shape.get("rope"))
+            or int(OP_CFG["mla_rope_dim"])
+        )
+        shaped = (tokens * heads + geom.total_blocks * geom.block_size) * (latent + rope) * BF16_ELEMENT_BYTES
     elif m is not None and k is not None:
         experts = max(1, _positive_int(shape.get("e")) or 1)
         shaped = m * k * elem_bytes
         if n is not None:
             shaped += (experts * k * n + m * n) * elem_bytes
     elif tokens is not None and heads is not None and head_dim is not None:
-        shaped = (tokens * heads + 2 * int(seq_len or tokens) * int(kv_heads or heads)) * head_dim * elem_bytes
         batch = _positive_int(shape.get("sequences"))
         state_len = _positive_int(shape.get("state_len"))
+        seq_mode = "tokens" if builder == "incre_flash_attention" else "one"
+        geom = resolve_kv_sequence_geometry(
+            {**case, "shape": shape}, builder=builder, default_sequences_mode=seq_mode
+        )
+        kv_tokens = (
+            geom.total_blocks * geom.block_size
+            if builder in {"mixed_quant_sparse_mla"} or (builder == "fused_infer_attention" and (bool(case.get("paged")) or bool(shape.get("block_table"))))
+            else geom.total_kv_tokens
+        )
+        shaped = (tokens * heads + 2 * kv_tokens * int(kv_heads or heads)) * head_dim * elem_bytes
         if (
             (builder == "fusion_attention" and case.get("causal"))
             or (
@@ -169,7 +262,12 @@ def estimate_working_set_bytes(case: Mapping[str, Any]) -> int:
         elif builder in {"fused_recurrent_kda", "recurrent_gated_delta_rule", "recurrent_gdn_recover_ssm"}:
             shaped += tokens * heads * head_dim * head_dim * ELEMENT_BYTES["fp32"] * 2
     elif tokens is not None and width is not None:
-        shaped = tokens * width * elem_bytes
+        if builder in _KV_WIDTH_BUILDERS:
+            shaped = _kv_width_working_set_bytes(
+                case, shape, builder=builder, tokens=tokens, width=width, elem_bytes=elem_bytes
+            )
+        else:
+            shaped = tokens * width * elem_bytes
     else:
         elements = sum(
             val
@@ -180,11 +278,18 @@ def estimate_working_set_bytes(case: Mapping[str, Any]) -> int:
     nodes = case.get("nodes")
     nodes_total = 0
     if isinstance(nodes, Sequence) and not isinstance(nodes, (str, bytes, bytearray)):
-        nodes_total = sum(
-            estimate_working_set_bytes(node)
-            for node in nodes
-            if isinstance(node, Mapping)
-        )
+        single_node = len(nodes) == 1
+        for node in nodes:
+            if not isinstance(node, Mapping):
+                continue
+            if single_node:
+                child = dict(node)
+                for inherited in ("work_flops", "work_bytes", "canonical_key"):
+                    if child.get(inherited) is None and case.get(inherited) is not None:
+                        child[inherited] = case[inherited]
+                nodes_total += estimate_working_set_bytes(child)
+            else:
+                nodes_total += estimate_working_set_bytes(node)
     physical_work = case.get("physical_work")
     pw_hbm = (
         _positive_int(physical_work.get("hbm_bytes"))
@@ -473,9 +578,22 @@ class TorchTimingRuntime:
             return
         self.synchronize()
 
+    def query_event(self, event: Any) -> bool | None:
+        """Return True if ``event`` already completed on device, False if pending, None if unsupported."""
+        query = getattr(event, "query", None)
+        if not callable(query):
+            return None
+        try:
+            result = query()
+        except TimeoutError:
+            raise
+        except Exception:
+            return None
+        return bool(result) if isinstance(result, bool) else None
+
     def elapsed_us(self, start: Any, end: Any) -> float:
         elapsed_ms = float(start.elapsed_time(end))
-        return elapsed_ms * 1000.0
+        return elapsed_ms * _US_PER_MS
 
     def synchronize(self) -> None:
         sync = getattr(self.npu, "synchronize", None)
@@ -483,30 +601,157 @@ class TorchTimingRuntime:
             sync()
 
 
+def _is_bimodal_underrun(
+    durations_us: Sequence[float], enqueue_samples_us: Sequence[float]
+) -> bool:
+    """Detect mid-burst underrun where fast device repeats mix with host-launch-floor tail."""
+    if len(durations_us) < 2 or not enqueue_samples_us:
+        return False
+    enq_p50 = _median(enqueue_samples_us)
+    if enq_p50 < _BLOCKER_BIMODAL_MIN_ENQUEUE_US:
+        return False
+    min_d = min(durations_us)
+    max_d = max(durations_us)
+    if max_d < _BLOCKER_BIMODAL_HOST_FLOOR_RATIO * enq_p50:
+        return False
+    if max_d < _BLOCKER_BIMODAL_TAIL_RATIO * max(min_d, 1.0):
+        return False
+    return _cv_pct(durations_us) >= _BLOCKER_BIMODAL_CV_PCT
+
+
+def _is_host_floor_suspect(
+    durations_us: Sequence[float], enqueue_samples_us: Sequence[float]
+) -> bool:
+    """True when every repeat sits on the host-enqueue floor (candidate full-burst underrun)."""
+    if not durations_us or not enqueue_samples_us:
+        return False
+    enq_p50 = _median(enqueue_samples_us)
+    if enq_p50 < _BLOCKER_BIMODAL_MIN_ENQUEUE_US:
+        return False
+    min_d = min(durations_us)
+    med_d = _median(durations_us)
+    low = _BLOCKER_HOST_FLOOR_LOW_RATIO * enq_p50
+    high = _BLOCKER_HOST_FLOOR_HIGH_RATIO * enq_p50
+    return low <= min_d <= high and low <= med_d <= high
+
+
+def _evaluate_saturation(
+    *,
+    blocked: bool,
+    blocker_ms: float | None,
+    blocker_net_hold_ms: float | None,
+    blocker_arm_us: float | None,
+    enqueue_us: float,
+    blocked_enqueue_us: float | None,
+    blocker_completed_early: bool | None,
+    bimodal_underrun: bool = False,
+) -> tuple[bool | None, bool, bool]:
+    """Return ``(qualified, underrun, near_limit)`` for a stream-blocked sample or burst."""
+    if blocker_ms is None:
+        return None, False, False
+    blocker_us = float(blocker_ms) * _US_PER_MS
+    net_limit_us = (
+        float(blocker_net_hold_ms) * _US_PER_MS
+        if blocker_net_hold_ms is not None
+        else None
+    )
+    if not blocked or blocker_us <= 0.0 or blocked_enqueue_us is None:
+        return False, True, True
+    wall_overrun = blocked_enqueue_us > blocker_us * _BLOCKER_QUAL_MARGIN
+    net_overrun = (
+        net_limit_us is not None
+        and (net_limit_us <= 0.0 or enqueue_us > net_limit_us * _BLOCKER_QUAL_MARGIN)
+    )
+    arm_overrun = (
+        blocker_arm_us is not None
+        and blocker_arm_us >= blocker_us * _BLOCKER_QUAL_MARGIN
+    )
+    underrun = bool(
+        blocker_completed_early is True
+        or wall_overrun
+        or net_overrun
+        or arm_overrun
+        or bimodal_underrun
+    )
+    near_limit = bool(
+        underrun
+        or blocked_enqueue_us > blocker_us * _BLOCKER_ADAPT_UTIL_RATIO
+        or (net_limit_us is not None and enqueue_us > net_limit_us * _BLOCKER_ADAPT_UTIL_RATIO)
+    )
+    return (not underrun), underrun, near_limit
+
+
+class AdaptiveBlockerArm:
+    """Callable stream-blocker prefix supporting adaptive hold-budget scaling."""
+
+    def __init__(
+        self,
+        blocker: "StreamBlocker",
+        unit_op: Callable[[], Any],
+        *,
+        max_hold_ms: float = BLOCKER_MAX_HOLD_MS,
+    ) -> None:
+        self.blocker = blocker
+        self.unit_op = unit_op
+        self.max_hold_ms = float(max_hold_ms)
+        self.scalable = bool(
+            blocker.calibrated
+            and blocker.unit_ms is not None
+            and blocker.unit_ms > 0.0
+            and blocker.net_unit_hold_ms > 0.0
+        )
+
+    def __call__(self) -> None:
+        for _ in range(int(self.blocker.repeats)):
+            self.unit_op()
+
+    def scale_for_hold_ms(
+        self, desired_hold_ms: float
+    ) -> tuple[Callable[[], None], float, float, int]:
+        """Return ``(arm_fn, total_device_ms, net_hold_ms, repeats)`` for ``desired_hold_ms``."""
+        repeats, total_ms, net_ms = self.blocker.size_for_hold_ms(
+            desired_hold_ms, max_hold_ms=self.max_hold_ms
+        )
+        unit_op = self.unit_op
+
+        def _arm() -> None:
+            for _ in range(repeats):
+                unit_op()
+
+        return _arm, total_ms, net_ms, repeats
+
+
 class StreamBlocker:
-    """Recalibrated each run to ~2.5 ms of queued work on a private stream."""
+    """Recalibrated each run to ~2.5 ms of queued work on a private stream, scalable on demand."""
 
     def __init__(
         self,
         *,
         target_ms: float = BLOCKER_TARGET_MS,
         max_repeats: int = BLOCKER_MAX_REPEATS,
+        max_hold_ms: float = BLOCKER_MAX_HOLD_MS,
     ) -> None:
         self.target_ms = float(target_ms)
         self.max_repeats = int(max_repeats)
+        self.max_hold_ms = float(max_hold_ms)
         self.unit_ms: float | None = None
+        self.unit_host_ms: float = 0.0
         self.repeats = 0
         self.estimated_ms = 0.0
         self.calibrated = False
 
-    def calibrate(self, unit_ms: Any) -> "StreamBlocker":
+    def calibrate(self, unit_ms: Any, *, unit_host_ms: float = 0.0) -> "StreamBlocker":
         if isinstance(unit_ms, bool) or not isinstance(unit_ms, (int, float)):
             raise ProfilerUsageError("bench_blocker_unit_invalid: unit op duration unknown")
         measured = float(unit_ms)
         if measured <= 0 or not math.isfinite(measured):
             raise ProfilerUsageError("bench_blocker_unit_invalid: unit op duration unknown")
+        host_ms = float(unit_host_ms) if isinstance(unit_host_ms, (int, float)) and not isinstance(unit_host_ms, bool) else 0.0
+        if not math.isfinite(host_ms) or host_ms < 0.0:
+            host_ms = 0.0
         repeats = min(max(1, int(round(self.target_ms / measured))), self.max_repeats)
         self.unit_ms = measured
+        self.unit_host_ms = host_ms
         self.repeats = repeats
         self.estimated_ms = measured * repeats
         self.calibrated = (
@@ -517,17 +762,71 @@ class StreamBlocker:
         return self
 
     @property
+    def net_unit_hold_ms(self) -> float:
+        if self.unit_ms is None or self.unit_ms <= 0.0:
+            return 0.0
+        return max(0.0, self.unit_ms - self.unit_host_ms)
+
+    @property
+    def effective_hold_ms(self) -> float:
+        """Net post-arming device hold window remaining after host finishes launching the blocker."""
+        if self.unit_ms is None or self.repeats <= 0:
+            return 0.0
+        if self.unit_host_ms <= 0.0:
+            return float(self.estimated_ms)
+        if self.unit_ms > self.unit_host_ms:
+            return float(self.repeats) * (self.unit_ms - self.unit_host_ms)
+        return float(self.unit_ms)
+
+    @property
+    def device_bound(self) -> bool:
+        if self.unit_ms is None or self.unit_ms <= 0.0:
+            return False
+        if self.unit_host_ms <= 0.0:
+            return True
+        return self.unit_ms >= _BLOCKER_DEVICE_HOST_RATIO * self.unit_host_ms
+
+    def size_for_hold_ms(
+        self, desired_hold_ms: float, *, max_hold_ms: float | None = None
+    ) -> tuple[int, float, float]:
+        """Size ``(repeats, total_device_ms, net_hold_ms)`` to hold at least ``desired_hold_ms``."""
+        if self.unit_ms is None or self.unit_ms <= 0.0:
+            return self.repeats, self.estimated_ms, self.effective_hold_ms
+        cap_ms = max(self.estimated_ms, self.max_hold_ms if max_hold_ms is None else float(max_hold_ms))
+        cap_repeats = min(self.max_repeats, max(self.repeats, int(math.floor(cap_ms / self.unit_ms))))
+        net_per_rep = self.unit_ms - self.unit_host_ms
+        if net_per_rep <= 0.0:
+            return self.repeats, self.estimated_ms, float(self.unit_ms)
+        target_net = max(float(desired_hold_ms), self.effective_hold_ms)
+        needed = int(math.ceil(target_net / net_per_rep))
+        repeats = min(cap_repeats, max(self.repeats, needed))
+        return repeats, float(repeats) * self.unit_ms, float(repeats) * net_per_rep
+
+    def build_arm(
+        self, unit_op: Callable[[], Any], *, max_hold_ms: float | None = None
+    ) -> AdaptiveBlockerArm:
+        return AdaptiveBlockerArm(
+            self,
+            unit_op,
+            max_hold_ms=self.max_hold_ms if max_hold_ms is None else float(max_hold_ms),
+        )
+
+    @property
     def blocked_us(self) -> float:
-        return float(self.estimated_ms) * 1000.0
+        return float(self.estimated_ms) * _US_PER_MS
 
     def receipt(self) -> dict[str, Any]:
         return {
             "target_ms": self.target_ms,
             "unit_ms": self.unit_ms,
+            "unit_host_ms": round(self.unit_host_ms, _ROUND_US),
             "repeats": self.repeats,
             "estimated_ms": round(self.estimated_ms, _ROUND_US),
+            "effective_hold_ms": round(self.effective_hold_ms, _ROUND_US),
+            "max_hold_ms": round(self.max_hold_ms, _ROUND_US),
             "blocked_us": round(self.blocked_us, _ROUND_US),
             "calibrated": self.calibrated,
+            "device_bound": self.device_bound,
             "basis": "measured single-unit device time on blocker_stream",
         }
 
@@ -539,11 +838,12 @@ def calibrate_blocker(
     blocker: StreamBlocker | None = None,
     stream: Any = None,
 ) -> StreamBlocker:
-    """Measure one unit op on the blocker stream, then size the blocker."""
+    """Measure one unit op's device and host launch times on the blocker stream."""
     active = blocker or StreamBlocker()
     if not runtime.available:
         runtime.require_device_timing()
         active.unit_ms = None
+        active.unit_host_ms = 0.0
         active.repeats = 0
         active.estimated_ms = 0.0
         active.calibrated = False
@@ -556,21 +856,30 @@ def calibrate_blocker(
     runtime.synchronize()
     with runtime.stream_context(unit_stream):
         runtime.record(start, unit_stream)
+        host_begin = time.perf_counter_ns()
         for _ in range(_BLOCKER_CAL_BURST):
             unit_op()
+        host_end = time.perf_counter_ns()
         runtime.record(end, unit_stream)
     runtime.synchronize_event(end)
-    elapsed_ms = runtime.elapsed_us(start, end) / (1000.0 * _BLOCKER_CAL_BURST)
-    return active.calibrate(elapsed_ms)
+    elapsed_ms = runtime.elapsed_us(start, end) / (_US_PER_MS * _BLOCKER_CAL_BURST)
+    unit_host_ms = (host_end - host_begin) / (float(HZ_PER_MHZ) * _BLOCKER_CAL_BURST)
+    return active.calibrate(elapsed_ms, unit_host_ms=unit_host_ms)
 
 
 class EventTimer:
-    """Preallocated start/end events plus an optional blocker prefix."""
+    """Preallocated start/end events (plus reusable burst pairs) and optional blocker prefix."""
 
     def __init__(self, runtime: TorchTimingRuntime) -> None:
         self.runtime = runtime
         self.start = runtime.new_event() if runtime.available else None
         self.end = runtime.new_event() if runtime.available else None
+        self._burst_events: list[tuple[Any, Any]] = []
+
+    def _ensure_burst_events(self, count: int) -> list[tuple[Any, Any]]:
+        while len(self._burst_events) < count:
+            self._burst_events.append((self.runtime.new_event(), self.runtime.new_event()))
+        return self._burst_events[:count]
 
     def measure(
         self,
@@ -579,6 +888,7 @@ class EventTimer:
         stream: Any = None,
         blocker: Callable[[], Any] | None = None,
         blocker_ms: float | None = None,
+        blocker_net_hold_ms: float | None = None,
         blocker_stream: Any = None,
         blocker_done: Any = None,
     ) -> dict[str, Any]:
@@ -599,19 +909,148 @@ class EventTimer:
             enqueue()
         self.runtime.record(self.end, stream)
         host_end = time.perf_counter_ns()
-        enqueue_us = (host_end - host_begin) / 1000.0
-        blocked_enqueue_us = (host_end - blocker_begin) / 1000.0 if blocker_begin is not None else None
+        enqueue_us = (host_end - host_begin) / _US_PER_MS
+        blocker_arm_us = (host_begin - blocker_begin) / _US_PER_MS if blocker_begin is not None else None
+        blocked_enqueue_us = (host_end - blocker_begin) / _US_PER_MS if blocker_begin is not None else None
+        blocker_completed_early = (
+            self.runtime.query_event(blocker_done)
+            if (blocker is not None and blocker_done is not None)
+            else None
+        )
         self.runtime.synchronize_event(self.end)
         duration_us = self.runtime.elapsed_us(self.start, self.end)
-        qualified = (
-            None
-            if blocker_ms is None
-            else bool(blocked and blocked_enqueue_us is not None
-                      and blocked_enqueue_us <= float(blocker_ms) * 1000.0)
+        qualified, underrun, near_limit = _evaluate_saturation(
+            blocked=blocked,
+            blocker_ms=blocker_ms,
+            blocker_net_hold_ms=blocker_net_hold_ms,
+            blocker_arm_us=blocker_arm_us,
+            enqueue_us=enqueue_us,
+            blocked_enqueue_us=blocked_enqueue_us,
+            blocker_completed_early=blocker_completed_early,
         )
         return {
             "duration_us": duration_us,
             "enqueue_us": enqueue_us,
+            "blocker_arm_us": blocker_arm_us,
+            "blocked_enqueue_us": blocked_enqueue_us,
+            "blocker_ms": blocker_ms,
+            "blocker_completed_early": blocker_completed_early,
+            "underrun": underrun,
+            "near_limit": near_limit,
+            "stream_saturated_qualified": qualified,
+            "mode": "stream_saturated" if blocker is not None else "eager",
+        }
+
+    def measure_burst(
+        self,
+        enqueue: Callable[[], Any],
+        count: int,
+        *,
+        stream: Any = None,
+        blocker: Callable[[], Any] | None = None,
+        blocker_ms: float | None = None,
+        blocker_net_hold_ms: float | None = None,
+        blocker_stream: Any = None,
+        blocker_done: Any = None,
+    ) -> dict[str, Any]:
+        """Queue ``count`` back-to-back timed repeats behind one blocker arming."""
+        n_reps = max(1, int(count))
+        if not self.runtime.available:
+            self.runtime.require_device_timing()
+            samples = [self._host_measure(enqueue) for _ in range(n_reps)]
+            return {
+                "durations_us": [s["duration_us"] for s in samples],
+                "enqueue_us_samples": [],
+                "burst_enqueue_us": None,
+                "blocker_arm_us": None,
+                "blocked_enqueue_us": None,
+                "blocker_ms": None,
+                "blocker_completed_early": None,
+                "bimodal_underrun": False,
+                "underrun": False,
+                "near_limit": False,
+                "stream_saturated_qualified": None,
+                "mode": HOST_FALLBACK,
+            }
+        if n_reps == 1:
+            one = self.measure(
+                enqueue,
+                stream=stream,
+                blocker=blocker,
+                blocker_ms=blocker_ms,
+                blocker_net_hold_ms=blocker_net_hold_ms,
+                blocker_stream=blocker_stream,
+                blocker_done=blocker_done,
+            )
+            return {
+                "durations_us": [one["duration_us"]],
+                "enqueue_us_samples": [one["enqueue_us"]] if one["enqueue_us"] is not None else [],
+                "burst_enqueue_us": one["enqueue_us"],
+                "blocker_arm_us": one.get("blocker_arm_us"),
+                "blocked_enqueue_us": one.get("blocked_enqueue_us"),
+                "blocker_ms": blocker_ms,
+                "blocker_completed_early": one.get("blocker_completed_early"),
+                "bimodal_underrun": False,
+                "underrun": bool(one.get("underrun")),
+                "near_limit": bool(one.get("near_limit")),
+                "stream_saturated_qualified": one["stream_saturated_qualified"],
+                "mode": one["mode"],
+            }
+        pairs = self._ensure_burst_events(n_reps)
+        blocker_begin = time.perf_counter_ns() if blocker is not None else None
+        blocked = False
+        if blocker is not None:
+            with self.runtime.stream_context(blocker_stream):
+                blocker()
+            if blocker_done is not None:
+                self.runtime.record(blocker_done, blocker_stream)
+                blocked = self.runtime.wait_event(stream, blocker_done)
+        host_begin = time.perf_counter_ns()
+        per_repeat_enqueue_us: list[float] = []
+        with self.runtime.stream_context(stream):
+            for start_ev, end_ev in pairs:
+                rep_begin = time.perf_counter_ns()
+                self.runtime.record(start_ev, stream)
+                enqueue()
+                self.runtime.record(end_ev, stream)
+                per_repeat_enqueue_us.append((time.perf_counter_ns() - rep_begin) / _US_PER_MS)
+        host_end = time.perf_counter_ns()
+        burst_enqueue_us = (host_end - host_begin) / _US_PER_MS
+        blocker_arm_us = (host_begin - blocker_begin) / _US_PER_MS if blocker_begin is not None else None
+        blocked_enqueue_us = (host_end - blocker_begin) / _US_PER_MS if blocker_begin is not None else None
+        blocker_completed_early = (
+            self.runtime.query_event(blocker_done)
+            if (blocker is not None and blocker_done is not None)
+            else None
+        )
+        self.runtime.synchronize_event(pairs[-1][1])
+        durations_us = [self.runtime.elapsed_us(start_ev, end_ev) for start_ev, end_ev in pairs]
+        bimodal = (
+            _is_bimodal_underrun(durations_us, per_repeat_enqueue_us)
+            if blocker is not None
+            else False
+        )
+        qualified, underrun, near_limit = _evaluate_saturation(
+            blocked=blocked,
+            blocker_ms=blocker_ms,
+            blocker_net_hold_ms=blocker_net_hold_ms,
+            blocker_arm_us=blocker_arm_us,
+            enqueue_us=burst_enqueue_us,
+            blocked_enqueue_us=blocked_enqueue_us,
+            blocker_completed_early=blocker_completed_early,
+            bimodal_underrun=bimodal,
+        )
+        return {
+            "durations_us": durations_us,
+            "enqueue_us_samples": per_repeat_enqueue_us,
+            "burst_enqueue_us": burst_enqueue_us,
+            "blocker_arm_us": blocker_arm_us,
+            "blocked_enqueue_us": blocked_enqueue_us,
+            "blocker_ms": blocker_ms,
+            "blocker_completed_early": blocker_completed_early,
+            "bimodal_underrun": bimodal,
+            "underrun": underrun,
+            "near_limit": near_limit,
             "stream_saturated_qualified": qualified,
             "mode": "stream_saturated" if blocker is not None else "eager",
         }
@@ -620,7 +1059,7 @@ class EventTimer:
         begin = time.perf_counter_ns()
         enqueue()
         self.runtime.synchronize()
-        duration_us = (time.perf_counter_ns() - begin) / 1000.0
+        duration_us = (time.perf_counter_ns() - begin) / _US_PER_MS
         return {
             "duration_us": duration_us,
             "enqueue_us": None,
@@ -658,6 +1097,333 @@ class MeasurementProtocol:
         self.blocker_stream = runtime.new_stream() if runtime.available else None
         self.blocker_done = runtime.new_event() if runtime.available else None
 
+    @staticmethod
+    def _resolve_blocker_plan(
+        blocker: Any,
+        blocker_receipt: Mapping[str, Any] | None,
+        desired_hold_ms: float | None = None,
+    ) -> tuple[Callable[[], Any] | None, float | None, float | None, bool, float]:
+        """Return ``(arm_fn, total_ms, net_hold_ms, scalable, max_hold_ms)``."""
+        if blocker is None:
+            return None, None, None, False, 0.0
+        scale_fn = getattr(blocker, "scale_for_hold_ms", None)
+        if callable(scale_fn) and getattr(blocker, "scalable", False):
+            target = (
+                float(desired_hold_ms)
+                if desired_hold_ms is not None
+                else float((blocker_receipt or {}).get("estimated_ms") or BLOCKER_TARGET_MS)
+            )
+            arm_fn, total_ms, net_ms, _reps = scale_fn(target)
+            max_hold = float(getattr(blocker, "max_hold_ms", BLOCKER_MAX_HOLD_MS))
+            return arm_fn, total_ms, net_ms, True, max(total_ms, max_hold)
+        est_raw = (blocker_receipt or {}).get("estimated_ms")
+        est_ms = float(est_raw) if isinstance(est_raw, (int, float)) and not isinstance(est_raw, bool) else None
+        net_raw = (blocker_receipt or {}).get("effective_hold_ms")
+        net_ms = (
+            float(net_raw)
+            if isinstance(net_raw, (int, float)) and not isinstance(net_raw, bool) and net_raw > 0
+            else None
+        )
+        return blocker, est_ms, net_ms, False, float(est_ms or 0.0)
+
+    @staticmethod
+    def _choose_burst_size(
+        remaining: int,
+        est_enqueue_us: float,
+        *,
+        max_net_hold_ms: float,
+        max_burst: int,
+    ) -> int:
+        limit = max(1, min(int(remaining), int(max_burst)))
+        if limit <= 1 or est_enqueue_us <= 0.0 or max_net_hold_ms <= 0.0:
+            return limit
+        safe_budget_us = (float(max_net_hold_ms) * _US_PER_MS) / _BLOCKER_SAFETY_FACTOR
+        fit = int(safe_budget_us // max(float(est_enqueue_us), 1.0))
+        return max(1, min(limit, fit))
+
+    def _call_timer_measure(
+        self,
+        enqueue: Callable[[], Any],
+        *,
+        stream: Any,
+        blocker: Callable[[], Any] | None,
+        blocker_ms: float | None,
+        blocker_net_hold_ms: float | None,
+    ) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
+            "stream": stream,
+            "blocker": blocker,
+            "blocker_ms": blocker_ms,
+            "blocker_stream": self.blocker_stream,
+            "blocker_done": self.blocker_done,
+        }
+        if blocker_net_hold_ms is not None and "measure" not in self.timer.__dict__:
+            kwargs["blocker_net_hold_ms"] = blocker_net_hold_ms
+        return self.timer.measure(enqueue, **kwargs)
+
+    def _measure_saturated_single(
+        self,
+        enqueue: Callable[[], Any],
+        *,
+        stream: Any,
+        blocker: Any,
+        blocker_receipt: Mapping[str, Any] | None,
+        est_enqueue_us: float,
+        desired_hold_ms: float,
+        pre_repeat: Callable[[], Any] | None = None,
+        deadline_monotonic: float | None = None,
+        allow_retries: bool = True,
+    ) -> tuple[dict[str, Any], float, float, int, bool]:
+        """Run one blocked measurement with adaptive hold scaling & underrun retry."""
+        base_ms = float((blocker_receipt or {}).get("estimated_ms") or BLOCKER_TARGET_MS)
+        target_ms = max(base_ms, float(desired_hold_ms))
+        if est_enqueue_us > 0.0:
+            target_ms = max(target_ms, _BLOCKER_SAFETY_FACTOR * est_enqueue_us / _US_PER_MS)
+        retries = 0
+        deadline_hit = False
+        sample: dict[str, Any] = {}
+        max_attempts = (_BLOCKER_MAX_RETRIES + 1) if allow_retries else 1
+        for attempt in range(max_attempts):
+            if allow_retries and deadline_monotonic is not None and time.monotonic() >= float(deadline_monotonic):
+                deadline_hit = True
+                break
+            arm_fn, total_ms, net_ms, scalable, max_hold = self._resolve_blocker_plan(
+                blocker, blocker_receipt, target_ms
+            )
+            if callable(pre_repeat):
+                pre_repeat()
+            sample = self._call_timer_measure(
+                enqueue,
+                stream=stream,
+                blocker=arm_fn,
+                blocker_ms=total_ms,
+                blocker_net_hold_ms=net_ms,
+            )
+            enq_us = sample.get("enqueue_us")
+            if isinstance(enq_us, (int, float)) and enq_us > 0.0:
+                est_enqueue_us = max(est_enqueue_us, float(enq_us))
+            underrun = bool(sample.get("underrun")) or (sample.get("stream_saturated_qualified") is False)
+            near_limit = bool(sample.get("near_limit"))
+            if not allow_retries:
+                return sample, est_enqueue_us, target_ms, retries, deadline_hit
+            if not underrun and not (near_limit and scalable and total_ms is not None and total_ms < max_hold):
+                return sample, est_enqueue_us, target_ms, retries, deadline_hit
+            if attempt >= _BLOCKER_MAX_RETRIES:
+                break
+            if scalable and total_ms is not None and total_ms < max_hold:
+                obs_ms = max(est_enqueue_us, float(sample.get("blocked_enqueue_us") or 0.0)) / _US_PER_MS
+                target_ms = min(max_hold, max(total_ms * 2.0, _BLOCKER_SAFETY_FACTOR * obs_ms))
+                retries += 1
+                continue
+            limit_us = float(total_ms or 0.0) * _US_PER_MS * _BLOCKER_QUAL_MARGIN
+            if not underrun or (isinstance(enq_us, (int, float)) and float(enq_us) > limit_us):
+                break
+            if retries >= 1:
+                break
+            retries += 1
+        return sample, est_enqueue_us, target_ms, retries, deadline_hit
+
+    def _measure_saturated_subburst(
+        self,
+        enqueue: Callable[[], Any],
+        *,
+        chunk: int,
+        stream: Any,
+        blocker: Any,
+        blocker_receipt: Mapping[str, Any] | None,
+        est_enqueue_us: float,
+        desired_hold_ms: float,
+        host_floor_verified: bool,
+        deadline_monotonic: float | None = None,
+    ) -> tuple[dict[str, Any], int, float, float, int, bool, bool]:
+        """Run one sub-burst behind a scaled blocker, catching both HIGH285 and LOW22 underruns."""
+        cur_chunk = max(1, int(chunk))
+        base_ms = float((blocker_receipt or {}).get("estimated_ms") or BLOCKER_TARGET_MS)
+        target_ms = max(base_ms, float(desired_hold_ms))
+        retries = 0
+        deadline_hit = False
+        burst: dict[str, Any] = {}
+        for attempt in range(_BLOCKER_MAX_RETRIES + 1):
+            if deadline_monotonic is not None and time.monotonic() >= float(deadline_monotonic):
+                deadline_hit = True
+                break
+            if est_enqueue_us > 0.0:
+                target_ms = max(target_ms, _BLOCKER_SAFETY_FACTOR * (cur_chunk * est_enqueue_us) / _US_PER_MS)
+            arm_fn, total_ms, net_ms, scalable, max_hold = self._resolve_blocker_plan(
+                blocker, blocker_receipt, target_ms
+            )
+            burst = self.timer.measure_burst(
+                enqueue,
+                cur_chunk,
+                stream=stream,
+                blocker=arm_fn,
+                blocker_ms=total_ms,
+                blocker_net_hold_ms=net_ms,
+                blocker_stream=self.blocker_stream,
+                blocker_done=self.blocker_done,
+            )
+            enq_list = burst.get("enqueue_us_samples") or ()
+            if enq_list:
+                est_enqueue_us = max(est_enqueue_us, float(_median(enq_list)))
+            underrun = bool(burst.get("underrun")) or (burst.get("stream_saturated_qualified") is False)
+            durs = burst.get("durations_us") or ()
+            if (
+                not underrun
+                and not host_floor_verified
+                and _is_host_floor_suspect(durs, enq_list)
+                and ((scalable and total_ms is not None and total_ms < max_hold) or cur_chunk > 1)
+            ):
+                verify_ms = min(
+                    max_hold,
+                    max(float(total_ms or base_ms) * 2.0, _BLOCKER_SAFETY_FACTOR * est_enqueue_us / _US_PER_MS),
+                )
+                v_arm, v_total, v_net, _, _ = self._resolve_blocker_plan(blocker, blocker_receipt, verify_ms)
+                probe_v = self._call_timer_measure(
+                    enqueue, stream=stream, blocker=v_arm, blocker_ms=v_total, blocker_net_hold_ms=v_net
+                )
+                if float(probe_v["duration_us"]) <= _BLOCKER_HOST_FLOOR_DROP_RATIO * min(durs):
+                    underrun = True
+                    burst["underrun"] = True
+                    burst["stream_saturated_qualified"] = False
+                    target_ms = verify_ms
+                else:
+                    host_floor_verified = True
+            if not underrun:
+                return burst, cur_chunk, est_enqueue_us, target_ms, retries, host_floor_verified, deadline_hit
+            if attempt >= _BLOCKER_MAX_RETRIES:
+                break
+            can_expand = bool(scalable and total_ms is not None and total_ms < max_hold)
+            obs_burst_ms = max(
+                float(burst.get("burst_enqueue_us") or 0.0),
+                float(burst.get("blocked_enqueue_us") or 0.0),
+            ) / _US_PER_MS
+            if can_expand:
+                next_ms = min(max_hold, max(float(total_ms or base_ms) * 2.0, _BLOCKER_SAFETY_FACTOR * obs_burst_ms))
+                if next_ms > target_ms:
+                    target_ms = next_ms
+                    if cur_chunk > 1 and _BLOCKER_SAFETY_FACTOR * obs_burst_ms > max_hold:
+                        cur_chunk = max(1, cur_chunk // 2)
+                    retries += 1
+                    continue
+            if cur_chunk > 1:
+                cur_chunk = max(1, cur_chunk // 2)
+                retries += 1
+                continue
+            limit_us = float(total_ms or 0.0) * _US_PER_MS * _BLOCKER_QUAL_MARGIN
+            if est_enqueue_us > limit_us:
+                break
+            if retries >= 1:
+                break
+            retries += 1
+        return burst, cur_chunk, est_enqueue_us, target_ms, retries, host_floor_verified, deadline_hit
+
+    def _run_saturated_trial(
+        self,
+        enqueue: Callable[[], Any],
+        *,
+        eff_repeats: int,
+        stream: Any,
+        blocker: Any,
+        blocker_receipt: Mapping[str, Any] | None,
+        est_enqueue_us: float,
+        desired_hold_ms: float,
+        pre_repeat: Callable[[], Any] | None,
+        cold_ring: "ColdRing | None",
+        deadline_monotonic: float | None,
+        spmd_lockstep: bool = False,
+    ) -> tuple[list[float], list[float], list[bool], float, float, int, bool, bool]:
+        """Execute one ``stream_saturated`` trial with adaptive sub-bursting and bimodal verification."""
+        use_single = bool(
+            spmd_lockstep
+            or callable(pre_repeat)
+            or "measure" in self.timer.__dict__
+            or eff_repeats <= 1
+        )
+        _arm, _tot, net_ms, scalable, max_hold = self._resolve_blocker_plan(
+            blocker, blocker_receipt, desired_hold_ms
+        )
+        max_net = max_hold if scalable else float(net_ms if net_ms is not None else max_hold)
+        ring_slots = (
+            int(cold_ring.plan["slots"])
+            if isinstance(cold_ring, ColdRing) and cold_ring.allocated
+            else _BLOCKER_MAX_BURST_REPEATS
+        )
+        max_burst = max(1, min(_BLOCKER_MAX_BURST_REPEATS, eff_repeats, ring_slots))
+        burst_size = self._choose_burst_size(
+            eff_repeats, est_enqueue_us, max_net_hold_ms=max_net, max_burst=max_burst
+        )
+        total_retries = 0
+        host_floor_verified = False
+        deadline_hit = False
+        for trial_attempt in range(1 if spmd_lockstep else 2):
+            repeats_out: list[float] = []
+            enqueue_samples: list[float] = []
+            qualified_samples: list[bool] = []
+            if use_single:
+                for _ in range(eff_repeats):
+                    sample, est_enqueue_us, desired_hold_ms, used, d_hit = self._measure_saturated_single(
+                        enqueue,
+                        stream=stream,
+                        blocker=blocker,
+                        blocker_receipt=blocker_receipt,
+                        est_enqueue_us=est_enqueue_us,
+                        desired_hold_ms=desired_hold_ms,
+                        pre_repeat=pre_repeat,
+                        deadline_monotonic=(None if spmd_lockstep else deadline_monotonic),
+                        allow_retries=not spmd_lockstep,
+                    )
+                    total_retries += used
+                    if d_hit or not sample:
+                        deadline_hit = True
+                        break
+                    repeats_out.append(float(sample["duration_us"]))
+                    if sample.get("enqueue_us") is not None:
+                        enqueue_samples.append(float(sample["enqueue_us"]))
+                    if sample.get("stream_saturated_qualified") is not None:
+                        qualified_samples.append(bool(sample["stream_saturated_qualified"]))
+            else:
+                while len(repeats_out) < eff_repeats:
+                    chunk = min(eff_repeats - len(repeats_out), burst_size)
+                    burst, used_chunk, est_enqueue_us, desired_hold_ms, used, host_floor_verified, d_hit = (
+                        self._measure_saturated_subburst(
+                            enqueue,
+                            chunk=chunk,
+                            stream=stream,
+                            blocker=blocker,
+                            blocker_receipt=blocker_receipt,
+                            est_enqueue_us=est_enqueue_us,
+                            desired_hold_ms=desired_hold_ms,
+                            host_floor_verified=host_floor_verified,
+                            deadline_monotonic=deadline_monotonic,
+                        )
+                    )
+                    total_retries += used
+                    burst_size = min(burst_size, used_chunk)
+                    if d_hit or not burst:
+                        deadline_hit = True
+                        break
+                    repeats_out.extend(float(v) for v in (burst.get("durations_us") or ()))
+                    enqueue_samples.extend(float(v) for v in (burst.get("enqueue_us_samples") or ()))
+                    if burst.get("stream_saturated_qualified") is not None:
+                        qualified_samples.append(bool(burst["stream_saturated_qualified"]))
+            if deadline_hit:
+                return repeats_out, enqueue_samples, qualified_samples, est_enqueue_us, desired_hold_ms, total_retries, True, True
+            bimodal = _is_bimodal_underrun(repeats_out, enqueue_samples)
+            if not bimodal:
+                underrun_any = bool(qualified_samples and not all(qualified_samples))
+                return repeats_out, enqueue_samples, qualified_samples, est_enqueue_us, desired_hold_ms, total_retries, underrun_any, False
+            can_retry = (not spmd_lockstep) and trial_attempt == 0 and (
+                (scalable and desired_hold_ms < max_hold) or (not use_single and burst_size > 1)
+            )
+            if can_retry:
+                total_retries += 1
+                burst_size = max(1, burst_size // 2)
+                desired_hold_ms = min(max_hold, max(desired_hold_ms * 2.0, _BLOCKER_SAFETY_FACTOR * est_enqueue_us / _US_PER_MS))
+                continue
+            qualified_samples = [False]
+            return repeats_out, enqueue_samples, qualified_samples, est_enqueue_us, desired_hold_ms, total_retries, True, False
+        return [], [], [False], est_enqueue_us, desired_hold_ms, total_retries, True, deadline_hit
+
     def run(
         self,
         enqueue: Callable[[], Any],
@@ -680,6 +1446,7 @@ class MeasurementProtocol:
         repeats: int | None = None,
         timing_modes: Sequence[str] | None = None,
         deadline_monotonic: float | None = None,
+        world_size: int = 1,
     ) -> dict[str, Any]:
         """[Cohesive-Pipeline] Warmup, mode selection, repeat trials, and quantile summary."""
         eff_warmups = self.warmups if warmups is None else int(warmups)
@@ -688,52 +1455,85 @@ class MeasurementProtocol:
         if eff_warmups < 0 or eff_trials < 1 or eff_repeats < 1:
             raise ProfilerUsageError("bench_timing_protocol_invalid")
         self.runtime.require_device_timing()
-        deadline_hit = deadline_monotonic is not None and time.monotonic() >= float(deadline_monotonic)
+        spmd_lockstep = bool(int(world_size) > 1 or callable(probe_reduce))
+        eff_deadline = None if spmd_lockstep else deadline_monotonic
+        deadline_hit = eff_deadline is not None and time.monotonic() >= float(eff_deadline)
+        warmup_enq_us: list[float] = []
         for _ in range(eff_warmups):
-            if deadline_monotonic is not None and time.monotonic() >= float(deadline_monotonic):
+            if eff_deadline is not None and time.monotonic() >= float(eff_deadline):
                 deadline_hit = True
                 break
+            w_begin = time.perf_counter_ns()
             enqueue()
+            warmup_enq_us.append((time.perf_counter_ns() - w_begin) / _US_PER_MS)
         self.runtime.synchronize()
+        steady_warmups = warmup_enq_us[1:] if len(warmup_enq_us) > 1 else warmup_enq_us
+        est_enqueue_us = float(_median(steady_warmups)) if steady_warmups else 0.0
         blocker_ready = (
             blocker is not None and (blocker_receipt or {}).get("calibrated") is True
             and (blocker_receipt or {}).get("estimated_ms", 0) > 0
         )
+        if callable(probe_reduce):
+            # Unconditionally participate across all ranks (no short-circuit) so a
+            # MAX all-reduce returns > 0.0 whenever any rank lacks a calibrated blocker.
+            blocker_unready = float(probe_reduce(0.0 if blocker_ready else 1.0))
+            blocker_ready = bool(blocker_ready and blocker_unready <= 0.0)
+        desired_hold_ms = float((blocker_receipt or {}).get("estimated_ms") or BLOCKER_TARGET_MS)
+        probe_retries = 0
+        lockstep_unreduced = bool(spmd_lockstep and not callable(probe_reduce))
         if timing_modes:
             modes = tuple(str(m) for m in timing_modes)
+        elif lockstep_unreduced:
+            # Multi-rank lockstep without a cross-rank probe reducer must never select
+            # modes from rank-local probe timings or rank-local blocker readiness.
+            modes = ("eager",)
         else:
             probe_blocker = (
                 blocker
                 if (blocker_ready and not (captured and kind == "collective"))
                 else None
             )
-            probe_blocker_ms = (
-                (blocker_receipt or {}).get("estimated_ms")
-                if probe_blocker is not None
-                else None
-            )
-            probe = self.timer.measure(
-                enqueue,
-                stream=stream,
-                blocker=probe_blocker,
-                blocker_ms=probe_blocker_ms,
-                blocker_stream=self.blocker_stream,
-                blocker_done=self.blocker_done,
-            )
-            observed = float(probe["duration_us"])
+            if probe_blocker is not None:
+                probe, est_enqueue_us, desired_hold_ms, probe_retries, p_dead = (
+                    self._measure_saturated_single(
+                        enqueue,
+                        stream=stream,
+                        blocker=probe_blocker,
+                        blocker_receipt=blocker_receipt,
+                        est_enqueue_us=est_enqueue_us,
+                        desired_hold_ms=desired_hold_ms,
+                        deadline_monotonic=eff_deadline,
+                        allow_retries=not spmd_lockstep,
+                    )
+                )
+                if p_dead:
+                    deadline_hit = True
+            else:
+                probe = self.timer.measure(
+                    enqueue,
+                    stream=stream,
+                    blocker=None,
+                    blocker_ms=None,
+                    blocker_stream=self.blocker_stream,
+                    blocker_done=self.blocker_done,
+                )
+            observed = float(probe.get("duration_us") or 0.0)
             if callable(probe_reduce):
                 observed = float(probe_reduce(observed))
             modes = measurement_modes(kind, nbytes=nbytes, observed_us=observed)
             probe_enq = probe.get("enqueue_us")
+            if isinstance(probe_enq, (int, float)) and probe_enq > 0.0:
+                est_enqueue_us = max(est_enqueue_us, float(probe_enq))
             if (
-                blocker_ready
+                not spmd_lockstep
+                and blocker_ready
+                and probe_blocker is not None
                 and "stream_saturated" not in modes
-                and probe.get("stream_saturated_qualified") is True
                 and probe_enq is not None
                 and float(probe_enq) >= _HOST_DISPATCH_SATURATION_RATIO * max(observed, 1.0)
             ):
                 modes = STREAM_SATURATION_MODES
-        if not timing_modes:
+        if not timing_modes and not lockstep_unreduced:
             if multi_op and not captured:
                 modes = ("stream_saturated",) if blocker_ready else ("eager",)
             elif captured and (kind == "collective" or not blocker_ready):
@@ -763,6 +1563,7 @@ class MeasurementProtocol:
             "stream_saturated": "stream_saturated" in modes,
             "stream_saturated_available": bool(blocker_ready),
             "explicit_l2_flush": callable(pre_repeat),
+            "spmd_lockstep": bool(spmd_lockstep),
             "deadline_exceeded": bool(deadline_hit),
             "modes": {},
         }
@@ -775,48 +1576,83 @@ class MeasurementProtocol:
         )
         if "stream_saturated" in modes and not blocker_ready:
             qualified = False
+        sat_underrun_detected = False
         for mode in modes:
             active_blocker = blocker if mode == "stream_saturated" and blocker_ready else None
-            blocker_ms = (
-                (blocker_receipt or {}).get("estimated_ms")
-                if mode == "stream_saturated"
-                else None
-            )
             trials_out: list[dict[str, Any]] = []
             all_repeats: list[float] = []
             all_enqueue: list[float] = []
             sample_cursor = 0
+            mode_underrun = False
+            mode_retries = probe_retries if mode == "stream_saturated" else 0
             for trial_index in range(eff_trials):
                 repeats_out: list[float] = []
                 enqueue_samples: list[float] = []
                 qualified_samples: list[bool] = []
-                for _ in range(eff_repeats):
-                    if deadline_monotonic is not None and time.monotonic() >= float(deadline_monotonic):
-                        deadline_hit = True
-                        qualified = False
-                        break
-                    if callable(pre_repeat):
-                        pre_repeat()
-                    sample = self.timer.measure(
+                if active_blocker is not None and not host_timed:
+                    (
+                        raw_durs,
+                        enqueue_samples,
+                        qualified_samples,
+                        est_enqueue_us,
+                        desired_hold_ms,
+                        t_retries,
+                        t_underrun,
+                        t_dead,
+                    ) = self._run_saturated_trial(
                         enqueue,
+                        eff_repeats=eff_repeats,
                         stream=stream,
                         blocker=active_blocker,
-                        blocker_ms=blocker_ms,
-                        blocker_stream=self.blocker_stream,
-                        blocker_done=self.blocker_done,
+                        blocker_receipt=blocker_receipt,
+                        est_enqueue_us=est_enqueue_us,
+                        desired_hold_ms=desired_hold_ms,
+                        pre_repeat=pre_repeat,
+                        cold_ring=cold_ring,
+                        deadline_monotonic=eff_deadline,
+                        spmd_lockstep=spmd_lockstep,
                     )
-                    dur_us = (
-                        traced_samples[sample_cursor]
-                        if traced_samples is not None
-                        else sample["duration_us"]
-                    )
-                    sample_cursor += 1
-                    repeats_out.append(dur_us)
-                    if sample["enqueue_us"] is not None:
-                        enqueue_samples.append(sample["enqueue_us"])
-                        all_enqueue.append(sample["enqueue_us"])
-                    if sample["stream_saturated_qualified"] is not None:
-                        qualified_samples.append(bool(sample["stream_saturated_qualified"]))
+                    mode_retries += t_retries
+                    if t_underrun:
+                        mode_underrun = True
+                    if t_dead:
+                        deadline_hit = True
+                        qualified = False
+                    for dur in raw_durs:
+                        if traced_samples is not None and sample_cursor < len(traced_samples):
+                            repeats_out.append(traced_samples[sample_cursor])
+                        else:
+                            repeats_out.append(dur)
+                        sample_cursor += 1
+                    all_enqueue.extend(enqueue_samples)
+                else:
+                    for _ in range(eff_repeats):
+                        if eff_deadline is not None and time.monotonic() >= float(eff_deadline):
+                            deadline_hit = True
+                            qualified = False
+                            break
+                        if callable(pre_repeat):
+                            pre_repeat()
+                        sample = self.timer.measure(
+                            enqueue,
+                            stream=stream,
+                            blocker=None,
+                            blocker_ms=None,
+                            blocker_stream=self.blocker_stream,
+                            blocker_done=self.blocker_done,
+                        )
+                        dur_us = (
+                            traced_samples[sample_cursor]
+                            if traced_samples is not None
+                            else sample["duration_us"]
+                        )
+                        sample_cursor += 1
+                        repeats_out.append(dur_us)
+                        if sample["enqueue_us"] is not None:
+                            enqueue_samples.append(sample["enqueue_us"])
+                            all_enqueue.append(sample["enqueue_us"])
+                        if sample["stream_saturated_qualified"] is not None:
+                            qualified_samples.append(bool(sample["stream_saturated_qualified"]))
                 if repeats_out:
                     all_repeats.extend(repeats_out)
                     trials_out.append(
@@ -854,10 +1690,12 @@ class MeasurementProtocol:
                     mode_qualified = all(
                         trial.get("stream_saturated_qualified") is True
                         for trial in trials_out
-                    )
+                    ) and not mode_underrun
+                    if mode_underrun:
+                        sat_underrun_detected = True
             else:
                 mode_qualified = not multi_op or captured
-            payload["modes"][mode] = self._mode_summary(
+            mode_summary = self._mode_summary(
                 trials_out,
                 all_repeats,
                 all_enqueue,
@@ -867,19 +1705,25 @@ class MeasurementProtocol:
                 trials_count=eff_trials,
                 repeats_count=eff_repeats,
             )
+            if mode == "stream_saturated":
+                mode_summary["underrun_detected"] = bool(mode_underrun)
+                mode_summary["blocker_retries"] = int(mode_retries)
+                mode_summary["effective_hold_ms"] = round(desired_hold_ms, _ROUND_US)
+            payload["modes"][mode] = mode_summary
             if multi_op and not captured and not mode_qualified:
                 payload["modes"][mode]["boundary"] = _HOST_SUBMISSION_SPAN
             if not mode_qualified:
                 qualified = False
         payload["deadline_exceeded"] = bool(deadline_hit)
+        payload["stream_blocker_underrun"] = bool(sat_underrun_detected)
         sat = payload["modes"].get("stream_saturated")
         primary = (
             sat
             if (sat is not None and sat.get("qualified") is True)
             else (payload["modes"].get("eager") or payload["modes"][modes[0]])
         )
-        minimum_ms = primary["minimum_us"] / 1000.0
-        median_ms = primary["median_us"] / 1000.0
+        minimum_ms = primary["minimum_us"] / _US_PER_MS
+        median_ms = primary["median_us"] / _US_PER_MS
         payload["minimum_ms"] = round(minimum_ms, _ROUND_MS)
         payload["median_ms"] = round(median_ms, _ROUND_MS)
         payload["qualified"] = bool(qualified and not deadline_hit)
@@ -1021,9 +1865,9 @@ def admit_context(**kwargs: Any) -> dict[str, Any]:
 
 
 __all__ = [
-    "BLOCKER_TARGET_MS", "CACHELINE_BYTES", "CLOCK_LOCK_BYTES",
-    "CLOCK_OPERATOR_BUSY_UNION", "CLOCK_OPERATOR_ELAPSED_SPAN", "CONTEXT_SCHEMA",
-    "ColdRing", "DEFAULT_SLOT_BYTES", "EventTimer", "GEMM_LOCK_BYTES",
+    "AdaptiveBlockerArm", "BLOCKER_MAX_HOLD_MS", "BLOCKER_TARGET_MS", "CACHELINE_BYTES",
+    "CLOCK_LOCK_BYTES", "CLOCK_OPERATOR_BUSY_UNION", "CLOCK_OPERATOR_ELAPSED_SPAN",
+    "CONTEXT_SCHEMA", "ColdRing", "DEFAULT_SLOT_BYTES", "EventTimer", "GEMM_LOCK_BYTES",
     "GEMM_LOCK_REPEATS", "GEMM_LOCK_SIZE", "HOST_FALLBACK", "L2_EVICT_MULTIPLE",
     "L2_RING_MULTIPLE", "MEASURED", "MeasurementProtocol", "REPEATS", "RING_SCHEMA",
     "SMALL_COLLECTIVE_BYTES", "SMALL_OP_US", "STREAM_SATURATION_MODES",

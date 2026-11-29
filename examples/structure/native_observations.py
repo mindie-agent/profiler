@@ -46,7 +46,7 @@ PROFILE_FILES = (
 
 PROFILER_SOURCE_FILES = (
     "normalized.py", "sources_csv.py", "sources_db.py", "events.py",
-    "native_tensor_abi.py", "body_moe_contracts.py", "body_matrix_contracts.py",
+    "native_tensor_abi.py", "observed_contracts/moe.py", "observed_contracts/matrix.py",
     "knowledge/db_source_mapping.json",
 )
 

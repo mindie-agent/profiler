@@ -47,6 +47,16 @@ from typing import Any
 import uuid
 
 from ..events import ProfilerUsageError
+from ..lease_receipt import (
+    LEASE_USAGE_EXIT_CODE,
+    LeaseReceiptError,
+    add_lease_arguments,
+    build_standalone_override_env,
+    effective_allowed_phy_ids,
+    lease_receipt_metadata,
+    resolve_lease_overlay,
+    scoped_lease_env,
+)
 from .abi import resolve_allowed_phy_ids
 from .abi_portable import capture_uri, portable_receipt, strip_caller_predictions
 from .campaign_store import (
@@ -82,7 +92,11 @@ from .observations import (
     timing_rows,
 )
 from .operators import BenchUnmodeledOperatorError, build_operator_enqueue
-from .operators_common import shape_of, validate_dtype_for_arch
+from .operators_common import (
+    bootstrap_vllm_ascend_custom_op_env,
+    shape_of,
+    validate_dtype_for_arch,
+)
 from .profiles import profile_section
 from .subgraph_runtime import (
     DECODE_GRAPH_POLICY,
@@ -92,7 +106,9 @@ from .subgraph_runtime import (
     TorchJointRuntime,
     _case_group,
     _case_participating_ranks,
+    _empty_device_cache,
     _included,
+    _make_probe_reducer,
     execute_joint_case,
     execute_local_case,
     is_collective,
@@ -113,7 +129,7 @@ from .timing import (
     measure_peak_allocated_bytes,
     reset_peak_memory_stats,
 )
-from .timing_ring import make_blocker_unit_op, resolve_l2_bytes
+from .timing_ring import BLOCKER_UNIT_SIZES, make_blocker_unit_op, resolve_l2_bytes
 
 PLAN_V1_SCHEMA = "mindie-bench-subgraph-plan/1"
 SUBGRAPH_PLAN_SCHEMA = PLAN_V1_SCHEMA
@@ -140,20 +156,8 @@ MAX_CASES = int(_SUBGRAPH_CFG["max_cases"])
 MAX_NODES = int(_SUBGRAPH_CFG["max_nodes"])
 MAX_EDGES = int(_SUBGRAPH_CFG["max_edges"])
 MAX_WORLD = int(_SUBGRAPH_CFG["max_world"])
+_CASE_GC_INTERVAL = int(_SUBGRAPH_CFG["graph_gc_interval"])
 _LOOPBACK_HOSTS = frozenset({"", "127.0.0.1", "localhost", "::1"})
-
-
-def _empty_device_cache(torch: Any, torch_npu: Any = None) -> None:
-    for holder in (getattr(torch, "npu", None) if torch is not None else None, torch_npu):
-        cleaner = getattr(holder, "empty_cache", None) if holder is not None else None
-        if callable(cleaner):
-            try:
-                cleaner()
-                return
-            except TimeoutError:
-                raise
-            except Exception:
-                continue
 
 
 def _verify_and_strip_plan(raw_plan: Mapping[str, Any]) -> dict[str, Any]:
@@ -295,6 +299,28 @@ def normalize_plan(raw_plan: Mapping[str, Any]) -> dict[str, Any]:
             if key.get("split_sizes") is not None:
                 extra_comm["send_splits"] = list(key["split_sizes"])
                 extra_comm["split_sizes"] = list(key["split_sizes"])
+            extra_kv: dict[str, Any] = {}
+            if key.get("kv_kernel_block_size") is not None:
+                extra_kv["kv_kernel_block_size"] = int(key["kv_kernel_block_size"])
+            if key.get("kv_allocator_block_size") is not None:
+                extra_kv["kv_allocator_block_size"] = int(key["kv_allocator_block_size"])
+            cache_dt = key["dtypes"].get("cache")
+            if cache_dt:
+                extra_kv["kv_dtype"] = str(cache_dt)
+            cache_lay = key["layouts"].get("cache")
+            if cache_lay:
+                extra_kv["cache_layout"] = str(cache_lay)
+            key_attrs = key.get("op_attrs") if isinstance(key.get("op_attrs"), Mapping) else {}
+            if key_attrs.get("phase"):
+                extra_kv["phase"] = str(key_attrs["phase"])
+            if key.get("aclgraph_padded_bucket") is not None:
+                extra_kv["aclgraph_padded_bucket"] = int(key["aclgraph_padded_bucket"])
+            if isinstance(key.get("strides"), Mapping) and key["strides"]:
+                extra_kv["strides"] = dict(key["strides"])
+            if case.get("work_flops") is not None:
+                extra_kv["work_flops"] = case["work_flops"]
+            if case.get("work_bytes") is not None:
+                extra_kv["work_bytes"] = case["work_bytes"]
             if not case.get("nodes"):
                 case["nodes"] = [{
                     "node_id": "n0",
@@ -308,6 +334,7 @@ def normalize_plan(raw_plan: Mapping[str, Any]) -> dict[str, Any]:
                     "shape": dict(key["canonical_shapes"]),
                     "page_geometry": key.get("page_geometry"),
                     **({"group_list": list(key["per_expert_token_counts"])} if key.get("per_expert_token_counts") is not None else {}),
+                    **extra_kv,
                     **extra_comm,
                 }]
                 case.setdefault("timed_boundary", {"include": ["n0"]})
@@ -327,6 +354,8 @@ def normalize_plan(raw_plan: Mapping[str, Any]) -> dict[str, Any]:
                     node["page_geometry"] = key["page_geometry"]
                 if node.get("group_list") is None and key.get("per_expert_token_counts") is not None:
                     node["group_list"] = list(key["per_expert_token_counts"])
+                for ek, ev in extra_kv.items():
+                    node.setdefault(ek, ev)
                 for ck, cv in extra_comm.items():
                     node.setdefault(ck, cv)
                 case["nodes"] = [node]
@@ -620,7 +649,10 @@ def _execute_abi_rejection_case(
     except TimeoutError:
         raise
     except Exception as exc:
-        _empty_device_cache(torch, torch_npu)
+        if executor is not None and callable(getattr(executor, "reset", None)):
+            executor.reset()
+        gc.collect()
+        _empty_device_cache(torch, torch_npu, reclaim_virt_addr=True)
         msg = str(exc)
         low = msg.lower()
         is_oom = (
@@ -651,6 +683,9 @@ def _execute_abi_rejection_case(
             home=home,
         )
         return blocked, True
+    if executor is not None and callable(getattr(executor, "reset", None)):
+        executor.reset()
+    gc.collect()
     _empty_device_cache(torch, torch_npu)
     diag = _build_blocked_entry(
         case,
@@ -681,6 +716,8 @@ def _reduce_collective_repeats(
         return [(m, mq, ti, ri, us, None) for m, mq, ti, ri, us in raw_rows], None, False
     expected = [int(r) for r in part_ranks]
     expected_set = set(expected)
+    if case_group is None and len(expected) < int(world_size):
+        return [(m, mq, ti, ri, us, None) for m, mq, ti, ri, us in raw_rows], None, True
     target_size = len(expected) if case_group is not None else int(world_size)
     gathered: list[Any] = [None] * max(1, target_size)
     payload = (int(rank), [(m, bool(mq), int(ti), int(ri), float(us)) for m, mq, ti, ri, us in raw_rows])
@@ -809,6 +846,7 @@ def _execute_measured_case(
         repeats=req_iters,
         timing_modes=(req_timing_mode,) if req_timing_mode else None,
         deadline_monotonic=deadline_monotonic,
+        world_size=world_size,
     )
     case_nodes = case.get("nodes") or ()
     has_collective = any(is_collective(n) for n in case_nodes if isinstance(n, Mapping))
@@ -825,12 +863,20 @@ def _execute_measured_case(
                 context["_actual_shape"] = {}
                 context.pop("_cold_coverage", None)
             enqueue = executor.build(node)
-            t_rec = wrapped_protocol.run(
-                enqueue,
-                case_id=str(case["case_id"]),
-                kind="collective",
-                nbytes=int(case.get("work_bytes") or 0),
+            case_ranks = _case_participating_ranks(case)
+            case_group = _case_group(case, runtime, executor)
+            subset_without_group = bool(
+                case_ranks and world_size > 1 and len(case_ranks) < world_size and case_group is None
             )
+            reducer = None if subset_without_group else _make_probe_reducer(runtime, executor, group=case_group)
+            coll_kwargs: dict[str, Any] = {
+                "case_id": str(case["case_id"]),
+                "kind": "collective",
+                "nbytes": int(case.get("work_bytes") or 0),
+            }
+            if reducer is not None:
+                coll_kwargs["probe_reduce"] = reducer
+            t_rec = wrapped_protocol.run(enqueue, **coll_kwargs)
             raw_rec = {
                 "status": "ok",
                 "qualified": bool(t_rec.get("qualified", True)),
@@ -845,9 +891,18 @@ def _execute_measured_case(
                 executor, case, wrapped_protocol, runtime=runtime, execution_modes=[capture_mode],
             )
     except TimeoutError:
+        flush_op = None
+        if callable(reset):
+            reset()
+        gc.collect()
+        _empty_device_cache(torch, torch_npu, reclaim_virt_addr=True)
         raise
     except Exception as exc:
-        _empty_device_cache(torch, torch_npu)
+        flush_op = None
+        if callable(reset):
+            reset()
+        gc.collect()
+        _empty_device_cache(torch, torch_npu, reclaim_virt_addr=True)
         status = "over_budget" if isinstance(exc, ProfilerUsageError) and str(exc).startswith("bench_vram_budget_exceeded:") else (
             "abi_unsupported" if isinstance(exc, ProfilerUsageError) else "failed"
         )
@@ -955,6 +1010,11 @@ def _execute_measured_case(
 
     if raw_rec.get("qualified") is False:
         unqualified_reasons.append("runtime_unqualified")
+    if (
+        summary.get("underrun_detected") is True
+        or arm_timing.get("stream_blocker_underrun") is True
+    ):
+        unqualified_reasons.append("stream_blocker_underrun")
 
     obs_rows: list[dict[str, Any]] = []
     event_ids: list[str] = []
@@ -1183,6 +1243,7 @@ class _ProtocolAdapter:
         repeats: int | None = None,
         timing_modes: Sequence[str] | None = None,
         deadline_monotonic: float | None = None,
+        world_size: int = 1,
     ) -> None:
         self._inner = inner
         self._pre_repeat = pre_repeat
@@ -1192,6 +1253,7 @@ class _ProtocolAdapter:
         self._repeats = repeats
         self._timing_modes = tuple(timing_modes) if timing_modes else None
         self._deadline = deadline_monotonic
+        self._world_size = max(1, int(world_size))
 
     def run(self, enqueue: Callable[[], Any], **kwargs: Any) -> dict[str, Any]:
         extra: dict[str, Any] = {}
@@ -1209,6 +1271,8 @@ class _ProtocolAdapter:
             extra["timing_modes"] = self._timing_modes
         if self._deadline is not None:
             extra["deadline_monotonic"] = self._deadline
+        if self._world_size > 1 and "world_size" not in kwargs:
+            extra["world_size"] = self._world_size
         if extra:
             try:
                 return self._inner.run(enqueue, **kwargs, **extra)
@@ -1228,6 +1292,8 @@ def _collective_cache_hit_consensus(
     """Require unanimous rank agreement before skipping a multi-rank collective."""
     if world_size <= 1 or runtime is None:
         return local_hit
+    if group is None and group_size is not None and int(group_size) < int(world_size):
+        return False
     dist = getattr(runtime, "dist", None)
     all_gather_obj = getattr(dist, "all_gather_object", None) if dist is not None else None
     if callable(all_gather_obj):
@@ -1235,6 +1301,36 @@ def _collective_cache_hit_consensus(
         flags: list[Any] = [False] * max(1, size)
         _call_all_gather(dist, flags, bool(local_hit), group=group)
         return all(bool(item) for item in flags)
+    return False
+
+
+def _collective_deadline_exceeded_consensus(
+    local_exceeded: bool,
+    *,
+    runtime: Any,
+    executor: Any,
+    world_size: int,
+    group: Any = None,
+    group_size: int | None = None,
+) -> bool:
+    """Consensus OR/MAX of budget_s deadline expiry across participating ranks; never skip unreduced."""
+    if world_size <= 1:
+        return bool(local_exceeded)
+    if group is None and group_size is not None and int(group_size) < int(world_size):
+        return False
+    ctx = getattr(executor, "context", None) if executor is not None else None
+    dist = getattr(runtime, "dist", None) if runtime is not None else None
+    if dist is None and isinstance(ctx, Mapping) and ctx.get("dist_initialized"):
+        dist = ctx.get("dist")
+    all_gather_obj = getattr(dist, "all_gather_object", None) if dist is not None else None
+    if callable(all_gather_obj):
+        size = int(group_size) if (group is not None and group_size is not None) else int(world_size)
+        flags: list[Any] = [False] * max(1, size)
+        _call_all_gather(dist, flags, bool(local_exceeded), group=group)
+        return any(bool(item) for item in flags)
+    reducer = _make_probe_reducer(runtime, executor, group=group)
+    if callable(reducer):
+        return bool(reducer(1.0 if local_exceeded else 0.0) >= 0.5)
     return False
 
 
@@ -1276,7 +1372,7 @@ def _merge_world_case_records(
     has_gather = world_size > 1 and dist is not None and callable(getattr(dist, "all_gather_object", None))
     if not has_gather:
         merged = [local_records[i] for i in range(plan_case_count) if i in local_records]
-        return _unpack_merged_records(merged) + (True,)
+        return _unpack_merged_records(merged) + (world_size <= 1 or int(rank) == 0,)
     gathered: list[Any] = [None] * int(world_size)
     _call_all_gather(dist, gathered, (int(rank), local_records))
     by_idx: dict[int, tuple[int, dict[str, Any]]] = {}
@@ -1335,14 +1431,18 @@ def _share_sealed_manifest(
 ) -> dict[str, Any]:
     dist = getattr(runtime, "dist", None) if runtime is not None else None
     if world_size <= 1 or dist is None or not callable(getattr(dist, "all_gather_object", None)):
-        assert sealed is not None
+        if sealed is None:
+            raise ProfilerUsageError(
+                "bench_multirank_gather_unavailable: world_size > 1 requires distributed all_gather_object"
+            )
         return sealed
     gathered: list[Any] = [None] * int(world_size)
     _call_all_gather(dist, gathered, sealed if int(rank) == 0 else None)
     for item in gathered:
         if isinstance(item, Mapping):
             return dict(item)
-    assert sealed is not None
+    if sealed is None:
+        raise ProfilerUsageError("bench_multirank_manifest_missing_from_rank0")
     return sealed
 
 
@@ -1370,6 +1470,7 @@ def _run_normalized_campaign(
     run_id: str | None = None,
     traced_intervals_provider: Callable[[Mapping[str, Any]], Sequence[Any] | None] | None = None,
     home: str | None = None,
+    lease_metadata: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """[Cohesive-Pipeline] Execute ONLY the unmeasured delta of normalized ``plan``."""
     resolved_home = os.environ.get("HOME") if home is None else home
@@ -1513,7 +1614,23 @@ def _run_normalized_campaign(
                 }
                 continue
 
-        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+        if deadline_monotonic is not None:
+            local_expired = time.monotonic() >= deadline_monotonic
+            deadline_hit = (
+                _collective_deadline_exceeded_consensus(
+                    local_expired,
+                    runtime=runtime,
+                    executor=executor,
+                    world_size=world_size,
+                    group=case_group,
+                    group_size=len(case_ranks) if case_ranks else world_size,
+                )
+                if is_comm_case and world_size > 1
+                else local_expired
+            )
+        else:
+            deadline_hit = False
+        if deadline_hit:
             blocked = _build_blocked_entry(
                 case_with_plan,
                 status="deadline_exceeded",
@@ -1590,7 +1707,12 @@ def _run_normalized_campaign(
         }
         if executor is not None and callable(getattr(executor, "reset", None)):
             executor.reset()
-        gc.collect()
+        gc.collect() if ((idx + 1) % _CASE_GC_INTERVAL == 0) else gc.collect(0)
+        exec_ctx = getattr(executor, "context", None) if executor is not None else None
+        _empty_device_cache(
+            getattr(executor, "torch", None) if executor is not None else None,
+            exec_ctx.get("torch_npu") if isinstance(exec_ctx, Mapping) else None,
+        )
 
     (
         cases_out,
@@ -1654,7 +1776,7 @@ def _run_normalized_campaign(
             if clock_ops == {CLOCK_OPERATOR_BUSY_UNION}
             else CLOCK_OPERATOR_ELAPSED_SPAN
         )
-        manifest_body = portable_receipt({
+        raw_manifest: dict[str, Any] = {
             "schema": CAMPAIGN_SCHEMA,
             "campaign_id": campaign_id,
             "run_id": resolved_run_id,
@@ -1674,7 +1796,10 @@ def _run_normalized_campaign(
             "cases": cases_out,
             "blocked_cases": blocked_out,
             "worker_diagnostics": diag_out,
-        }, home=resolved_home)
+        }
+        if lease_metadata is not None:
+            raw_manifest["lease"] = dict(lease_metadata)
+        manifest_body = portable_receipt(raw_manifest, home=resolved_home)
         sealed = seal_payload(manifest_body, "campaign_sha256")
         manifest_path = store.bucket_dir(env_id) / "campaign_manifest.json"
         _atomic_write_json(manifest_path, sealed)
@@ -1705,6 +1830,7 @@ def run_campaign(
     run_id: str | None = None,
     traced_intervals_provider: Callable[[Mapping[str, Any]], Sequence[Any] | None] | None = None,
     home: str | None = None,
+    lease_metadata: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute ONLY the unmeasured delta of ``raw_plan`` and publish ``mindie-bench-campaign/1``."""
     return _run_normalized_campaign(
@@ -1730,6 +1856,7 @@ def run_campaign(
         run_id=run_id,
         traced_intervals_provider=traced_intervals_provider,
         home=home,
+        lease_metadata=lease_metadata,
     )
 
 
@@ -1765,21 +1892,84 @@ def _run_plan_parser() -> argparse.ArgumentParser:
     parser.add_argument("--allowed-phy-ids", default=None)
     parser.add_argument("--l2-mib", type=float, default=None)
     parser.add_argument("--world-size", type=int, default=1)
-    parser.add_argument("--nnodes", type=int, default=1)
-    parser.add_argument("--node-rank", type=int, default=0)
-    parser.add_argument("--master-addr", default="127.0.0.1")
-    parser.add_argument("--master-port", type=int, default=_DEFAULT_MASTER_PORT)
+    parser.add_argument("--nnodes", type=int, default=None)
+    parser.add_argument("--node-rank", type=int, default=None)
+    parser.add_argument("--master-addr", default=None)
+    parser.add_argument("--master-port", type=int, default=None)
     parser.add_argument("--force-remeasure", action="store_true")
     parser.add_argument("--retry-unsupported", action="store_true")
     parser.add_argument("--allow-cpu-smoke", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--out", "--output", dest="output", default=None)
+    add_lease_arguments(parser)
     return parser
 
 
-def _execute_cli_plan(plan: Mapping[str, Any], args: argparse.Namespace) -> int:
+def _prepare_campaign_lease(args: argparse.Namespace) -> dict[str, Any] | None:
+    lease_overlay = resolve_lease_overlay(args)
+    args._standalone_lease_env = (
+        build_standalone_override_env(args) if lease_overlay is None else {}
+    )
+    eff_phy = effective_allowed_phy_ids(args, lease_overlay)
+    if getattr(args, "allowed_phy_ids", None) is None and eff_phy is not None:
+        args.allowed_phy_ids = eff_phy
+    if lease_overlay is not None:
+        if getattr(args, "nnodes", None) is None:
+            args.nnodes = lease_overlay["nnodes"]
+        if getattr(args, "node_rank", None) is None:
+            args.node_rank = lease_overlay["node_rank"]
+        if getattr(args, "master_addr", None) is None and lease_overlay["master_addr"]:
+            args.master_addr = lease_overlay["master_addr"]
+        if getattr(args, "master_port", None) is None and lease_overlay["master_port"] is not None:
+            args.master_port = lease_overlay["master_port"]
+    args.nnodes = 1 if getattr(args, "nnodes", None) is None else int(args.nnodes)
+    args.node_rank = 0 if getattr(args, "node_rank", None) is None else int(args.node_rank)
+    args.master_addr = "127.0.0.1" if not getattr(args, "master_addr", None) else str(args.master_addr)
+    args.master_port = (
+        _DEFAULT_MASTER_PORT
+        if getattr(args, "master_port", None) is None
+        else int(args.master_port)
+    )
+    return lease_overlay
+
+
+def _effective_campaign_env_overlay(
+    args: argparse.Namespace,
+    lease_overlay: Mapping[str, Any] | None,
+) -> Mapping[str, Any] | None:
+    if lease_overlay is not None:
+        return lease_overlay
+    standalone = dict(getattr(args, "_standalone_lease_env", None) or {})
+    if os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "").strip():
+        standalone.pop("ASCEND_RT_VISIBLE_DEVICES", None)
+    return standalone or None
+
+
+def _execute_cli_plan(
+    plan: Mapping[str, Any],
+    args: argparse.Namespace,
+    *,
+    lease_overlay: Mapping[str, Any] | None = None,
+) -> int:
+    with scoped_lease_env(_effective_campaign_env_overlay(args, lease_overlay)):
+        return _execute_cli_plan_in_env(plan, args, lease_overlay=lease_overlay)
+
+
+def _execute_cli_plan_in_env(
+    plan: Mapping[str, Any],
+    args: argparse.Namespace,
+    *,
+    lease_overlay: Mapping[str, Any] | None = None,
+) -> int:
+    rank = int(os.environ.get("RANK", "0"))
+    world = int(os.environ.get("WORLD_SIZE", str(getattr(args, "world_size", 1) or 1)))
+    plan_rank = plan.get("rank")
+    is_rank_pinned_owner = (
+        plan_rank is not None and not isinstance(plan_rank, bool) and int(plan_rank) == rank
+    )
+    is_emitter = world <= 1 or rank == 0 or is_rank_pinned_owner
     if args.dry_run:
-        summary = portable_receipt({
+        summary_payload: dict[str, Any] = {
             "schema": CAMPAIGN_SCHEMA,
             "status": "dry_run",
             "plan_id": plan.get("plan_id"),
@@ -1796,16 +1986,23 @@ def _execute_cli_plan(plan: Mapping[str, Any], args: argparse.Namespace) -> int:
                 }
                 for c in plan["cases"]
             ],
-        }, home=os.environ.get("HOME"))
-        _emit(summary, args.output)
+        }
+        if lease_overlay is not None:
+            summary_payload["lease"] = lease_receipt_metadata(lease_overlay)
+        summary = portable_receipt(summary_payload, home=os.environ.get("HOME"))
+        if is_emitter:
+            _emit(summary, args.output)
         return 0
+    if not args.allow_cpu_smoke:
+        bootstrap_vllm_ascend_custom_op_env(allow_cpu_smoke=False)
     try:
         import torch
         import torch_npu  # noqa: F401
     except TimeoutError:
         raise
     except Exception as exc:
-        _emit({"schema": CAMPAIGN_SCHEMA, "status": "torch_npu_unavailable", "reason": str(exc)[:_REASON_LIMIT]}, args.output)
+        if is_emitter:
+            _emit({"schema": CAMPAIGN_SCHEMA, "status": "torch_npu_unavailable", "reason": str(exc)[:_REASON_LIMIT]}, args.output)
         return _EXIT_UNAVAIL
     from .abi import device_properties
     from .timing import admit_context, close_context
@@ -1828,11 +2025,8 @@ def _execute_cli_plan(plan: Mapping[str, Any], args: argparse.Namespace) -> int:
         allocate=bool(l2_bytes is not None and not args.allow_cpu_smoke),
         allow_cpu_smoke=bool(args.allow_cpu_smoke),
     )
-    rank = int(os.environ.get("RANK", "0"))
-    world = int(os.environ.get("WORLD_SIZE", str(args.world_size)))
     context.update({"rank": rank, "world_size": world, "l2_bytes": l2_bytes})
     if not args.allow_cpu_smoke:
-        context["blocker_unit_op"] = make_blocker_unit_op(torch, context["device"]["ordinal"])
         _calibrate_context_blocker(context, auto_unit_op=True)
     props = device_properties(torch_npu, context["device"]["ordinal"], torch=torch)
     hw_sku = str(props.get("name") or plan.get("sku") or "unknown")
@@ -1870,21 +2064,28 @@ def _execute_cli_plan(plan: Mapping[str, Any], args: argparse.Namespace) -> int:
                 retry_unsupported=bool(args.retry_unsupported),
                 l2_bytes=l2_bytes,
                 nominal_clock_mhz=props.get("clock_mhz"),
+                lease_metadata=lease_receipt_metadata(lease_overlay),
             )
         finally:
             executor.reset()
             runtime.close()
     finally:
         close_context(context)
-    _emit(manifest, args.output)
+    if is_emitter:
+        _emit(manifest, args.output)
     return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry for ``mindie-profiler bench run-plan``."""
     args = _run_plan_parser().parse_args(list(argv or ()))
+    try:
+        lease_overlay = _prepare_campaign_lease(args)
+    except LeaseReceiptError as exc:
+        print(f"mindie-profiler bench run-plan: {exc}", file=sys.stderr)
+        return LEASE_USAGE_EXIT_CODE
     plan = load_campaign_plan(args.plan)
-    return _execute_cli_plan(plan, args)
+    return _execute_cli_plan(plan, args, lease_overlay=lease_overlay)
 
 
 def _sku_alias_parser() -> argparse.ArgumentParser:
@@ -1908,12 +2109,18 @@ def _sku_alias_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--out", "--output", dest="output", default=None)
+    add_lease_arguments(parser)
     return parser
 
 
 def main_sku(argv: Sequence[str] | None = None) -> int:
     """Thin zero-logic CLI alias for ``mindie-profiler bench sku``."""
     args = _sku_alias_parser().parse_args(list(argv or ()))
+    try:
+        lease_overlay = _prepare_campaign_lease(args)
+    except LeaseReceiptError as exc:
+        print(f"mindie-profiler bench sku: {exc}", file=sys.stderr)
+        return LEASE_USAGE_EXIT_CODE
     plan = build_l0_plan(sku=args.sku, domains=args.domain, dtypes=args.dtype)
     if args.limit is not None:
         if args.limit < 0:
@@ -1926,11 +2133,7 @@ def main_sku(argv: Sequence[str] | None = None) -> int:
     normalized = normalize_plan(plan)
     args.stage = "s0_local"
     args.world_size = 1
-    args.nnodes = 1
-    args.node_rank = 0
-    args.master_addr = "127.0.0.1"
-    args.master_port = _DEFAULT_MASTER_PORT
-    return _execute_cli_plan(normalized, args)
+    return _execute_cli_plan(normalized, args, lease_overlay=lease_overlay)
 
 
 def _subgraph_require(condition: bool, reason: str) -> None:
@@ -1947,14 +2150,6 @@ def _subgraph_bounded(value: Any, reason: str, limit: int) -> None:
     )
 
 
-def _blocker_prefix(unit_op: Any, repeats: int) -> Any:
-    def arm() -> None:
-        for _ in range(int(repeats)):
-            unit_op()
-
-    return arm
-
-
 def _calibrate_context_blocker(context: dict[str, Any], *, auto_unit_op: bool = False) -> None:
     if context.get("blocker") is not None or context.get("allow_cpu_smoke"):
         return
@@ -1962,22 +2157,42 @@ def _calibrate_context_blocker(context: dict[str, Any], *, auto_unit_op: bool = 
     if runtime is None or not getattr(runtime, "available", False):
         return
     unit_op = context.get("blocker_unit_op")
-    if not callable(unit_op):
-        torch = context.get("torch")
-        if not auto_unit_op or torch is None:
-            return
-        if not (
-            callable(getattr(torch, "randn", None))
-            and (callable(getattr(torch, "mm", None)) or callable(getattr(torch, "matmul", None)))
+    if callable(unit_op):
+        calibrated = calibrate_blocker(runtime, unit_op)
+        context["blocker_receipt"] = calibrated.receipt()
+        if calibrated.repeats:
+            context["blocker"] = calibrated.build_arm(unit_op)
+        return
+    torch = context.get("torch")
+    if not auto_unit_op or torch is None:
+        return
+    if not (
+        callable(getattr(torch, "randn", None))
+        and (callable(getattr(torch, "mm", None)) or callable(getattr(torch, "matmul", None)))
+    ):
+        return
+    ordinal = int((context.get("device") or {}).get("ordinal") or 0)
+    cap_bytes = int((context.get("budget") or {}).get("cap_bytes") or 0)
+    best_pair: tuple[Any, Any] | None = None
+    for size in BLOCKER_UNIT_SIZES:
+        candidate_op = make_blocker_unit_op(torch, ordinal, size=size, cap_bytes=cap_bytes)
+        calibrated = calibrate_blocker(runtime, candidate_op)
+        if best_pair is None or (
+            calibrated.calibrated and not best_pair[0].calibrated
+        ) or (
+            calibrated.calibrated == best_pair[0].calibrated
+            and calibrated.effective_hold_ms > best_pair[0].effective_hold_ms
         ):
-            return
-        ordinal = int((context.get("device") or {}).get("ordinal") or 0)
-        unit_op = make_blocker_unit_op(torch, ordinal)
-        context["blocker_unit_op"] = unit_op
-    calibrated = calibrate_blocker(runtime, unit_op)
-    context["blocker_receipt"] = calibrated.receipt()
-    if calibrated.repeats:
-        context["blocker"] = _blocker_prefix(unit_op, calibrated.repeats)
+            best_pair = (calibrated, candidate_op)
+        if calibrated.calibrated and calibrated.device_bound:
+            break
+    if best_pair is None:
+        return
+    chosen_cal, chosen_op = best_pair
+    context["blocker_unit_op"] = chosen_op
+    context["blocker_receipt"] = chosen_cal.receipt()
+    if chosen_cal.repeats:
+        context["blocker"] = chosen_cal.build_arm(chosen_op)
 
 
 def validate_subgraph_plan(plan: Mapping[str, Any]) -> dict[str, Any]:
@@ -2180,6 +2395,13 @@ def run_subgraph_plan(
         _emit_case_observations(
             journal, plan, case, record, identity, stage, rank=context_rank
         )
+        if callable(reset):
+            reset()
+        gc.collect() if (len(records) % _CASE_GC_INTERVAL == 0) else gc.collect(0)
+        _empty_device_cache(
+            getattr(executor, "torch", None) if executor is not None else None,
+            context.get("torch_npu") if isinstance(context, Mapping) else None,
+        )
     ok = all(
         record["status"] in {"ok", "skipped_stage", "skipped_non_participant"}
         for record in records
@@ -2220,6 +2442,7 @@ def _subgraph_parser() -> argparse.ArgumentParser:
     parser.add_argument("--observations", default=None, help="append observation rows here")
     parser.add_argument("--out", "--output", dest="output", default=None)
     parser.add_argument("--dry-run", action="store_true")
+    add_lease_arguments(parser)
     return parser
 
 
@@ -2270,6 +2493,11 @@ def _subgraph_rank_mismatch(plan: Mapping[str, Any], rank: int, world: int) -> b
 def main_subgraph(argv: Sequence[str] | None = None) -> int:
     """CLI entry for ``mindie-profiler bench subgraph`` routed through ``campaign_runner``."""
     args = _subgraph_parser().parse_args(list(argv or ()))
+    try:
+        lease_overlay = _prepare_campaign_lease(args)
+    except LeaseReceiptError as exc:
+        print(f"mindie-profiler bench subgraph: {exc}", file=sys.stderr)
+        return LEASE_USAGE_EXIT_CODE
     raw = _load_raw_plan_json(args.plan)
     is_v2 = str(raw.get("schema") or "") == PLAN_V2_SCHEMA
     if is_v2:
@@ -2285,11 +2513,7 @@ def main_subgraph(argv: Sequence[str] | None = None) -> int:
             )
         args.campaign_dir = args.campaign_dir or ".mindie-bench-campaign"
         args.world_size = int(normalized.get("world_size") or 1)
-        args.nnodes = 1
-        args.node_rank = 0
-        args.master_addr = "127.0.0.1"
-        args.master_port = _DEFAULT_MASTER_PORT
-        return _execute_cli_plan(normalized, args)
+        return _execute_cli_plan(normalized, args, lease_overlay=lease_overlay)
     plan = validate_subgraph_plan(raw)
     if args.stage:
         plan["stage"] = args.stage
@@ -2301,6 +2525,16 @@ def main_subgraph(argv: Sequence[str] | None = None) -> int:
             {**case, "execution_modes": resolve_case_execution_modes({**case, "execution_modes": None}, plan["execution_modes"])}
             for case in plan["cases"]
         ]
+    with scoped_lease_env(_effective_campaign_env_overlay(args, lease_overlay)):
+        return _run_v1_subgraph_in_env(plan, args, lease_overlay=lease_overlay)
+
+
+def _run_v1_subgraph_in_env(
+    plan: dict[str, Any],
+    args: argparse.Namespace,
+    *,
+    lease_overlay: Mapping[str, Any] | None = None,
+) -> int:
     rank, world = _subgraph_rank_environment(plan)
     if _subgraph_rank_mismatch(plan, rank, world):
         _emit(
@@ -2318,12 +2552,8 @@ def main_subgraph(argv: Sequence[str] | None = None) -> int:
         if args.stage:
             normalized["stage"] = args.stage
         args.world_size = int(normalized.get("world_size") or 1)
-        args.nnodes = 1
-        args.node_rank = 0
-        args.master_addr = "127.0.0.1"
-        args.master_port = _DEFAULT_MASTER_PORT
-        return _execute_cli_plan(normalized, args)
-    summary = {
+        return _execute_cli_plan_in_env(normalized, args, lease_overlay=lease_overlay)
+    summary: dict[str, Any] = {
         "schema": SUBGRAPH_RUN_SCHEMA,
         "status": "dry_run",
         "plan_id": plan.get("plan_id"),
@@ -2343,9 +2573,13 @@ def main_subgraph(argv: Sequence[str] | None = None) -> int:
             for case in plan["cases"]
         ],
     }
+    if lease_overlay is not None:
+        summary["lease"] = lease_receipt_metadata(lease_overlay)
     if args.dry_run:
         _emit(portable_receipt(summary, home=os.environ.get("HOME")), args.output)
         return 0
+    if not args.allow_cpu_smoke:
+        bootstrap_vllm_ascend_custom_op_env(allow_cpu_smoke=False)
     try:
         import torch
         import torch_npu  # noqa: F401
@@ -2403,6 +2637,8 @@ def main_subgraph(argv: Sequence[str] | None = None) -> int:
             runtime.close()
     finally:
         close_context(context)
+    if lease_overlay is not None:
+        result = {**result, "lease": lease_receipt_metadata(lease_overlay)}
     output = f"{args.output}.rank{rank}.json" if args.output and world > 1 else args.output
     _emit(portable_receipt(result, home=os.environ.get("HOME")), output)
     return 0 if result["status"] == "ok" else _EXIT_ERR

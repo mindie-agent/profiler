@@ -29,10 +29,13 @@ import json
 import math
 import os
 import shlex
+import signal
 import subprocess
 import time
 from statistics import median
 from typing import Any, Mapping, Sequence
+
+_KILL_DRAIN_TIMEOUT_S = 2.0
 
 
 def _overlay():
@@ -69,9 +72,11 @@ def pair_differences(trials: Sequence[Mapping[str, Any]], *, warmup: int = 0) ->
         sequence = raw.get("sequence")
         if sequence is not None and (isinstance(sequence, bool) or not isinstance(sequence, int)):
             raise ValueError(f"sequence must be an integer or None, got {sequence!r}")
+        raw_clock = raw.get("clock_source")
+        clock_source = str(raw_clock) if raw_clock is not None else None
         grouped.setdefault(trial, {"base": [], "pr": []})[arm].append(
             {"duration_ms": value, "sequence": sequence,
-             "outputs_ok": raw.get("outputs_ok")}
+             "outputs_ok": raw.get("outputs_ok"), "clock_source": clock_source}
         )
     trial_numbers = sorted(grouped)
     skipped = set(trial_numbers[:warmup])
@@ -81,6 +86,8 @@ def pair_differences(trials: Sequence[Mapping[str, Any]], *, warmup: int = 0) ->
     base_values: list[float] = []
     pr_values: list[float] = []
     excluded: list[dict[str, Any]] = []
+    excluded_output_mismatch = 0
+    excluded_clock_mismatch = 0
     counts = {"faster": 0, "slower": 0, "equal": 0}
     for trial in trial_numbers:
         if trial in skipped:
@@ -99,6 +106,20 @@ def pair_differences(trials: Sequence[Mapping[str, Any]], *, warmup: int = 0) ->
                         "outputs_ok": False}
                 pairs.append(pair)
                 excluded.append(pair)
+                excluded_output_mismatch += 1
+                continue
+            base_clock = base_records[0].get("clock_source")
+            pr_clock = pr_records[0].get("clock_source")
+            if base_clock != pr_clock:
+                pair = {"trial": trial, "sequence": sequence,
+                        "status": "excluded_clock_mismatch",
+                        "reason": f"mixed clock sources: base={base_clock!r} vs pr={pr_clock!r}",
+                        "base_ms": base_ms, "pr_ms": pr_ms,
+                        "base_clock_source": base_clock, "pr_clock_source": pr_clock,
+                        "delta_ms": None, "relative": None, "direction": None}
+                pairs.append(pair)
+                excluded.append(pair)
+                excluded_clock_mismatch += 1
                 continue
             delta = pr_ms - base_ms
             relative = delta / base_ms if base_ms != 0 else None
@@ -109,11 +130,14 @@ def pair_differences(trials: Sequence[Mapping[str, Any]], *, warmup: int = 0) ->
                 relatives.append(relative)
             base_values.append(base_ms)
             pr_values.append(pr_ms)
-            pairs.append({
+            pair_entry: dict[str, Any] = {
                 "trial": trial, "sequence": sequence, "status": "paired",
                 "base_ms": base_ms, "pr_ms": pr_ms, "delta_ms": delta,
                 "relative": relative, "direction": direction,
-            })
+            }
+            if base_clock is not None:
+                pair_entry["clock_source"] = base_clock
+            pairs.append(pair_entry)
         else:
             flags = (("missing base arm", not base_records),
                      ("missing pr arm", not pr_records),
@@ -132,7 +156,8 @@ def pair_differences(trials: Sequence[Mapping[str, Any]], *, warmup: int = 0) ->
         "pairs": pairs,
         "unpaired": [pair for pair in pairs if pair["status"] == "unpaired"],
         "excluded": excluded,
-        "excluded_output_mismatch_count": len(excluded),
+        "excluded_output_mismatch_count": excluded_output_mismatch,
+        "excluded_clock_mismatch_count": excluded_clock_mismatch,
         "eligible_pairs": len(deltas),
         "excluded_pairs": len(excluded),
         "paired_median_delta_ms": float(median(deltas)) if deltas else None,
@@ -213,7 +238,7 @@ def run_paired_trials(plan: Mapping[str, Any], trial_runner: Any, *,
                 break
             record = {"trial": trial_number, "arm": arm,
                       "duration_ms": float(duration), "sequence": sequence}
-            for key in ("outputs_ok", "wall_duration_ms", "returncode"):
+            for key in ("outputs_ok", "wall_duration_ms", "returncode", "clock_source"):
                 if key in outcome:
                     record[key] = outcome[key]
             records.append(record)
@@ -280,6 +305,67 @@ def _parse_receipt(stdout: bytes) -> tuple[float | None, Any]:
     return None, None
 
 
+def _terminate_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    """Kill the trial child and any descendants in its isolated process group."""
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=_KILL_DRAIN_TIMEOUT_S,
+                check=False,
+            )
+        except TimeoutError:
+            raise
+        except (subprocess.SubprocessError, OSError):
+            pass
+    else:
+        killpg = getattr(os, "killpg", None)
+        sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+        if callable(killpg):
+            try:
+                killpg(proc.pid, sigkill)
+            except TimeoutError:
+                raise
+            except OSError:
+                pass
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except TimeoutError:
+            raise
+        except OSError:
+            pass
+
+
+def _reap_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    """Force-kill a trial process tree and drain/reap within a bounded grace period."""
+    _terminate_process_tree(proc)
+    try:
+        proc.communicate(timeout=_KILL_DRAIN_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        _terminate_process_tree(proc)
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except TimeoutError:
+                    raise
+                except OSError:
+                    pass
+        try:
+            proc.wait(timeout=_KILL_DRAIN_TIMEOUT_S)
+        except TimeoutError:
+            raise
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+    except TimeoutError:
+        raise
+    except OSError:
+        pass
+
+
 def subprocess_trial_runner(command: str, *, timeout_s: float | None = None):
     """Run one ABBA arm in its own process with the per-arm cache environment."""
     overlay = _overlay()
@@ -293,20 +379,34 @@ def subprocess_trial_runner(command: str, *, timeout_s: float | None = None):
                sequence: int, trial: int) -> dict[str, Any]:
         child_env = {**os.environ, **dict(env), "PYTHONPATH": pythonpath}
         started = time.perf_counter()
-        proc = subprocess.Popen(
-            list(argv), cwd=tree, env=child_env,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        popen_kwargs: dict[str, Any] = {
+            "cwd": tree,
+            "env": child_env,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+        }
+        if os.name == "nt":
+            creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            if creationflags:
+                popen_kwargs["creationflags"] = creationflags
+        else:
+            popen_kwargs["start_new_session"] = True
+        proc = subprocess.Popen(list(argv), **popen_kwargs)
         try:
             stdout, stderr = proc.communicate(timeout=limit)
         except subprocess.TimeoutExpired as exc:
-            proc.kill()
-            proc.communicate()
+            _reap_process_tree(proc)
             raise TimeoutError(
                 f"trial {trial} arm {arm} exceeded the {limit:.0f}s limit") from exc
+        except BaseException:
+            _reap_process_tree(proc)
+            raise
         wall_duration_ms = (time.perf_counter() - started) * 1000.0
         device_ms, receipt_outputs = _parse_receipt(stdout)
+        clock_source = "device_receipt" if device_ms is not None else "wall"
         return {
             "duration_ms": device_ms if device_ms is not None else wall_duration_ms,
+            "clock_source": clock_source,
             "wall_duration_ms": wall_duration_ms,
             "returncode": proc.returncode,
             "outputs_ok": proc.returncode == 0 and receipt_outputs is not False,

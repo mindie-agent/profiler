@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from mindie_profiler.body_attention_contracts import (
+from mindie_profiler.observed_contracts.attention import (
     attention_contract_diagnostic,
     attention_contract_scope,
     observed_attention_contract,

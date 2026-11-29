@@ -22,9 +22,18 @@
 
 from __future__ import annotations
 
-import argparse, fnmatch, json, os, re, shutil, stat
-import subprocess, sys, tempfile
+import argparse, atexit, fnmatch, json, os, re, shutil, signal, stat
+import subprocess, sys, tempfile, threading
 from typing import Any, Iterable, Mapping, Sequence
+from ..lease_receipt import (
+    LEASE_USAGE_EXIT_CODE,
+    LeaseReceiptError,
+    add_lease_arguments,
+    build_standalone_override_env,
+    lease_receipt_metadata,
+    resolve_lease_overlay,
+    scoped_lease_env,
+)
 from .profiles import profile_section
 # Trial execution lives in a sibling module so both files stay below the cap.
 from .pr_overlay_trials import (
@@ -46,7 +55,73 @@ MAX_STDERR_CHARS = int(_CFG["max_stderr_chars"])
 MAX_MESSAGE_CHARS = MAX_STDERR_CHARS // 2
 _DIR_MODE = stat.S_IRWXU
 _MAX_TRITON_SCAN_CHARS = int(_CFG["max_triton_scan_chars"])
+_POSIX_SIGNAL_EXIT_BASE = int.from_bytes(b"\x80", "big")
 _ARMS = ("base", "pr")
+_OVERLAY_MARKER_NAME = ".mindie_pr_overlay.json"
+_OWNED_OVERLAY_ROOTS: set[str] = set()
+
+
+class _OverlayInterrupted(BaseException):
+    """Internal signal interruption raised to trigger guaranteed worktree cleanup."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"interrupted by signal {signum}")
+        self.signum = int(signum)
+
+
+def _install_cleanup_signal_traps(trap_state: dict[str, Any]) -> list[tuple[int, Any]]:
+    """Trap SIGINT/SIGTERM on the main thread so temporary worktrees never leak."""
+    if threading.current_thread() is not threading.main_thread():
+        return []
+    trapped: list[int] = [signal.SIGINT]
+    sigterm = getattr(signal, "SIGTERM", None)
+    if sigterm is not None:
+        trapped.append(sigterm)
+
+    def _handle_signal(signum: int, _frame: Any) -> None:
+        trap_state["signal"] = int(signum)
+        if trap_state["cleaning"]:
+            return
+        raise _OverlayInterrupted(int(signum))
+
+    previous: list[tuple[int, Any]] = []
+    for sig in trapped:
+        try:
+            prior = signal.getsignal(sig)
+            signal.signal(sig, _handle_signal)
+            previous.append((sig, prior))
+        except TimeoutError:
+            raise
+        except (OSError, ValueError):
+            continue
+    return previous
+
+
+def _restore_signal_handlers(previous: Sequence[tuple[int, Any]]) -> None:
+    for sig, prior in previous:
+        try:
+            signal.signal(sig, prior)
+        except TimeoutError:
+            raise
+        except (OSError, ValueError):
+            continue
+
+
+def _make_atexit_cleanup(cleanup_state: dict[str, Any]) -> Any:
+    """Build an idempotent atexit worktree cleanup callback for an active overlay."""
+
+    def _atexit_cleanup() -> None:
+        if cleanup_state["done"] or cleanup_state["plan"] is None:
+            return
+        try:
+            remove_overlay(cleanup_state["plan"])
+        except TimeoutError:
+            raise
+        except (ValueError, RuntimeError, OSError):
+            return
+        cleanup_state["done"] = True
+
+    return _atexit_cleanup
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _STATUS_RE = re.compile(r"^[ACDMRTUXB][0-9]{0,3}$")
 _INERT_SUFFIXES = frozenset({
@@ -325,6 +400,12 @@ def _cleanup_partial(root: str, repo: str, worktrees: Sequence[str]) -> None:
             raise
         except OSError:
             pass
+    try:
+        _git(repo, ["worktree", "prune"], context="worktree prune")
+    except TimeoutError:
+        raise
+    except (RuntimeError, OSError):
+        pass
 def plan_overlay(
     repo: str | os.PathLike[str], base_rev: str, candidate_rev: str, *,
     overlay_id: str, overlay_root: str | os.PathLike[str] | None = None,
@@ -359,19 +440,26 @@ def plan_overlay(
         OVERLAY_ROOT_TEMPLATE.format(overlay_id=overlay_id) if overlay_root is None
         else os.fspath(overlay_root)
     )
+    if _is_forbidden_overlay_root(root, repo_abs=repo_abs):
+        raise ValueError(f"refusing to create overlay root at forbidden path: {root}")
     if os.path.lexists(root):
         raise RuntimeError(f"overlay root already exists and is not owned by this call: {root}")
     parent_dir = os.path.dirname(root)
     if not os.path.isdir(parent_dir):
         raise RuntimeError(f"overlay root parent does not exist: {parent_dir}")
     os.mkdir(root, mode=_DIR_MODE)
+    _OWNED_OVERLAY_ROOTS.add(root)
     base_tree, pr_tree = os.path.join(root, "base"), os.path.join(root, "pr")
     created: list[str] = []
     try:
+        if os.path.isdir(root) and not os.path.islink(root):
+            marker_path = os.path.join(root, _OVERLAY_MARKER_NAME)
+            with open(marker_path, "w", encoding="utf-8", newline="\n") as handle:
+                json.dump({"schema": PLAN_SCHEMA, "overlay_id": overlay_id}, handle, sort_keys=True)
         for tree, sha in ((base_tree, base_sha), (pr_tree, candidate_sha)):
+            created.append(tree)
             _git(repo_abs, ["worktree", "add", "--detach", tree, sha],
                  context=f"create {os.path.basename(tree)} worktree")
-            created.append(tree)
         diff_payload = _git(
             repo_abs,
             ["diff", "--name-status", "-z", "-M", "--ignore-submodules=none", base_sha, candidate_sha],
@@ -380,6 +468,7 @@ def plan_overlay(
         classification = classify_diff(parse_name_status_z(diff_payload), repo_abs)
     except BaseException:
         _cleanup_partial(root, repo_abs, created)
+        _OWNED_OVERLAY_ROOTS.discard(root)
         raise
     base_arm = {"tree": base_tree, "pythonpath": base_tree}
     pr_arm = {"tree": pr_tree, "pythonpath": pr_tree}
@@ -530,20 +619,71 @@ def abba_schedule(trials: int) -> list[tuple[str, str]]:
     if trials > MAX_TRIALS:
         raise ValueError(f"trials must be at most {MAX_TRIALS}")
     return [("base", "pr") if index % 2 == 0 else ("pr", "base") for index in range(trials)]
-def _is_safe_removal_root(root: str) -> bool:
-    """Guard cleanup to /tmp overlay roots and pytest/temp test workspaces."""
-    if not root or not os.path.isabs(root):
-        return False
-    root_abs, root_real = os.path.abspath(root), os.path.realpath(root)
-    if root_abs == os.path.abspath(os.sep):
-        return False
-    home = _home_path()
-    if _is_within(root_abs, home) or root_abs == os.path.abspath(os.getcwd()):
-        return False
-    temp_roots = { os.path.abspath(tempfile.gettempdir()), os.path.realpath(tempfile.gettempdir()), os.path.abspath("/tmp"), os.path.realpath("/tmp"), os.path.abspath("/private/tmp"), os.path.realpath("/private/tmp"), }
+def _temp_roots() -> set[str]:
+    roots = {
+        os.path.abspath(tempfile.gettempdir()),
+        os.path.realpath(tempfile.gettempdir()),
+        os.path.abspath("/tmp"),
+        os.path.realpath("/tmp"),
+        os.path.abspath("/private/tmp"),
+        os.path.realpath("/private/tmp"),
+    }
     runner_temp = os.environ.get("RUNNER_TEMP")
     if runner_temp:
-        temp_roots.update({os.path.abspath(runner_temp), os.path.realpath(runner_temp)})
+        roots.update({os.path.abspath(runner_temp), os.path.realpath(runner_temp)})
+    return roots
+
+
+def _is_forbidden_overlay_root(root: str, *, repo_abs: str | None = None) -> bool:
+    if not root or not os.path.isabs(root):
+        return True
+    root_abs, root_real = os.path.abspath(root), os.path.realpath(root)
+    fs_root = os.path.abspath(os.sep)
+    home_abs = _home_path()
+    home_real = os.path.realpath(home_abs)
+    cwd_abs = os.path.abspath(os.getcwd())
+    cwd_real = os.path.realpath(cwd_abs)
+    temp_roots = _temp_roots()
+    for candidate in (root_abs, root_real):
+        if candidate == fs_root or os.path.dirname(candidate) == candidate:
+            return True
+        if candidate in temp_roots:
+            return True
+    if (_is_within(root_abs, home_abs) or _is_within(root_real, home_real)
+            or _is_within(home_abs, root_abs) or _is_within(home_real, root_real)):
+        return True
+    if _is_within(cwd_abs, root_abs) or _is_within(cwd_real, root_real):
+        return True
+    if repo_abs is not None:
+        repo_norm = os.path.abspath(repo_abs)
+        repo_real = os.path.realpath(repo_norm)
+        if _is_within(repo_norm, root_abs) or _is_within(repo_real, root_real):
+            return True
+    return False
+
+
+def _has_overlay_marker(root: str) -> bool:
+    if os.path.islink(root):
+        return False
+    marker = os.path.join(root, _OVERLAY_MARKER_NAME)
+    if not os.path.isfile(marker) or os.path.islink(marker):
+        return False
+    try:
+        with open(marker, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except TimeoutError:
+        raise
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, Mapping) and data.get("schema") == PLAN_SCHEMA
+
+
+def _is_safe_removal_root(root: str) -> bool:
+    """Guard cleanup to /tmp overlay roots and pytest/temp test workspaces."""
+    if _is_forbidden_overlay_root(root):
+        return False
+    root_abs, root_real = os.path.abspath(root), os.path.realpath(root)
+    temp_roots = _temp_roots()
     for candidate in (root_abs, root_real):
         parts = candidate.replace("\\", "/").split("/")
         if (any(part.startswith("test_") for part in parts)
@@ -568,7 +708,15 @@ def remove_overlay(plan: Mapping[str, Any] | str | os.PathLike[str]) -> dict[str
     if not isinstance(raw_root, (str, os.PathLike)):
         raise ValueError("plan must expose an absolute root")
     root = os.path.abspath(os.fspath(raw_root))
-    allowed_root = _is_safe_removal_root(root)
+    repo_str = os.fspath(repo) if isinstance(repo, (str, os.PathLike)) else None
+    allowed_root = (
+        not _is_forbidden_overlay_root(root, repo_abs=repo_str)
+        and (
+            _is_safe_removal_root(root)
+            or root in _OWNED_OVERLAY_ROOTS
+            or _has_overlay_marker(root)
+        )
+    )
     if not allowed_root:
         raise ValueError(f"refusing to remove overlay root outside the temp overlay area: {root}")
     if os.path.islink(root):
@@ -609,6 +757,15 @@ def remove_overlay(plan: Mapping[str, Any] | str | os.PathLike[str]) -> dict[str
         except OSError as exc:
             raise RuntimeError( f"could not remove overlay root {root}: {_bounded(exc, MAX_STDERR_CHARS)}"
             ) from exc
+    if not os.path.lexists(root):
+        _OWNED_OVERLAY_ROOTS.discard(root)
+    if isinstance(repo, (str, os.PathLike)) and os.path.isdir(os.fspath(repo)):
+        try:
+            _git(repo, ["worktree", "prune"], context="prune worktrees")
+        except TimeoutError:
+            raise
+        except (RuntimeError, OSError):
+            pass
     return { "schema": CLEANUP_SCHEMA, "root": root, "removed_worktrees": removed, "failed_worktrees": failed, "root_removed": not os.path.lexists(root), }
 def main(argv: Sequence[str] | None = None) -> int:
     """Materialise a PR-overlay plan and emit it as JSON (``bench pr-ab``)."""
@@ -621,43 +778,105 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--trials", type=int, default=2, help="ABBA trial sequences")
     parser.add_argument("--out", "--output", dest="output", default=None)
     parser.add_argument("--remove", action="store_true", help="remove worktrees after emitting")
+    add_lease_arguments(parser)
     args = parser.parse_args(argv)
+    try:
+        lease_overlay = resolve_lease_overlay(args)
+    except LeaseReceiptError as exc:
+        print(f"mindie-profiler bench pr-ab: {exc}", file=sys.stderr)
+        return LEASE_USAGE_EXIT_CODE
     phase = "plan"
     plan, trials = None, None
+    failed_or_interrupted = False
+    interrupted_signal: int | None = None
+    trap_state: dict[str, Any] = {"cleaning": False, "signal": None}
+    cleanup_state: dict[str, Any] = {"plan": None, "done": False}
+    atexit_cleanup = _make_atexit_cleanup(cleanup_state)
+    atexit.register(atexit_cleanup)
+    previous_handlers = _install_cleanup_signal_traps(trap_state)
+    env_overlay = (
+        lease_overlay if lease_overlay is not None else build_standalone_override_env(args)
+    )
     try:
-        plan = plan_overlay(args.repo, args.base, args.candidate, overlay_id=args.overlay_id, overlay_root=args.overlay_root)
-        staging = None
-        if args.installed_package_dir:
-            staging = { arm: stage_compiled_extensions(plan["arms"][arm]["tree"], args.installed_package_dir)
-                for arm in _ARMS}
-        if args.trial_cmd:
-            trials = run_paired_trials( plan, subprocess_trial_runner(args.trial_cmd), trials=args.trials)
-        text = json.dumps({"schema": "mindie-bench-pr-ab/1", "plan": plan, "staging": staging, "trials": trials}, indent=2, sort_keys=True) + "\n"
-        phase = "emit"
-        if args.output:
-            output = os.path.abspath(args.output)
-            os.makedirs(os.path.dirname(output), exist_ok=True)
-            temporary = output + ".tmp"
-            with open(temporary, "w", encoding="utf-8", newline="\n") as handle:
-                handle.write(text)
-            os.replace(temporary, output)
-        else:
-            sys.stdout.write(text)
+        with scoped_lease_env(env_overlay):
+            plan = plan_overlay(args.repo, args.base, args.candidate, overlay_id=args.overlay_id, overlay_root=args.overlay_root)
+            cleanup_state["plan"] = plan
+            staging = None
+            if args.installed_package_dir:
+                phase = "stage"
+                staging = { arm: stage_compiled_extensions(plan["arms"][arm]["tree"], args.installed_package_dir)
+                    for arm in _ARMS}
+            if args.trial_cmd:
+                phase = "trials"
+                trials = run_paired_trials( plan, subprocess_trial_runner(args.trial_cmd), trials=args.trials)
+                if trials is not None and trials.get("status") != "completed":
+                    failed_or_interrupted = True
+            payload: dict[str, Any] = {
+                "schema": "mindie-bench-pr-ab/1",
+                "plan": plan,
+                "staging": staging,
+                "trials": trials,
+            }
+            if lease_overlay is not None:
+                payload["lease"] = lease_receipt_metadata(lease_overlay)
+            text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+            phase = "emit"
+            if args.output:
+                output = os.path.abspath(args.output)
+                os.makedirs(os.path.dirname(output), exist_ok=True)
+                temporary = output + ".tmp"
+                with open(temporary, "w", encoding="utf-8", newline="\n") as handle:
+                    handle.write(text)
+                os.replace(temporary, output)
+            else:
+                sys.stdout.write(text)
+    except _OverlayInterrupted as exc:
+        failed_or_interrupted = True
+        interrupted_signal = int(exc.signum)
+        print(
+            f"mindie-profiler bench pr-ab: interrupted during {phase} by signal {interrupted_signal}",
+            file=sys.stderr,
+        )
+        return _POSIX_SIGNAL_EXIT_BASE + interrupted_signal
+    except KeyboardInterrupt:
+        failed_or_interrupted = True
+        interrupted_signal = int(signal.SIGINT)
+        print(
+            f"mindie-profiler bench pr-ab: interrupted during {phase} by SIGINT",
+            file=sys.stderr,
+        )
+        return _POSIX_SIGNAL_EXIT_BASE + interrupted_signal
     except TimeoutError:
+        failed_or_interrupted = True
         raise
     except (ValueError, RuntimeError, OSError) as exc:
+        failed_or_interrupted = True
         print(f"mindie-profiler bench pr-ab: {phase} failed: {_bounded(exc, MAX_STDERR_CHARS)}", file=sys.stderr)
         return 1
+    except BaseException:
+        failed_or_interrupted = True
+        raise
     finally:
-        if args.remove and plan is not None:
-            in_flight = sys.exc_info()[0] is not None
-            try:
-                remove_overlay(plan)
-            except TimeoutError:
-                raise
-            except (ValueError, RuntimeError, OSError):
-                if not in_flight:
+        trap_state["cleaning"] = True
+        try:
+            should_remove = plan is not None and (args.remove or failed_or_interrupted)
+            if should_remove:
+                in_flight = sys.exc_info()[0] is not None or interrupted_signal is not None
+                try:
+                    remove_overlay(plan)
+                except TimeoutError:
                     raise
+                except (ValueError, RuntimeError, OSError):
+                    if not in_flight:
+                        raise
+                else:
+                    cleanup_state["done"] = True
+            else:
+                cleanup_state["done"] = True
+        finally:
+            if cleanup_state["done"]:
+                atexit.unregister(atexit_cleanup)
+            _restore_signal_handlers(previous_handlers)
     if trials is not None and trials.get("status") != "completed":
         return 1
     return 0

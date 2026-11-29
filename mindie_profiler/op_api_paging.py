@@ -1,27 +1,26 @@
-"""Lossless, bounded MCP pagination over one full ABI catalog entry.
+"""Lossless, bounded deterministic pagination over the unified v3 ABI registry.
 
 [Role]
-  Convert the complete catalog entry resolved by an MCP ``span`` continuation
-  into deterministic pages.  Each page carries the exact catalog artifact,
-  the current and next page numbers, a compact list of ``[path, value]``
-  fragments, and the normal bounded receipt.
+  Provide two deterministic ``<= 250``-token pagination primitives over
+  ``data/ascend_op_abi_registry.json`` (``mindie-op-abi-registry/3``):
+  1. ``span_page``: lossless depth-first pagination over one full entry's
+     catalog byte span so following ``next_page`` reconstructs the entry
+     exactly.
+  2. ``build_registry_ndjson_index`` / ``read_registry_span`` /
+     ``list_registry_page``: deterministic byte-offset NDJSON indexing and
+     bounded ``--list`` / ``--family`` / ``--span A:B`` / ``--page N`` paging
+     for ``inspect-op-abi`` with zero MCP dependencies.
 
 [Invariants]
-  * Pages are produced from a deterministic depth-first flattening.  A
-    container fragment is emitted only when it fits whole; otherwise its
-    children are emitted, so every path occurs once except segmented strings.
-  * Following ``next_page`` from zero and merging every page reconstructs the
-    catalog entry exactly, including ordered parameters and slot specs.
-  * A page always carries the exact artifact reference, its page number, and
-    both ``next`` and ``next_page`` aliases for the exact next cursor; the
-    caller never has to reconstruct one.
-  * A page is passed through ``bounded_envelope``; an information-losing
-    truncation raises ``ProfilerUsageError`` instead of returning a partial
-    page.
-  * The whole page (receipt included) is measured by ``estimate_tokens(page)``
-    and never exceeds 250; ``receipt.token_estimate`` is its measured body.
-  * Cached pages are keyed by operator, byte span and catalog digest; the
-    direct resolver is never narrowed.
+  * ``span_page`` emits deterministic depth-first ``[path, value]`` fragments
+    whose reassembly reconstructs the full entry without loss.
+  * Every emitted page (receipt included) satisfies
+    ``estimate_tokens(page) <= PAGE_LIMIT`` (250 tokens).
+  * Byte offsets are deterministic UTF-8 byte indices over sorted/ordered
+    compact NDJSON rows; ``--family`` filtering produces contiguous filtered
+    spans without ever mutating the underlying registry.
+  * Cached entry pages are keyed by operator, byte span and registry digest;
+    the direct Python resolver is never narrowed.
 
 [Timeouts & Locks]
   Pure in-memory work.  The cache is a process-local dictionary; a duplicate
@@ -34,6 +33,8 @@
 from __future__ import annotations
 
 import copy
+import json
+from collections.abc import Mapping, Sequence
 from typing import Any, Iterator
 
 from .events import ProfilerUsageError
@@ -176,4 +177,235 @@ def span_page(api: str, artifact: dict[str, Any], entry: dict[str, Any],
     return copy.deepcopy(pages[number])
 
 
-__all__ = ["PAGE_LIMIT", "span_page"]
+def build_registry_ndjson_index(
+    entries: Sequence[Mapping[str, Any]],
+) -> tuple[bytes, tuple[tuple[int, int, str, str], ...]]:
+    """Build deterministic UTF-8 NDJSON bytes and ``(start, end, op, family)`` offsets."""
+    buf = bytearray()
+    offsets: list[tuple[int, int, str, str]] = []
+    for entry in entries:
+        start = len(buf)
+        row: dict[str, Any] = {
+            "op": str(entry["op"]),
+            "family": str(entry["family"]),
+            "kind": str(entry["kind"]),
+        }
+        if entry.get("pipe"):
+            row["pipe"] = str(entry["pipe"])
+        line = (json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+        buf.extend(line)
+        offsets.append((start, len(buf), row["op"], row["family"]))
+    return bytes(buf), tuple(offsets)
+
+
+def _filter_ndjson(
+    ndjson_bytes: bytes,
+    offsets: Sequence[tuple[int, int, str, str]],
+    family: str | None,
+) -> tuple[bytes, tuple[tuple[int, int, str, str], ...]]:
+    if family is None:
+        return ndjson_bytes, tuple(offsets)
+    wanted = family.strip().lower()
+    if not wanted:
+        return ndjson_bytes, tuple(offsets)
+    buf = bytearray()
+    filtered: list[tuple[int, int, str, str]] = []
+    for off_start, off_end, op_name, fam in offsets:
+        if fam.lower() != wanted:
+            continue
+        start = len(buf)
+        buf.extend(ndjson_bytes[off_start:off_end])
+        filtered.append((start, len(buf), op_name, fam))
+    return bytes(buf), tuple(filtered)
+
+
+def _attach_registry_receipt(body: dict[str, Any], limit: int) -> tuple[bool, dict[str, Any]]:
+    estimate = estimate_tokens(body)
+    candidate = {
+        **body,
+        "receipt": {
+            "tokenizer": TOKENIZER_ID,
+            "token_estimate": estimate,
+            "within_budget": True,
+        },
+    }
+    full = estimate_tokens(candidate)
+    fits = full <= int(limit)
+    candidate["receipt"]["within_budget"] = fits
+    return fits, candidate
+
+
+def _compact_list_row(row: Mapping[str, Any], *, include_pipe: bool = False) -> dict[str, Any]:
+    compact: dict[str, Any] = {
+        "op": str(row["op"]),
+        "family": str(row["family"]),
+        "kind": str(row["kind"]),
+    }
+    if include_pipe and row.get("pipe"):
+        compact["pipe"] = str(row["pipe"])
+    return compact
+
+
+def read_registry_span(
+    ndjson_bytes: bytes,
+    offsets: Sequence[tuple[int, int, str, str]],
+    start: int,
+    end: int,
+    *,
+    schema: str,
+    limit: int = PAGE_LIMIT,
+    family: str | None = None,
+) -> dict[str, Any]:
+    """Return a deterministic byte-offset slice ``[start, end)`` strictly ``<= limit`` tokens."""
+    if isinstance(start, bool) or isinstance(end, bool) or start < 0 or end < start:
+        raise ProfilerUsageError("invalid byte span: expected 0 <= start <= end")
+    data, spans = _filter_ndjson(ndjson_bytes, offsets, family)
+    total = len(data)
+    s = min(int(start), total)
+    e = min(int(end), total)
+    items: list[dict[str, Any]] = []
+    actual_end = s
+    fam_tag = family.strip() if family and family.strip() else None
+
+    active_spans = () if s >= e else spans
+    for off_start, off_end, _op_name, _fam in active_spans:
+        if off_end <= s:
+            continue
+        if off_start >= e:
+            break
+        raw_row = json.loads(data[off_start:off_end].decode("utf-8"))
+        row = _compact_list_row(raw_row, include_pipe=True)
+        tentative = [*items, row]
+        next_off = off_end if off_end < total else None
+        probe: dict[str, Any] = {
+            "schema": schema,
+            "span": [s, off_end],
+            "total_bytes": total,
+            "next_offset": next_off,
+            "items": tentative,
+        }
+        if fam_tag is not None:
+            probe["family"] = fam_tag
+        ok, _ = _attach_registry_receipt(probe, limit)
+        if not ok:
+            if not items:
+                fallback_row = _compact_list_row(raw_row, include_pipe=False)
+                probe["items"] = [fallback_row]
+                ok_fb, _ = _attach_registry_receipt(probe, limit)
+                if not ok_fb:
+                    probe["items"] = [{"op": str(raw_row["op"])}]
+                    ok_min, _ = _attach_registry_receipt(probe, limit)
+                    if not ok_min:
+                        raise ProfilerUsageError("registry span entry exceeds token budget")
+                items = list(probe["items"])
+                actual_end = off_end
+            break
+        items = tentative
+        actual_end = off_end
+
+    body: dict[str, Any] = {
+        "schema": schema,
+        "span": [s, actual_end],
+        "total_bytes": total,
+        "next_offset": actual_end if actual_end < total else None,
+        "items": items,
+    }
+    if fam_tag is not None:
+        body["family"] = fam_tag
+    ok, result = _attach_registry_receipt(body, limit)
+    if not ok:
+        raise ProfilerUsageError("registry span exceeds token budget")
+    return result
+
+
+def list_registry_page(
+    ndjson_bytes: bytes,
+    offsets: Sequence[tuple[int, int, str, str]],
+    *,
+    schema: str,
+    page: int = 1,
+    limit: int = PAGE_LIMIT,
+    family: str | None = None,
+) -> dict[str, Any]:
+    """Return a deterministic 1-based page over the byte-indexed registry (``<= limit`` tokens)."""
+    if isinstance(page, bool) or not isinstance(page, int) or page < 1:
+        raise ProfilerUsageError("invalid catalog page: expected integer >= 1")
+    data, spans = _filter_ndjson(ndjson_bytes, offsets, family)
+    total_bytes = len(data)
+    total_items = len(spans)
+    fam_tag = family.strip() if family and family.strip() else None
+
+    packed: list[tuple[list[dict[str, Any]], int, int]] = []
+    cur_items: list[dict[str, Any]] = []
+    cur_start = 0
+    cur_end = 0
+    max_num = max(1, total_items)
+
+    for off_start, off_end, _op_name, _fam in spans:
+        raw_row = json.loads(data[off_start:off_end].decode("utf-8"))
+        row = _compact_list_row(raw_row, include_pipe=False)
+        tentative = [*cur_items, row]
+        probe: dict[str, Any] = {
+            "schema": schema,
+            "page": max_num,
+            "pages": max_num,
+            "total": total_items,
+            "next_page": max_num,
+            "span": [total_bytes, total_bytes],
+            "next_offset": total_bytes,
+            "total_bytes": total_bytes,
+            "items": tentative,
+        }
+        if fam_tag is not None:
+            probe["family"] = fam_tag
+        ok, _ = _attach_registry_receipt(probe, limit)
+        if cur_items and not ok:
+            packed.append((cur_items, cur_start, cur_end))
+            cur_items = [row]
+            cur_start = off_start
+            cur_end = off_end
+        else:
+            if not cur_items:
+                if not ok:
+                    row = {"op": str(raw_row["op"])}
+                    tentative = [row]
+                cur_start = off_start
+            cur_items = tentative
+            cur_end = off_end
+    if cur_items:
+        packed.append((cur_items, cur_start, cur_end))
+
+    total_pages = max(1, len(packed))
+    if page <= len(packed):
+        page_items, span_start, span_end = packed[page - 1]
+    else:
+        page_items, span_start, span_end = [], total_bytes, total_bytes
+    next_page = page + 1 if page < total_pages else None
+    next_offset = span_end if span_end < total_bytes else None
+
+    body: dict[str, Any] = {
+        "schema": schema,
+        "page": page,
+        "pages": total_pages,
+        "total": total_items,
+        "next_page": next_page,
+        "span": [span_start, span_end],
+        "next_offset": next_offset,
+        "total_bytes": total_bytes,
+        "items": page_items,
+    }
+    if fam_tag is not None:
+        body["family"] = fam_tag
+    ok, result = _attach_registry_receipt(body, limit)
+    if not ok:
+        raise ProfilerUsageError("registry list page exceeds token budget")
+    return result
+
+
+__all__ = [
+    "PAGE_LIMIT",
+    "build_registry_ndjson_index",
+    "list_registry_page",
+    "read_registry_span",
+    "span_page",
+]

@@ -30,12 +30,15 @@ from .operators_common import (
     INT64,
     OP_CFG,
     UINT8,
+    charge_alloc_bytes,
     cold_ring_slot_count,
     device_of,
     device_values,
     dim_int,
     dims_2d,
     element_bytes,
+    ensure_triton_device_properties,
+    ensure_vllm_ascend_custom_ops,
     ones,
     raise_unmodeled,
     randn,
@@ -236,6 +239,236 @@ def _hc_factor_dims(tokens: int, width: int, streams: int) -> tuple[int, int]:
     return max(1, tokens // streams), streams
 
 
+def _attn_res_factor_dims(tokens: int, width: int) -> tuple[int, int]:
+    """Factor 1D flattened ``(tokens, 1)`` AttnRes inputs into ``(rows, hidden_dim)``."""
+    if width != 1:
+        return tokens, width
+    for cand in OP_CFG["hc_pre_width_candidates"]:
+        dim = int(cand)
+        if tokens >= dim and tokens % dim == 0:
+            return max(1, tokens // dim), dim
+    return tokens, width
+
+
+def build_attn_res_prefix(
+    torch: Any, case: Mapping[str, Any], context: Mapping[str, Any]
+) -> Callable[[], Any]:
+    """Invoke ``_C_ascend::attn_res_fwd`` with its exact BF16 prefix/bank/weight ABI."""
+    ensure_vllm_ascend_custom_ops(torch, context)
+    candidates = ("npu_attn_res_fwd", "attn_res_fwd", "attn_res_prefix")
+    op = require_kernel(
+        torch, case, context, candidates,
+        builder="attn_res_prefix", upstream_abi="aclnnAttnResFwd",
+    )
+    shape, device = shape_of(case), device_of(context)
+    tokens, width = dims_2d(case)
+    eff_tokens, eff_width = _attn_res_factor_dims(tokens, width)
+    default_blocks = int(OP_CFG["attn_res_blocks_default"])
+    blocks = max(
+        1,
+        dim_int(
+            shape,
+            "blocks",
+            dim_int(
+                shape,
+                "num_blocks",
+                dim_int(shape, "bank_blocks", dim_int(shape, "streams", default_blocks)),
+            ),
+        ),
+    )
+    raw_valid = shape.get("num_valid_blocks", shape.get("valid_blocks", case.get("num_valid_blocks")))
+    valid_blocks = blocks if raw_valid is None else max(0, min(blocks, int(raw_valid)))
+    raw_write_idx = case.get("block_write_idx", shape.get("block_write_idx"))
+    write_idx = -1 if raw_write_idx is None else int(raw_write_idx)
+    if write_idx >= 0:
+        if write_idx >= blocks:
+            blocks = write_idx + 1
+        if valid_blocks > write_idx:
+            valid_blocks = write_idx
+    dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
+    actual_extra: dict[str, Any] = {}
+    for key in ("num_blocks", "bank_blocks"):
+        if key in shape:
+            actual_extra[key] = blocks
+    if "streams" in shape:
+        actual_extra["streams"] = dim_int(shape, "streams", blocks)
+    if "valid_blocks" in shape:
+        actual_extra["valid_blocks"] = valid_blocks
+    record_actual_shape(
+        context,
+        tokens=tokens,
+        width=width,
+        blocks=blocks,
+        num_valid_blocks=valid_blocks,
+        dtype=dtype_name,
+        **actual_extra,
+    )
+    bf16_dt = torch_dtype(torch, BFLOAT16) or resolve_case_dtype(torch, case)
+    eb = element_bytes(BFLOAT16)
+    fuse_add = bool(case.get("fuse_add") or case.get("with_add"))
+    with_out_norm = bool(case.get("with_output_norm") or case.get("fuse_output_norm"))
+    return_materialized = bool(case.get("return_materialized", False))
+    mix = bool(case.get("mix", True))
+    optimize_prefill = bool(case.get("optimize_prefill", False))
+    norm_eps = float(case.get("norm_eps", case.get("epsilon", OP_CFG["rms_norm_epsilon"])))
+    if norm_eps <= 0.0:
+        norm_eps = float(OP_CFG["rms_norm_epsilon"])
+    out_eps = float(case.get("output_norm_eps", OP_CFG["attn_res_output_norm_epsilon"]))
+    if out_eps <= 0.0:
+        out_eps = float(OP_CFG["attn_res_output_norm_epsilon"])
+    slot_elems = eff_tokens * eff_width * (blocks + (2 if fuse_add else 1))
+    slots = cold_ring_slot_count(case, context, slot_elems * eb)
+    prefix_ring = slice_ring_tensors(
+        torch, context, num_slots=slots, dims=(eff_tokens, eff_width),
+        dtype=bf16_dt, dtype_name=BFLOAT16, device=device,
+    )
+    if write_idx >= 0:
+        charge_alloc_bytes(
+            context,
+            slots * eff_tokens * blocks * eff_width * eb,
+            reason="attn_res_prefix writable block bank",
+        )
+        block_ring = [
+            zeros(torch, eff_tokens, blocks, eff_width, dtype=bf16_dt, device=device)
+            for _ in range(slots)
+        ]
+    else:
+        block_ring = slice_ring_tensors(
+            torch, context, num_slots=slots, dims=(eff_tokens, blocks, eff_width),
+            dtype=bf16_dt, dtype_name=BFLOAT16, device=device,
+        )
+    addend_ring = (
+        slice_ring_tensors(
+            torch, context, num_slots=slots, dims=(eff_tokens, eff_width),
+            dtype=bf16_dt, dtype_name=BFLOAT16, device=device,
+        )
+        if fuse_add else None
+    )
+    proj_weight = zeros(torch, 1, eff_width, dtype=bf16_dt, device=device)
+    norm_weight = ones(torch, eff_width, dtype=bf16_dt, device=device)
+    output_norm_weight = ones(torch, eff_width, dtype=bf16_dt, device=device) if with_out_norm else None
+    return wrap_ring_step(
+        slots,
+        lambda s: op(
+            prefix_ring[s],
+            addend_ring[s] if addend_ring is not None else None,
+            block_ring[s],
+            proj_weight,
+            norm_weight,
+            norm_eps,
+            valid_blocks,
+            output_norm_weight=output_norm_weight,
+            output_norm_eps=out_eps,
+            block_write_idx=write_idx,
+            return_materialized=return_materialized,
+            mix=mix,
+            optimize_prefill=optimize_prefill,
+        ),
+        retain_outputs=True,
+    )
+
+
+def _build_hc_pre_step(
+    torch: Any,
+    case: Mapping[str, Any],
+    context: Mapping[str, Any],
+    op: Callable[..., Any],
+    *,
+    resolved: str,
+    tokens: int,
+    width: int,
+    dtype: Any,
+    fp32: Any,
+    device: str,
+) -> Callable[[], Any]:
+    hc_mult = int(OP_CFG["hc_pre_mult_default"])
+    mix_hc = int(OP_CFG["hc_pre_mix_dim"])
+    scale_dim = int(OP_CFG["hc_pre_scale_dim"])
+    sinkhorn_iters = int(OP_CFG["hc_pre_sinkhorn_iters"])
+    eps = float(case.get("epsilon", OP_CFG["rms_norm_epsilon"]))
+    eff_tokens, eff_width = _hc_factor_dims(tokens, width, hc_mult)
+    bf16_dt = torch_dtype(torch, BFLOAT16) or dtype
+    slots = cold_ring_slot_count(
+        case, context, eff_tokens * hc_mult * eff_width * element_bytes(BFLOAT16)
+    )
+    x_ring = slice_ring_tensors(
+        torch, context, num_slots=slots, dims=(eff_tokens, hc_mult, eff_width),
+        dtype=bf16_dt, dtype_name=BFLOAT16, device=device,
+    )
+    hc_fn = zeros(torch, mix_hc, hc_mult * eff_width, dtype=fp32, device=device)
+    hc_scale = ones(torch, scale_dim, dtype=fp32, device=device)
+    hc_base = zeros(torch, mix_hc, dtype=fp32, device=device)
+    if resolved == "npu_hc_pre_v3":
+        return wrap_ring_step(
+            slots,
+            lambda s: op(
+                x_ring[s], hc_fn, hc_scale, hc_base, None,
+                hc_mult=hc_mult, hc_sinkhorn_iters=sinkhorn_iters, norm_eps=eps, hc_eps=eps,
+            ),
+            retain_outputs=True,
+        )
+    return wrap_ring_step(
+        slots,
+        lambda s: op(x_ring[s], hc_fn, hc_scale, hc_base, hc_mult, sinkhorn_iters, eps, eps),
+        retain_outputs=True,
+    )
+
+
+def _build_hc_combine_norm_step(
+    torch: Any,
+    case: Mapping[str, Any],
+    context: Mapping[str, Any],
+    op: Callable[..., Any],
+    *,
+    resolved: str,
+    candidates: Sequence[str],
+    tokens: int,
+    width: int,
+    streams: int,
+    dtype: Any,
+    dtype_name: str,
+    eb: int,
+    device: str,
+) -> Callable[[], Any]:
+    ensure_triton_device_properties(torch, context)
+    if resolved == "_hc_combine_norm_kernel":
+        raise_unmodeled(
+            case,
+            builder="hc_combine_norm",
+            upstream_abi="_hc_combine_norm_kernel",
+            reason="triton_jit_kernel_wrapper_required",
+            candidates=candidates,
+            context=context,
+        )
+    if width == 1:
+        rows, group_dim = _hc_factor_dims(tokens, width, streams)
+        hc_count = streams
+        res_width = hc_count * group_dim
+    elif width % streams == 0:
+        rows, hc_count, group_dim, res_width = tokens, streams, width // streams, width
+    else:
+        rows, hc_count, group_dim, res_width = tokens, 1, width, width
+    eps = float(case.get("epsilon", OP_CFG["rms_norm_epsilon"]))
+    slots = cold_ring_slot_count(case, context, rows * (res_width + group_dim) * eb)
+    res_ring = slice_ring_tensors(
+        torch, context, num_slots=slots, dims=(rows, res_width),
+        dtype=dtype, dtype_name=dtype_name, device=device,
+    )
+    blk_ring = slice_ring_tensors(
+        torch, context, num_slots=slots, dims=(rows, group_dim),
+        dtype=dtype, dtype_name=dtype_name, device=device,
+    )
+    norm_weight = ones(torch, group_dim, dtype=dtype, device=device)
+    return wrap_ring_step(
+        slots,
+        lambda s: op(res_ring[s], blk_ring[s], None, norm_weight, eps, hc_count),
+        retain_outputs=True,
+    )
+
+
+_HC_POST_FLOAT_DTYPES = frozenset({"bf16", "bfloat16", "fp16", "float16", "fp32", "float32"})
+
+
 def _mhc_builder(
     *,
     builder: str,
@@ -244,53 +477,42 @@ def _mhc_builder(
     extra_modules: Sequence[str] = (),
 ) -> Callable[[Any, Mapping[str, Any], Mapping[str, Any]], Callable[[], Any]]:
     def build(torch: Any, case: Mapping[str, Any], context: Mapping[str, Any]) -> Callable[[], Any]:
+        if builder in {"hc_pre", "hc_post"}:
+            ensure_vllm_ascend_custom_ops(torch, context)
+        req_op = str(case.get("op") or "").strip()
+        eff_candidates = (
+            (req_op, *(c for c in candidates if c != req_op))
+            if req_op in candidates and req_op != builder
+            else candidates
+        )
         op = require_kernel(
-            torch, case, context, candidates, builder=builder, upstream_abi=upstream_abi,
+            torch, case, context, eff_candidates, builder=builder, upstream_abi=upstream_abi,
             extra_modules=extra_modules,
         )
-        resolved = next(
-            (c for c in candidates if resolve_op(torch, c, context=context, extra_modules=extra_modules, allow_torch_attr=False) is op),
-            str(getattr(op, "__name__", "")),
+        resolved = resolved_kernel_name(
+            torch, op, eff_candidates, context, extra_modules=extra_modules
         )
         shape, device = shape_of(case), device_of(context)
         tokens, width = dims_2d(case)
         streams = max(1, dim_int(shape, "streams", int(OP_CFG["mhc_streams_default"])))
+        dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
         dtype = resolve_case_dtype(torch, case)
-        eb = element_bytes(case.get("dtype", "bf16"))
+        eb = element_bytes(dtype_name)
         fp32 = getattr(torch, FLOAT32, dtype)
-        dtype_name = str(case.get("dtype", "bf16"))
         record_actual_shape(context, tokens=tokens, width=width, streams=streams, dtype=dtype_name)
-        if resolved in {"npu_hc_pre_v2", "npu_hc_pre_v3"}:
-            hc_mult = int(OP_CFG["hc_pre_mult_default"])
-            mix_hc = int(OP_CFG["hc_pre_mix_dim"])
-            scale_dim = int(OP_CFG["hc_pre_scale_dim"])
-            sinkhorn_iters = int(OP_CFG["hc_pre_sinkhorn_iters"])
-            eps = float(case.get("epsilon", OP_CFG["rms_norm_epsilon"]))
-            eff_tokens, eff_width = _hc_factor_dims(tokens, width, hc_mult)
-            bf16_dt = torch_dtype(torch, BFLOAT16) or dtype
-            slots = cold_ring_slot_count(case, context, eff_tokens * hc_mult * eff_width * element_bytes(BFLOAT16))
-            x_ring = slice_ring_tensors(
-                torch, context, num_slots=slots, dims=(eff_tokens, hc_mult, eff_width), dtype=bf16_dt,
-                dtype_name=BFLOAT16, device=device,
+        if builder == "hc_pre" or resolved in {"npu_hc_pre_v2", "npu_hc_pre_v3"}:
+            return _build_hc_pre_step(
+                torch, case, context, op, resolved=resolved,
+                tokens=tokens, width=width, dtype=dtype, fp32=fp32, device=device,
             )
-            hc_fn = zeros(torch, mix_hc, hc_mult * eff_width, dtype=fp32, device=device)
-            hc_scale = ones(torch, scale_dim, dtype=fp32, device=device)
-            hc_base = zeros(torch, mix_hc, dtype=fp32, device=device)
-            if resolved == "npu_hc_pre_v3":
-                return wrap_ring_step(
-                    slots,
-                    lambda s: op(
-                        x_ring[s], hc_fn, hc_scale, hc_base, None,
-                        hc_mult=hc_mult, hc_sinkhorn_iters=sinkhorn_iters, norm_eps=eps, hc_eps=eps,
-                    ),
-                    retain_outputs=True,
-                )
-            return wrap_ring_step(
-                slots,
-                lambda s: op(x_ring[s], hc_fn, hc_scale, hc_base, hc_mult, sinkhorn_iters, eps, eps),
-                retain_outputs=True,
+        if builder == "hc_combine_norm":
+            return _build_hc_combine_norm_step(
+                torch, case, context, op, resolved=resolved, candidates=eff_candidates,
+                tokens=tokens, width=width, streams=streams,
+                dtype=dtype, dtype_name=dtype_name, eb=eb, device=device,
             )
         if resolved in {"hc_gate_mix", "qwen4_exp_ascend_hc_gate_mix"}:
+            ensure_triton_device_properties(torch, context)
             if width == 1:
                 eff_tokens, eff_width = _hc_factor_dims(tokens, width, streams)
                 dim = eff_width * streams if eff_width * streams <= tokens else eff_width
@@ -311,17 +533,22 @@ def _mhc_builder(
                 slots, lambda s: op(x_ring[s], gate_ring[s], hc_count), retain_outputs=True,
             )
         if builder == "hc_post":
+            post_dtype_name = dtype_name if dtype_name.lower() in _HC_POST_FLOAT_DTYPES else BFLOAT16
+            post_dtype = (
+                dtype if post_dtype_name == dtype_name else (torch_dtype(torch, BFLOAT16) or dtype)
+            )
+            post_eb = element_bytes(post_dtype_name)
             eff_tokens, eff_width = _hc_factor_dims(tokens, width, streams)
             slots = cold_ring_slot_count(
-                case, context, (eff_tokens * eff_width + eff_tokens * streams * eff_width) * eb
+                case, context, (eff_tokens * eff_width + eff_tokens * streams * eff_width) * post_eb
             )
             x_ring = slice_ring_tensors(
-                torch, context, num_slots=slots, dims=(1, eff_tokens, eff_width), dtype=dtype,
-                dtype_name=dtype_name, device=device,
+                torch, context, num_slots=slots, dims=(1, eff_tokens, eff_width), dtype=post_dtype,
+                dtype_name=post_dtype_name, device=device,
             )
             res_ring = slice_ring_tensors(
-                torch, context, num_slots=slots, dims=(1, eff_tokens, streams, eff_width), dtype=dtype,
-                dtype_name=dtype_name, device=device,
+                torch, context, num_slots=slots, dims=(1, eff_tokens, streams, eff_width),
+                dtype=post_dtype, dtype_name=post_dtype_name, device=device,
             )
             post_t = ones(torch, 1, eff_tokens, streams, dtype=fp32, device=device)
             comb_t = ones(torch, 1, eff_tokens, streams, streams, dtype=fp32, device=device)
@@ -489,10 +716,8 @@ def build_engram_ngram_hash(
         upstream_abi="engram_ngram_ids_kernel",
         extra_modules=extra_mods,
     )
-    resolved = next(
-        (c for c in candidates if resolve_op(torch, c, context=context, extra_modules=extra_mods, allow_torch_attr=False) is op),
-        str(getattr(op, "__name__", "")),
-    )
+    ensure_triton_device_properties(torch, context)
+    resolved = resolved_kernel_name(torch, op, candidates, context, extra_modules=extra_mods)
     shape, device = shape_of(case), device_of(context)
     tokens = dim_int(shape, "tokens")
     cols = dim_int(shape, "width", int(OP_CFG["engram_ngram_cols_default"]))
@@ -500,6 +725,15 @@ def build_engram_ngram_hash(
     int32_dt = getattr(torch, INT32, None)
     int64_dt = getattr(torch, INT64, None)
     if resolved == "_hash_ids_kernel":
+        if not callable(getattr(op, "__getitem__", None)):
+            raise_unmodeled(
+                case,
+                builder="engram_ngram_hash",
+                upstream_abi="engram_ngram_ids_kernel",
+                reason="triton_jit_kernel_not_subscriptable",
+                candidates=candidates,
+                context=context,
+            )
         bool_dt = getattr(torch, "bool", None)
         num_layers = int(OP_CFG["engram_num_layers"])
         max_ngram = next(
@@ -528,6 +762,7 @@ def build_engram_ngram_hash(
         req_kernel = resolve_op(
             torch, "_engram_req_index_kernel", context=context, extra_modules=extra_mods, allow_torch_attr=False
         )
+        req_subscriptable = callable(getattr(req_kernel, "__getitem__", None))
         grid_t = (tokens + block_t - 1) // block_t
         q_stride = int(query_start_loc.stride(0)) if callable(getattr(query_start_loc, "stride", None)) else 1
         in_stride = int(input_ids.stride(0)) if callable(getattr(input_ids, "stride", None)) else 1
@@ -539,7 +774,7 @@ def build_engram_ngram_hash(
         lbm_c = int(lookback_mask.stride(1)) if callable(getattr(lookback_mask, "stride", None)) else 1
 
         def _run_engram(_s: int) -> Any:
-            if req_kernel is not None:
+            if req_kernel is not None and req_subscriptable:
                 req_kernel[(grid_t,)](query_start_loc, req_ids, tokens, 1, q_stride, BLOCK_T=block_t)
             op[(grid_t, num_layers)](
                 input_ids, token_map, dead_mask, positions, None, query_start_loc, req_ids,
@@ -925,13 +1160,17 @@ RECURRENT_MHC_BUILDERS: dict[str, Callable[..., Callable[[], Any]]] = {
         candidates=("npu_hc_pre_v2", "npu_hc_pre_v3", "npu_hc_pre", "hc_pre"),
     ),
     "hc_post": _mhc_builder(builder="hc_post", upstream_abi="aclnnHcPost", candidates=("npu_hc_post", "hc_post")),
-    "hc_combine_norm": _mhc_builder(builder="hc_combine_norm", upstream_abi="_hc_combine_norm_kernel", candidates=("hc_combine_norm", "_hc_combine_norm_kernel")),
+    "hc_combine_norm": _mhc_builder(
+        builder="hc_combine_norm", upstream_abi="_hc_combine_norm_kernel",
+        candidates=("hc_combine_norm", "qwen4_exp_ascend_hc_combine_norm", "_hc_combine_norm_kernel"),
+        extra_modules=("vllm_ascend.ops.triton.qwen4_exp.hc",),
+    ),
     "mhc_stream_mix": _mhc_builder(
         builder="mhc_stream_mix", upstream_abi="mhc_hc_combine_kernel",
         candidates=("npu_mhc_stream_mix", "mhc_stream_mix", "hc_gate_mix", "qwen4_exp_ascend_hc_gate_mix"),
         extra_modules=("vllm_ascend.ops.triton.qwen4_exp.hc",),
     ),
-    "attn_res_prefix": _mhc_builder(builder="attn_res_prefix", upstream_abi="aclnnAttnResFwd", candidates=("npu_attn_res_fwd", "attn_res_fwd", "attn_res_prefix")),
+    "attn_res_prefix": build_attn_res_prefix,
     "vocab_embedding": build_vocab_embedding,
     "ple_lookup": build_ple_lookup,
     "engram_ngram_hash": build_engram_ngram_hash,

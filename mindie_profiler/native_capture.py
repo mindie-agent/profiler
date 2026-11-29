@@ -35,7 +35,13 @@ import sys
 import time
 import uuid
 
-from .cann_abi import Cann9Installation, build_cann_runtime_env, discover_cann9, ensure_capture_shim_binary
+from .cann_abi import (
+    SHIM_CACHE_MAX_ENTRIES,
+    Cann9Installation,
+    build_cann_runtime_env,
+    discover_cann9,
+    ensure_capture_shim_binary,
+)
 from .classify import EVENT_BLOCKS, classify_event
 from .events import ProfilerError, ProfilerUsageError
 from .native_capture_shm import (
@@ -158,13 +164,18 @@ def prepare_standby_session(
     cann_root: str | os.PathLike[str] | None = None,
     shm_dir: str | os.PathLike[str] | None = None,
     cache_root: str | os.PathLike[str] | None = None,
+    shim_lru_max: int = SHIM_CACHE_MAX_ENTRIES,
 ) -> dict[str, object]:
     """Create a persistent STANDBY /dev/shm session for long-lived servers."""
 
+    if not isinstance(shim_lru_max, int) or isinstance(shim_lru_max, bool) or shim_lru_max < 1:
+        raise ProfilerUsageError(f"shim_lru_max must be a positive integer, got {shim_lru_max!r}")
     clean_id = validate_session_id(session_id)
     gear_code = _resolve_gear(gear)
     install = discover_cann9(cann_root)
-    shim_so = ensure_capture_shim_binary(install, gear=gear, cache_root=cache_root)
+    shim_so = ensure_capture_shim_binary(
+        install, gear=gear, cache_root=cache_root, shim_lru_max=shim_lru_max
+    )
     out_path = Path(output_dir).expanduser().resolve()
     out_path.mkdir(parents=True, exist_ok=True)
     shm_path = resolve_shm_backing_path(clean_id, shm_dir=shm_dir)
@@ -473,6 +484,7 @@ def capture_profile(
     cann_root: str | os.PathLike[str] | None = None,
     shm_dir: str | os.PathLike[str] | None = None,
     cache_root: str | os.PathLike[str] | None = None,
+    shim_lru_max: int = SHIM_CACHE_MAX_ENTRIES,
     min_warmup_steps: int = 5,
     steady_window_steps: int = 5,
     target_capture_steps: int = 10,
@@ -497,6 +509,8 @@ def capture_profile(
 
     if bool(command) == bool(attach_session_id):
         raise ProfilerUsageError("specify exactly one of 'command' (launch mode) or 'attach_session_id' (attach mode)")
+    if not isinstance(shim_lru_max, int) or isinstance(shim_lru_max, bool) or shim_lru_max < 1:
+        raise ProfilerUsageError(f"shim_lru_max must be a positive integer, got {shim_lru_max!r}")
     if expected_workers < 1 or expected_workers > 32:
         raise ProfilerUsageError(f"expected_workers must be in 1..32, got {expected_workers}")
     gear_code = _resolve_gear(gear)
@@ -509,7 +523,11 @@ def capture_profile(
     t_begin = time.monotonic()
     outer_deadline = t_begin + resolved_outer_s
     install = discover_cann9(cann_root)
-    shim_kwargs: dict[str, object] = {"gear": gear, "cache_root": cache_root}
+    shim_kwargs: dict[str, object] = {
+        "gear": gear,
+        "cache_root": cache_root,
+        "shim_lru_max": shim_lru_max,
+    }
     remaining = outer_deadline - time.monotonic() - cleanup_grace_s - effective_export_s
     if remaining <= 0:
         raise ProfilerError(

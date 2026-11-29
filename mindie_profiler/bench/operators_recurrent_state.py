@@ -23,7 +23,8 @@ from typing import Any, Callable, Mapping, Sequence
 from ..events import ProfilerUsageError
 from .operators_common import (
     BFLOAT16, FLOAT32, INT32, INT64, OP_CFG, _lazy_module, charge_alloc_bytes, check_alloc_bytes,
-    cold_ring_slot_count, device_of, device_values, dim_int, element_bytes, ones,
+    cold_ring_slot_count, device_of, device_values, dim_int, element_bytes,
+    ensure_triton_device_properties, ones,
     raise_unmodeled, record_actual_shape, require_kernel, require_npu_surface,
     resolve_case_dtype, resolve_op, shape_of, slice_ring_tensors, wrap_ring_step, zeros,
 )
@@ -84,6 +85,7 @@ def _build_indexed_recurrent(
             module = _lazy_module(module_name, {**context, "torch": torch})
             op = getattr(module, builder, None)
             if callable(op):
+                ensure_triton_device_properties(torch, context)
                 break
         else:
             raise_unmodeled(case, builder=builder, upstream_abi=upstream_abi,
@@ -403,6 +405,8 @@ def recurrent_builder(
             rec_extra["sequences"] = batch
         if has_q:
             rec_extra["q_len"] = max_q
+        if "seq_len" in shape:
+            rec_extra["seq_len"] = max_q
         record_actual_shape(context, tokens=tokens, heads=heads, head_dim=head_dim, **rec_extra)
         qkv_name = BFLOAT16 if (chunk_tnd or recurrent_op) else str(case.get("dtype", "bf16"))
         qkv_dt = getattr(torch, BFLOAT16, dtype) if (chunk_tnd or recurrent_op) else dtype

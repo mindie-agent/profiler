@@ -624,24 +624,14 @@ def analyze_profile(
                         "No kernel events for this explicit rank/step window; medians exclude it.",
                         "high",
                     )
-    if modeling_sku is not None and model_inputs is None:
-        from .modeling_inputs import HardwareSpec
-        from .sim_modeling_provider import (
-            MindieSimModelingProvider, build_model_registry, sim_version,
-        )
-        model_inputs = build_model_registry(observations, modeling_sku)
-        if model_provider is None and sim_version() is not None:
-            model_provider = MindieSimModelingProvider()
-        if model_hardware is None:
-            model_hardware = HardwareSpec.from_sku(modeling_sku, dtype="bf16")
-    if model_provider is None and model_inputs is None:
-        _add(
-            limitations,
-            "modeling_not_run",
-            "global",
-            "No model provider or kernel inputs were supplied; ideal lower bounds and model predictions remain null with an unmodeled_reason.",
-            "high",
-        )
+    _add(
+        limitations,
+        "modeling_not_run",
+        "global",
+        "Roofline and causal performance modeling is owned by mindie-sim; "
+        "ideal lower bounds and model predictions remain null with an unmodeled_reason.",
+        "high",
+    )
 
     status_digest, status_basis, status_implementation = _capture_deployment_image(normalized_root)
     effective_impl = implementation_evidence if implementation_evidence is not None else status_implementation

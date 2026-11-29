@@ -33,6 +33,9 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Mapping
 
+from .events import ProfilerQueryError, ProfilerSchemaError
+from .sql import open_readonly
+
 SCHEMA_VERSION = "mindie-steps-evidence/1"
 DB_CLOCK_SCHEMA = "mindie-kernel-db-clock/1"
 ALIGNMENT_SCHEMA = "mindie-capture-db-alignment/1"
@@ -146,6 +149,15 @@ def find_capture_db(capture: Mapping[str, Any]) -> Path | None:
     return Path(str(chosen["path"]))
 
 
+def _connect_ro(path: Path, timeout_s: float) -> sqlite3.Connection:
+    try:
+        return open_readonly(path, timeout_s=timeout_s, allow_pragma=True)
+    except ProfilerSchemaError as exc:
+        raise CollectorEvidenceError("db_missing", f"kernel DB not found: {path}") from exc
+    except (ProfilerQueryError, sqlite3.Error) as exc:
+        raise CollectorEvidenceError("db_open_failed", f"cannot open kernel DB read-only: {exc}") from exc
+
+
 def inspect_kernel_db_clock_range(
     db_path: str | Path, *, busy_timeout_ms: int = 5000,
     active_steps: list[Mapping[str, Any]] | None = None,
@@ -154,11 +166,8 @@ def inspect_kernel_db_clock_range(
     path = Path(db_path)
     if not path.is_file():
         raise CollectorEvidenceError("db_missing", f"kernel DB not found: {path}")
-    uri = f"file:{path.resolve()}?mode=ro"
-    connection = sqlite3.connect(uri, uri=True, timeout=busy_timeout_ms / 1000.0)
+    connection = _connect_ro(path, busy_timeout_ms / 1000.0)
     try:
-        connection.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
-        connection.execute("PRAGMA query_only=ON")
         try:
             row = connection.execute("SELECT MIN(startNs), MAX(endNs), COUNT(*) FROM TASK").fetchone()
             step_observations = []
@@ -175,6 +184,7 @@ def inspect_kernel_db_clock_range(
         except sqlite3.Error as exc:
             raise CollectorEvidenceError("db_clock_query_failed", f"TASK timestamp query failed: {exc}") from exc
     finally:
+        connection.set_authorizer(None)
         connection.close()
     if not row or row[0] is None or row[1] is None:
         return {

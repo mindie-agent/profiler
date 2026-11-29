@@ -43,7 +43,7 @@ SUBCOMMANDS = (
     "correlate",
     "compare",
     "sql",
-    "camodel",
+    "memory",
     "kernels",
     "export-sim-case",
     "capture",
@@ -54,12 +54,10 @@ SUBCOMMANDS = (
     "aclgraph",
     "version",
     "doctor",
-    "remote-guide",
-    "guide",
-    "stage-remote",
-    "how-to-run",
     "bench",
 )
+_RESEARCH_SUBCOMMANDS = ("camodel",)
+_HIDDEN_SUBCOMMANDS = ("research", "camodel")
 
 
 def _jobs_value(raw: str) -> int | None:
@@ -75,7 +73,10 @@ def _jobs_value(raw: str) -> int | None:
 
 
 def _add_analyze_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--root", required=True, help="profiling root, rank dir, DB, or kernel_details.csv")
+    parser.add_argument(
+        "--root", "--remote-root", dest="root", required=True,
+        help="profiling root, rank dir, DB, or kernel_details.csv",
+    )
     parser.add_argument("--rank", action="append", default=None, help="rank id or numeric rank index (repeatable)")
     parser.add_argument(
         "--step-window", "--step", dest="step_window", action="append", default=[],
@@ -174,7 +175,10 @@ def _inventory_parser() -> argparse.ArgumentParser:
         description="List ranks, source candidates, tables, native step/MSTX windows, and capture span.",
         allow_abbrev=False,
     )
-    parser.add_argument("--root", required=True, help="profiling root, rank dir, or source file")
+    parser.add_argument(
+        "--root", "--remote-root", dest="root", required=True,
+        help="profiling root, rank dir, or source file",
+    )
     parser.add_argument("--output", default=None, help="write JSON here (atomic); otherwise print to stdout")
     parser.add_argument("--max-dirs", type=int, default=4096, help="bounded directory walk (default 4096)")
     parser.add_argument("--timeout-s", type=float, default=5.0, help="per-DB inventory deadline")
@@ -189,9 +193,17 @@ def _correlate_parser() -> argparse.ArgumentParser:
         description="Join Host/Runtime stacks to device TASKs and inspect device gaps.",
         allow_abbrev=False,
     )
-    parser.add_argument("--root", required=True, help="profiling root or rank dir with a DB")
+    parser.add_argument(
+        "--root", "--remote-root", dest="root", required=True,
+        help="profiling root or rank dir with a DB",
+    )
     parser.add_argument("--rank", action="append", default=None, help="rank id or numeric rank index")
+    parser.add_argument(
+        "--step-window", "--step", dest="step_window", action="append", default=[],
+        metavar="STEP=START:END", help="explicit step window in --unit",
+    )
     parser.add_argument("--window", default=None, metavar="START:END", help="explicit correlation window in --unit")
+    parser.add_argument("--steps-file", default=None, help="JSON steps file with explicit step windows")
     parser.add_argument("--full-range", action="store_true", help="use the DB's full TASK span")
     parser.add_argument("--auto-step", action="store_true",
                         help="correlate the first post-warmup steady native step")
@@ -206,16 +218,24 @@ def _correlate_parser() -> argparse.ArgumentParser:
 
 
 def _sql_parser() -> argparse.ArgumentParser:
+    from .sql import _DEFAULT_LIMIT as sql_default_limit
+
     parser = argparse.ArgumentParser(
         prog="python -m mindie_profiler sql",
         description="Read-only, row/timeout bounded SQL against one profiler DB.",
         allow_abbrev=False,
     )
-    parser.add_argument("--db", required=True, help="profiler .db path")
+    parser.add_argument(
+        "--db", "--remote-root", "--root", dest="db", required=True,
+        help="profiler .db path or capture root directory",
+    )
     group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--query", help="one read-only SELECT/WITH/EXPLAIN/VALUES statement")
+    group.add_argument("--query", "-q", help="one read-only SELECT/WITH/EXPLAIN/VALUES statement")
     group.add_argument("--query-file", help="file containing one read-only SQL statement")
-    parser.add_argument("--limit", type=int, default=50, help="maximum rows; overflow is an error")
+    parser.add_argument(
+        "--limit", "--max-rows", dest="limit", type=int, default=sql_default_limit,
+        help="maximum rows; overflow is an error",
+    )
     parser.add_argument("--timeout-s", type=float, default=10.0, help="query deadline")
     parser.add_argument("--no-resolve-strings", dest="resolve_strings", action="store_false", help="skip STRING_IDS companions")
     parser.add_argument("--output", default=None, help="write JSON here (atomic); otherwise print to stdout")
@@ -364,9 +384,15 @@ def _run_correlate(argv: Sequence[str]) -> int:
     from .correlate import correlate_profile
 
     args = _correlate_parser().parse_args(argv)
-    windows = parse_windows([args.window], unit=args.unit) if args.window else []
+    windows = []
+    if args.step_window:
+        windows.extend(parse_step_windows(args.step_window, unit=args.unit))
+    if args.window:
+        windows.extend(parse_windows([args.window], unit=args.unit))
+    if args.steps_file:
+        windows.extend(load_steps_file(args.steps_file, unit=args.unit))
     if len(windows) > 1:
-        raise ProfilerUsageError("correlate accepts one --window")
+        raise ProfilerUsageError("correlate accepts one explicit window")
     report = correlate_profile(
         args.root,
         window=windows[0] if windows else None,
@@ -392,6 +418,23 @@ def _run_correlate(argv: Sequence[str]) -> int:
     return _emit(report, None)
 
 
+def _resolve_sql_db(raw_path: str) -> str:
+    candidate = Path(raw_path).expanduser()
+    if not candidate.is_dir():
+        return raw_path
+    from .segment import discover_rank_sources
+
+    sources = [item for item in discover_rank_sources(candidate, source="db") if item.db_path]
+    if not sources:
+        raise ProfilerUsageError(f"no profiler .db found under {candidate}")
+    if len(sources) > 1:
+        ranks = ", ".join(item.rank_id for item in sources)
+        raise ProfilerUsageError(
+            f"multiple profiler .db files found under {candidate} ({ranks}); pass --db <file.db> explicitly"
+        )
+    return str(sources[0].db_path)
+
+
 def _run_sql(argv: Sequence[str]) -> int:
     from .sql import run_sql
 
@@ -405,7 +448,7 @@ def _run_sql(argv: Sequence[str]) -> int:
         except OSError as exc:
             raise ProfilerUsageError(f"cannot read query file: {exc}") from exc
     result = run_sql(
-        args.db,
+        _resolve_sql_db(args.db),
         str(query),
         limit=args.limit,
         timeout_s=args.timeout_s,
@@ -433,6 +476,29 @@ def _root_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _run_research(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="mindie-profiler research",
+        description="Research-only simulated/offline tools (outputs carry simulated=true).",
+        allow_abbrev=False,
+    )
+    parser.add_argument("command", choices=_RESEARCH_SUBCOMMANDS, help="research subcommand")
+    raw = list(argv)
+    if not raw or raw[0] in {"-h", "--help"}:
+        parser.print_help()
+        return 0
+    if raw[0] not in _RESEARCH_SUBCOMMANDS:
+        print(
+            f"mindie_profiler research: unknown command {raw[0]!r} "
+            f"(choose from {', '.join(_RESEARCH_SUBCOMMANDS)})",
+            file=sys.stderr,
+        )
+        return 2
+    from .camodel import main as camodel_main
+
+    return camodel_main(raw[1:])
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
     if raw and raw[0] in {"--version", "-V"}:
@@ -441,15 +507,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     if raw and raw[0] in {"-h", "--help"}:
         _root_parser().print_help()
         return 0
-    if raw and not raw[0].startswith("-") and raw[0] not in SUBCOMMANDS:
+    known_commands = set(SUBCOMMANDS) | set(_HIDDEN_SUBCOMMANDS)
+    if raw and not raw[0].startswith("-") and raw[0] not in known_commands:
         print(
             f"mindie_profiler: unknown command {raw[0]!r} "
             f"(choose from {', '.join(SUBCOMMANDS)})",
             file=sys.stderr,
         )
         return 2
-    command = raw[0] if raw and raw[0] in SUBCOMMANDS else "analyze"
-    rest = raw[1:] if raw and raw[0] in SUBCOMMANDS else raw
+    command = raw[0] if raw and raw[0] in known_commands else "analyze"
+    rest = raw[1:] if raw and raw[0] in known_commands else raw
     try:
         if command == "version":
             from .cli_advisor import version_main
@@ -459,20 +526,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             from .cli_advisor import doctor_main
 
             return doctor_main(rest)
-        if command in {"remote-guide", "guide", "stage-remote", "how-to-run"}:
-            from .cli_advisor import remote_guide_main
-
-            return remote_guide_main(rest)
         if command == "capture":
             from .cli_capture import main as capture_main
 
             return capture_main(rest)
+        if command == "memory":
+            from .cli_memory import main as memory_main
+
+            return memory_main(rest)
         if command in {"inspect-op", "inspect-op-abi"}:
             from .op_api_registry import main as inspect_main
 
             return inspect_main(rest)
         if command == "aclgraph":
-            from .aclgraph_mcp import main as aclgraph_main
+            from .cli_aclgraph import main as aclgraph_main
 
             return aclgraph_main(rest)
         if command == "repro-op":
@@ -495,6 +562,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             from .cli_kernels import main as kernels_main
 
             return kernels_main(rest)
+        if command == "research":
+            return _run_research(rest)
         if command == "camodel":
             from .camodel import main as camodel_main
 

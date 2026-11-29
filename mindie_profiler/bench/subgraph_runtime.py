@@ -24,7 +24,10 @@
 
 from __future__ import annotations
 
+import gc
 import importlib
+import sys
+import traceback
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from ..events import ProfilerUsageError
@@ -36,6 +39,7 @@ from .operators import (
 )
 from .operators_common import shape_evidence_problem, shape_of
 from .profiles import profile_section
+from .timing import estimate_working_set_bytes, make_l2_flush_op
 
 _CFG = profile_section("subgraph")
 EXECUTION_MODES = ("eager", "aclgraph")
@@ -45,6 +49,8 @@ BOUNDARY_BYTES = int(_CFG["boundary_bytes"])
 _PG_TIMEOUT_S = float(_CFG["process_group_timeout_s"])
 _ALLCLOSE_TOL = float(_CFG["allclose_tol"])
 _REASON_LIMIT = int(_CFG["max_reason_chars"])
+_GRAPH_CAPTURE_MAX_ATTEMPTS = int(_CFG["graph_capture_max_attempts"])
+_GRAPH_GC_INTERVAL = int(_CFG["graph_gc_interval"])
 FLOAT32_NAME = "float32"
 INTRA_NODE_HCCS_ROUTE = "intra_node_hccs"
 INTRA_NODE_HCCS_GROUP_SIZE = 2 * 2
@@ -105,6 +111,14 @@ def _case_group_sizes(cases: Sequence[Mapping[str, Any]], world_size: int) -> se
                 sizes.add((str(name), int(size)))
     return sizes
 
+def _explicit_case_group_name(case: Mapping[str, Any]) -> str:
+    return str(case.get("group") or case.get("case_id") or "group")
+
+
+def _explicit_node_group_name(node: Mapping[str, Any]) -> str:
+    return str(node.get("group") or node.get("route") or node.get("node_id") or "group")
+
+
 def _explicit_group_specs(cases: Sequence[Mapping[str, Any]]) -> list[tuple[str, tuple[int, ...], bool]]:
     specs: set[tuple[str, tuple[int, ...], bool]] = set()
     for case in cases:
@@ -112,14 +126,13 @@ def _explicit_group_specs(cases: Sequence[Mapping[str, Any]]) -> list[tuple[str,
             continue
         case_ranks = _rank_sequence(case.get("group_ranks")) or _rank_sequence(case.get("participants"))
         if case_ranks:
-            specs.add((str(case.get("group") or case.get("case_id") or "group"), case_ranks, False))
+            specs.add((_explicit_case_group_name(case), case_ranks, False))
         for node in case.get("nodes") or ():
             if not isinstance(node, Mapping):
                 continue
             ranks = _rank_sequence(node.get("group_ranks")) or _rank_sequence(node.get("participants"))
             if ranks:
-                name = str(node.get("group") or node.get("route") or node.get("node_id") or "group")
-                specs.add((name, ranks, not bool(case_ranks)))
+                specs.add((_explicit_node_group_name(node), ranks, not bool(case_ranks)))
     return sorted(specs)
 
 def _cosets_for_ranks(ranks: tuple[int, ...], world_size: int, *, spmd: bool) -> list[list[int]]:
@@ -137,6 +150,48 @@ def _cosets_for_ranks(ranks: tuple[int, ...], world_size: int, *, spmd: bool) ->
 def _partition_chunks(world_size: int, group_size: int) -> list[list[int]]:
     return [list(range(start, min(start + group_size, world_size))) for start in range(0, world_size, group_size)]
 
+def _is_oom_error(exc: BaseException) -> bool:
+    return isinstance(exc, MemoryError) or "out of memory" in str(exc).lower()
+
+
+def _empty_device_cache(
+    torch: Any, torch_npu: Any = None, *, reclaim_virt_addr: bool = False
+) -> None:
+    holders = (getattr(torch, "npu", None) if torch is not None else None, torch_npu)
+    emptied = False
+    for holder in holders:
+        if holder is None:
+            continue
+        cleaner = getattr(holder, "empty_cache", None)
+        if not emptied and callable(cleaner):
+            try:
+                cleaner()
+                emptied = True
+            except TimeoutError:
+                raise
+            except Exception:
+                pass
+        if reclaim_virt_addr:
+            virt_cleaner = getattr(holder, "empty_virt_addr_cache", None)
+            if callable(virt_cleaner):
+                try:
+                    virt_cleaner()
+                    reclaim_virt_addr = False
+                except TimeoutError:
+                    raise
+                except Exception:
+                    pass
+
+
+def _enter_graph_ctx(graph_ctx: Any, graph: Any, pool: Any) -> Any:
+    if pool is not None:
+        try:
+            return graph_ctx(graph, pool=pool)
+        except TypeError:
+            return graph_ctx(graph)
+    return graph_ctx(graph)
+
+
 class TorchJointRuntime:
     """HCCL group construction plus ACLGraph capture/replay adapter."""
 
@@ -147,6 +202,8 @@ class TorchJointRuntime:
         self.parallel, self.cases, self.timeout_s = dict(parallel or {}), tuple(cases), float(timeout_s)
         self.groups: dict[str, Any] = {}
         self.initialized, self.dist = False, None
+        self._graph_pool: Any = None
+        self._graph_captures = 0
 
     def _create_groups(self) -> None:
         pairs = set(_axis_group_sizes(self.parallel).items()) | _case_group_sizes(self.cases, self.world_size)
@@ -202,6 +259,7 @@ class TorchJointRuntime:
             self.dist.destroy_process_group()
             self.initialized = False
         self.groups.clear()
+        self._graph_pool = None
 
     def synchronize(self) -> None:
         sync = getattr(self.torch.npu, "synchronize", None)
@@ -213,23 +271,119 @@ class TorchJointRuntime:
         npu = getattr(self.torch, "npu", None)
         return callable(getattr(npu, "NPUGraph", None)) and callable(getattr(npu, "graph", None))
 
-    def capture(self, call: Callable[[], Any], case_id: str) -> tuple[Any, dict[str, Any]]:
-        factory = getattr(self.torch.npu, "NPUGraph", None)
+    def _ensure_graph_pool(self) -> Any:
+        if self._graph_pool is not None:
+            return self._graph_pool
+        npu = getattr(self.torch, "npu", None)
+        pool_factory = getattr(npu, "graph_pool_handle", None)
+        if callable(pool_factory):
+            try:
+                self._graph_pool = pool_factory()
+            except TimeoutError:
+                raise
+            except Exception:
+                self._graph_pool = None
+        return self._graph_pool
+
+    def release_graph(
+        self, captured_or_graph: Any, *, reclaim_virt_addr: bool = False, full_gc: bool = True
+    ) -> None:
+        """Synchronize, drop outputs, reset ``NPUGraph``, collect cycles, and flush cache."""
+        graph_obj = (
+            captured_or_graph[0]
+            if isinstance(captured_or_graph, tuple) and captured_or_graph
+            else captured_or_graph
+        )
+        captured_or_graph = None
+        try:
+            try:
+                self.synchronize()
+            except TimeoutError:
+                raise
+            except Exception:
+                pass
+        finally:
+            gc.collect() if full_gc else gc.collect(0)
+            reset_graph = getattr(graph_obj, "reset", None) if graph_obj is not None else None
+            if callable(reset_graph):
+                try:
+                    reset_graph()
+                except TimeoutError:
+                    raise
+                except Exception:
+                    pass
+            graph_obj = None
+            _empty_device_cache(self.torch, reclaim_virt_addr=reclaim_virt_addr)
+
+    def capture(
+        self,
+        call: Callable[[], Any],
+        case_id: str,
+        *,
+        on_before_retry: Callable[[], Any] | None = None,
+    ) -> tuple[Any, dict[str, Any]]:
+        npu = getattr(self.torch, "npu", None)
+        factory = getattr(npu, "NPUGraph", None)
         if not callable(factory):
             return None, {"status": "unsupported_binding", "reason": "torch.npu.NPUGraph unavailable"}
-        graph = factory()
-        graph_ctx = getattr(self.torch.npu, "graph", None)
+        graph_ctx = getattr(npu, "graph", None)
         if not callable(graph_ctx):
             return None, {"status": "unsupported_binding", "reason": "torch.npu.graph unavailable"}
-        try:
-            with graph_ctx(graph):
-                outputs = call()
-        except TimeoutError:
-            raise
-        except Exception as exc:
+        attempts = max(1, _GRAPH_CAPTURE_MAX_ATTEMPTS)
+        last_reason = "capture_failed"
+        for attempt in range(attempts):
+            graph = factory()
+            pool = self._ensure_graph_pool()
+            captured_ok = False
+            should_retry = False
+            outputs: Any = None
+            try:
+                with _enter_graph_ctx(graph_ctx, graph, pool):
+                    outputs = call()
+                captured_ok = True
+            except TimeoutError:
+                raise
+            except Exception as exc:
+                is_oom = _is_oom_error(exc)
+                last_reason = str(exc)[:_REASON_LIMIT]
+                # Break traceback frame references to tensors allocated inside the
+                # failed capture before graph.reset() calls releasePool().
+                if exc.__traceback__ is not None:
+                    traceback.clear_frames(exc.__traceback__)
+                    exc.__traceback__ = None
+                del exc
+                should_retry = attempt + 1 < attempts and is_oom
+            finally:
+                if not captured_ok:
+                    # Drop local `outputs` before clearing executor refs and
+                    # resetting the graph, so tensors returned by `call()` prior
+                    # to an `__exit__` (capture_end) error never stay live.
+                    outputs = None
+                    # Clear the cached graph pool FIRST (even before cleanup that may
+                    # itself raise, e.g. TimeoutError, or on KeyboardInterrupt/SystemExit)
+                    # so a wedged mempool is never reused by subsequent aclgraph captures.
+                    self._graph_pool = None
+                    exc_tb = sys.exc_info()[2]
+                    if exc_tb is not None and exc_tb.tb_next is not None:
+                        traceback.clear_frames(exc_tb.tb_next)
+                    exc_tb = None
+                    try:
+                        if callable(on_before_retry):
+                            on_before_retry()
+                    finally:
+                        self.release_graph(graph, reclaim_virt_addr=True, full_gc=True)
+                        del graph
+            if captured_ok:
+                self._graph_captures += 1
+                return (graph, outputs), {"status": "captured", "case_id": case_id, "mode": "aclgraph"}
+            if should_retry:
+                gc.collect()
+                _empty_device_cache(self.torch, reclaim_virt_addr=True)
+                continue
             return None, {"status": "capture_failed", "case_id": case_id,
-                          "mode": "aclgraph", "reason": str(exc)[:_REASON_LIMIT]}
-        return (graph, outputs), {"status": "captured", "case_id": case_id, "mode": "aclgraph"}
+                          "mode": "aclgraph", "reason": last_reason}
+        return None, {"status": "capture_failed", "case_id": case_id,
+                      "mode": "aclgraph", "reason": last_reason}
 
     def replay(self, captured: Any) -> Any:
         if not isinstance(captured, tuple) or len(captured) != 2:
@@ -476,6 +630,8 @@ class OperatorExecutor:
             "model_id": case.get("model_id"), "layer_idx": case.get("layer_idx", -1),
             "phase": case.get("phase"), "batch": case.get("batch"),
             "strides": strides if isinstance(strides, Mapping) else None,
+            "work_flops": case.get("work_flops"),
+            "work_bytes": case.get("work_bytes"),
         }
 
     def build(self, node: Mapping[str, Any], *, hot: bool = False) -> Callable[[], Any]:
@@ -536,11 +692,15 @@ class OperatorExecutor:
         self.built.clear()
         self.outputs.clear()
         ring = self.context.get("ring") if isinstance(self.context, dict) else None
+        release_hot = getattr(ring, "release_hot", None)
+        if callable(release_hot):
+            release_hot()
         allocated = getattr(ring, "allocated_bytes", 0) if getattr(ring, "allocated", False) else 0
         if isinstance(self.context, dict):
             self.context["_byte_ledger"] = {"peak_bytes": int(allocated or 0)}
             self.context["_hot_arena"] = {"sub_offset": 0}
             self.context.pop("_cold_coverage", None)
+            self.context.pop("_single_slot_l2_flush_required", None)
         self.context.pop("_case_meta", None)
 
 def _positive_dim(value: Any) -> bool:
@@ -618,23 +778,41 @@ def _case_group(case: Mapping[str, Any], runtime: Any, executor: Any) -> Any:
         return None
     ranks = _case_participating_ranks(case)
     name = str(case.get("group") or case.get("tier") or case.get("route") or "")
-    if ranks and len(ranks) > 1:
-        sig = ",".join(str(r) for r in ranks)
-        for prefix in (name, "group"):
+    explicit_case_name = _explicit_case_group_name(case)
+    sig = ",".join(str(r) for r in ranks) if ranks and len(ranks) > 1 else ""
+    if sig:
+        for prefix in (name, explicit_case_name, "group"):
             if prefix and f"{prefix}@{sig}" in groups:
                 return groups[f"{prefix}@{sig}"]
-        for node in case.get("nodes") or ():
-            if isinstance(node, Mapping):
-                n_name = str(node.get("group") or node.get("route") or "")
-                if n_name and f"{n_name}@{sig}" in groups:
-                    return groups[f"{n_name}@{sig}"]
+    for node in case.get("nodes") or ():
+        if not isinstance(node, Mapping):
+            continue
+        node_ranks = _rank_sequence(node.get("group_ranks")) or _rank_sequence(node.get("participants"))
+        node_sig = ",".join(str(r) for r in node_ranks) if len(node_ranks) > 1 else sig
+        if node_sig:
+            n_name = _explicit_node_group_name(node)
+            if n_name and f"{n_name}@{node_sig}" in groups:
+                return groups[f"{n_name}@{node_sig}"]
     return groups.get(name) if name else None
 
 
 def _make_probe_reducer(runtime: Any, executor: Any, *, group: Any = None) -> Callable[[float], float] | None:
-    dist = getattr(runtime, "dist", None)
+    ctx = getattr(executor, "context", None) or {}
+    dist = getattr(runtime, "dist", None) if runtime is not None else None
+    if dist is None and isinstance(ctx, Mapping):
+        dist = ctx.get("dist")
+    initialized = bool(
+        (getattr(runtime, "initialized", False) if runtime is not None else False)
+        or (isinstance(ctx, Mapping) and ctx.get("dist_initialized"))
+    )
     red = getattr(getattr(dist, "ReduceOp", None), "MAX", None)
-    if not (getattr(runtime, "initialized", False) and dist is not None and red is not None and callable(getattr(executor.torch, "tensor", None))):
+    if not (
+        initialized
+        and dist is not None
+        and red is not None
+        and callable(getattr(dist, "all_reduce", None))
+        and callable(getattr(executor.torch, "tensor", None))
+    ):
         return None
     def _reduce(val: float) -> float:
         buf = executor.torch.tensor([float(val)], dtype=getattr(executor.torch, FLOAT32_NAME, None), device=device_of(getattr(executor, "context", {})))
@@ -649,7 +827,7 @@ def _make_probe_reducer(runtime: Any, executor: Any, *, group: Any = None) -> Ca
 def _capture_and_time_graph(
     executor: Any, runtime: Any, protocol: Any, case: Mapping[str, Any],
     timed: Sequence[Mapping[str, Any]], launch_fn: Callable[[], list[Any]],
-    run_kwargs: Mapping[str, Any],
+    run_kwargs: Mapping[str, Any], *, preserve_post_outputs: bool = False,
 ) -> tuple[Any, dict[str, Any], bool, bool]:
     reference = launch_fn()
     try:
@@ -662,33 +840,104 @@ def _capture_and_time_graph(
                       "policy": DECODE_GRAPH_POLICY}, False, False
     del reference
     runtime.synchronize()
-    captured, receipt = runtime.capture(launch_fn, f"{case.get('case_id')}.aclgraph")
-    replay_outputs = runtime.replay(captured) if captured is not None else None
-    if captured is not None:
-        runtime.synchronize()
-    comparisons: list[bool | None] = []
-    if isinstance(replay_outputs, (list, tuple)) and len(ref_outputs) == len(replay_outputs):
-        comparisons = [_same_outputs(a, b, executor.torch) for a, b in zip(ref_outputs, replay_outputs)]
-        if comparisons and all(item is None for item in comparisons):
-            outputs = getattr(executor, "outputs", {})
-            comparisons = [_same_outputs(value, outputs.get(nid), executor.torch) for nid, value in ref_snapshot.items()]
-    agree = bool(any(item is True for item in comparisons) and not any(item is False for item in comparisons))
-    ref_outputs.clear()
-    ref_snapshot.clear()
-    del replay_outputs
-    graph_kwargs = {**run_kwargs, "captured": True}
-    try:
-        graph = (
-            protocol.run(lambda: runtime.replay(captured), case_id=f"{case.get('case_id')}.aclgraph", **graph_kwargs)
-            if captured is not None
-            else None
+    timed_ids = [str(node.get("node_id")) for node in timed]
+    post_restore: dict[str, Any] = {}
+    if preserve_post_outputs:
+        for nid, value in zip(timed_ids, ref_outputs):
+            if value is not None:
+                post_restore[nid] = value
+        for nid, value in ref_snapshot.items():
+            if value is not None and nid not in post_restore:
+                post_restore[nid] = value
+
+    def _clear_timed_outputs() -> None:
+        exec_outputs = getattr(executor, "outputs", None)
+        if isinstance(exec_outputs, dict):
+            for nid in timed_ids:
+                exec_outputs.pop(nid, None)
+
+    if isinstance(runtime, TorchJointRuntime):
+        captured, receipt = runtime.capture(
+            launch_fn, f"{case.get('case_id')}.aclgraph", on_before_retry=_clear_timed_outputs
         )
+    else:
+        captured, receipt = runtime.capture(launch_fn, f"{case.get('case_id')}.aclgraph")
+    was_captured = captured is not None
+    graph = None
+    agree = False
+    replay_outputs = None
+    replay_fn: Callable[[], Any] | None = None
+    cap_ref: Any = None
+    try:
+        if captured is not None:
+            replay_outputs = runtime.replay(captured)
+            runtime.synchronize()
+        comparisons: list[bool | None] = []
+        if isinstance(replay_outputs, (list, tuple)) and len(ref_outputs) == len(replay_outputs):
+            comparisons = [_same_outputs(a, b, executor.torch) for a, b in zip(ref_outputs, replay_outputs)]
+            if comparisons and all(item is None for item in comparisons):
+                outputs = getattr(executor, "outputs", {})
+                comparisons = [_same_outputs(value, outputs.get(nid), executor.torch) for nid, value in ref_snapshot.items()]
+        agree = bool(any(item is True for item in comparisons) and not any(item is False for item in comparisons))
+        ref_outputs.clear()
+        ref_snapshot.clear()
+        replay_outputs = None
+        graph_kwargs = {**run_kwargs, "captured": True}
+        if captured is not None:
+            cap_ref = captured
+            replay_fn = lambda: runtime.replay(cap_ref)
+            graph = protocol.run(replay_fn, case_id=f"{case.get('case_id')}.aclgraph", **graph_kwargs)
     finally:
-        if isinstance(captured, tuple) and captured:
-            reset_graph = getattr(captured[0], "reset", None)
-            if callable(reset_graph):
-                reset_graph()
-    ok = bool(captured is not None and agree and (not isinstance(graph, Mapping) or graph.get("qualified", True)))
+        # Teardown order for O(1) NPU graph pool release: sync device, drop ALL
+        # strong refs to graph-pool outputs (including executor.outputs & closure),
+        # break cycles via gc.collect(), THEN reset graph & flush device cache.
+        ref_outputs.clear()
+        ref_snapshot.clear()
+        replay_outputs = None
+        replay_fn = None
+        cap_ref = None
+        graph_obj = captured[0] if isinstance(captured, tuple) and captured else None
+        captured = None
+        sync = getattr(runtime, "synchronize", None)
+        try:
+            if callable(sync):
+                try:
+                    sync()
+                except TimeoutError:
+                    raise
+                except Exception:
+                    pass
+        finally:
+            _clear_timed_outputs()
+            if preserve_post_outputs and post_restore:
+                exec_outputs = getattr(executor, "outputs", None)
+                if isinstance(exec_outputs, dict):
+                    exec_outputs.update(post_restore)
+            post_restore.clear()
+            if graph_obj is not None:
+                exc_tb = sys.exc_info()[2]
+                if exc_tb is not None and exc_tb.tb_next is not None:
+                    traceback.clear_frames(exc_tb.tb_next)
+                captures_so_far = int(getattr(runtime, "_graph_captures", 0) or 0)
+                need_full_gc = (
+                    exc_tb is not None
+                    or (captures_so_far > 0 and captures_so_far % _GRAPH_GC_INTERVAL == 0)
+                )
+                exc_tb = None
+                gc.collect() if need_full_gc else gc.collect(0)
+                reset_graph = getattr(graph_obj, "reset", None)
+                if callable(reset_graph):
+                    try:
+                        reset_graph()
+                    except TimeoutError:
+                        raise
+                    except Exception:
+                        pass
+                graph_obj = None
+                ctx_map = getattr(executor, "context", None)
+                torch_npu = ctx_map.get("torch_npu") if isinstance(ctx_map, Mapping) else None
+                _empty_device_cache(getattr(executor, "torch", None), torch_npu, reclaim_virt_addr=True)
+    ok = bool(was_captured and agree and (not isinstance(graph, Mapping) or graph.get("qualified", True)))
     return graph, {**dict(receipt), "policy": DECODE_GRAPH_POLICY}, agree, ok
 
 def _with_node_shapes(
@@ -737,20 +986,66 @@ def execute_local_case(
     timing = None
     if "eager" in modes:
         eager_kw: dict[str, Any] = {"case_id": str(case.get("case_id")), **base_kwargs}
+        local_flush_op = None
         if ring_ready:
+            cap_bytes = int((ctx.get("budget") or {}).get("cap_bytes") or 0)
+            ring_bytes = int(getattr(ring, "allocated_bytes", 0) or 0)
+            ws_bytes = estimate_working_set_bytes(case)
+            if (
+                not ctx.get("explicit_l2_flush")
+                and cap_bytes > 0
+                and ws_bytes * 2 + ring_bytes > cap_bytes >= ws_bytes + ring_bytes
+            ):
+                ring_plan = ctx.get("ring_plan") or getattr(ring, "plan", None) or {}
+                l2_bytes = int(ring_plan.get("l2_bytes") or ctx.get("l2_bytes") or 0)
+                ordinal = int((ctx.get("device") or {}).get("ordinal") or 0)
+                flush_cap = max(0, cap_bytes - ring_bytes - ws_bytes)
+                if l2_bytes > 0 and flush_cap > 0:
+                    local_flush_op = make_l2_flush_op(
+                        executor.torch, l2_bytes, ordinal, cap_bytes=flush_cap
+                    )
+                    if callable(local_flush_op) and isinstance(ctx, dict):
+                        ctx["explicit_l2_flush"] = True
             eager_kw["cold_ring"] = ring
-            eager_kw["hot_enqueue"] = lambda: [_launch(executor, n, _upstream(executor, str(n.get("node_id")), upstream), hot=True) for n in timed_nodes]
-        timing = protocol.run(lambda: [_launch(executor, n, _upstream(executor, str(n.get("node_id")), upstream)) for n in timed_nodes][-1], **eager_kw)
+            eager_kw["hot_enqueue"] = lambda: [
+                _launch(
+                    executor,
+                    n,
+                    _upstream(executor, str(n.get("node_id")), upstream),
+                    hot=not bool(ctx.get("_single_slot_l2_flush_required")),
+                )
+                for n in timed_nodes
+            ][-1]
+        eager_step = lambda: [_launch(executor, n, _upstream(executor, str(n.get("node_id")), upstream)) for n in timed_nodes][-1]
+        if callable(local_flush_op):
+            try:
+                timing = protocol.run(eager_step, pre_repeat=local_flush_op, **eager_kw)
+            except TypeError:
+                timing = protocol.run(eager_step, **eager_kw)
+            local_flush_op = None
+        else:
+            timing = protocol.run(eager_step, **eager_kw)
         _check_host_fallback(timing, ctx)
     npu = getattr(executor.torch, "npu", None)
-    graph_rt = (runtime if (runtime is not None and (not isinstance(runtime, TorchJointRuntime) or runtime.graph_available))
-                else (TorchJointRuntime(executor.torch) if callable(getattr(npu, "NPUGraph", None)) and callable(getattr(npu, "graph", None)) else None))
+    graph_rt = None
+    if runtime is not None and (not isinstance(runtime, TorchJointRuntime) or runtime.graph_available):
+        graph_rt = runtime
+    elif callable(getattr(npu, "NPUGraph", None)) and callable(getattr(npu, "graph", None)):
+        cached_rt = ctx.get("_graph_runtime") if isinstance(ctx, dict) else None
+        if isinstance(cached_rt, TorchJointRuntime) and cached_rt.torch is executor.torch:
+            graph_rt = cached_rt
+        else:
+            graph_rt = TorchJointRuntime(executor.torch)
+            if isinstance(ctx, dict):
+                ctx["_graph_runtime"] = graph_rt
     aclgraph, capture_receipt, agree, graph_ran, graph_ok = None, {"status": "skipped", "mode": "eager", "policy": DECODE_GRAPH_POLICY}, None, False, True
     if "aclgraph" in modes and graph_rt is not None:
         graph_ran, use_hot = True, isinstance(executor, OperatorExecutor)
         launch_static = lambda: [_launch(executor, n, _upstream(executor, str(n.get("node_id")), upstream), hot=use_hot) for n in cut["timed"]]
         aclgraph, capture_receipt, agree, graph_ok = _capture_and_time_graph(
-            executor, graph_rt, protocol, case, cut["timed"], launch_static, base_kwargs)
+            executor, graph_rt, protocol, case, cut["timed"], launch_static, base_kwargs,
+            preserve_post_outputs=bool(cut["post"]),
+        )
         _check_host_fallback(aclgraph, ctx)
     elif "aclgraph" in modes and timing is None:
         graph_ran, graph_ok, capture_receipt = True, False, {"status": "unsupported_binding", "mode": "aclgraph", "policy": DECODE_GRAPH_POLICY}
@@ -811,12 +1106,17 @@ def execute_joint_case(
         "kind": "collective" if has_collective else "operator",
         "nbytes": int(case.get("work_bytes") or max((int(node.get("nbytes") or 0) for node in timed), default=0)),
     }
+    if world_size > 1:
+        run_kwargs["world_size"] = world_size
     if len(timed) > 1:
         run_kwargs["multi_op"] = True
     if blocker is not None:
         run_kwargs.update({"blocker": blocker, "blocker_receipt": blocker_receipt})
     case_group = _case_group(case, runtime, executor) if has_collective else None
-    reducer = _make_probe_reducer(runtime, executor, group=case_group)
+    subset_without_group = bool(
+        case_ranks and world_size > 1 and len(case_ranks) < world_size and case_group is None
+    )
+    reducer = None if subset_without_group else _make_probe_reducer(runtime, executor, group=case_group)
     if reducer is not None:
         run_kwargs["probe_reduce"] = reducer
     for node in pre:
@@ -831,7 +1131,8 @@ def execute_joint_case(
     graph, capture_receipt, agreement, graph_ok = None, {"status": "skipped", "mode": "eager", "policy": DECODE_GRAPH_POLICY}, None, True
     if "aclgraph" in modes:
         graph, capture_receipt, agreement, graph_ok = _capture_and_time_graph(
-            executor, runtime, protocol, case, timed, launch_static, run_kwargs
+            executor, runtime, protocol, case, timed, launch_static, run_kwargs,
+            preserve_post_outputs=bool(post),
         )
         _check_host_fallback(graph, ctx)
     qualified = graph_ok if "aclgraph" in modes else eager_q
@@ -852,7 +1153,8 @@ __all__ = [
     "BOUNDARY_BYTES", "CANONICAL_ROUTE_GROUP_SIZES", "DECODE_GRAPH_POLICY", "DEFAULT_EXECUTION_MODES",
     "DEFAULT_OBSERVATION_BOUNDARY", "EXECUTION_MODES", "FLOAT32_NAME", "INTRA_NODE_HCCS_GROUP_SIZE",
     "INTRA_NODE_HCCS_ROUTE", "OperatorExecutor", "TorchJointRuntime", "_adjacency", "_cold_ring_capable",
-    "_data_upstream", "_detach", "_dist_ready", "_emit_case_observations", "_joint_split", "_launch",
+    "_data_upstream", "_detach", "_dist_ready", "_emit_case_observations", "_empty_device_cache",
+    "_is_oom_error", "_joint_split", "_launch",
     "_normalized_modes", "_output_snapshot", "_run_pre", "_same_outputs", "_upstream", "execute_joint_case",
     "execute_local_case", "is_collective", "plan_timed_cut", "resolve_case_execution_modes",
     "split_timed", "timing_rows", "topological_order",

@@ -9,6 +9,7 @@ import sys
 
 import pytest
 
+from examples.structure.structural_inference import infer_trace_structure
 from mindie_profiler import (
     ACLGraphLaunchConfig,
     AdvisorConfig,
@@ -19,7 +20,6 @@ from mindie_profiler import (
     StructuralInferenceConfig,
     effective_launch_floor_us,
     evaluate_advisor_rules,
-    infer_trace_structure,
     run_memory_forensics,
 )
 
