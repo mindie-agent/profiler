@@ -325,15 +325,13 @@ class TorchJointRuntime:
         for attempt in range(attempts):
             graph = factory()
             pool = self._ensure_graph_pool()
+            captured_ok = False
+            should_retry = False
             try:
                 with _enter_graph_ctx(graph_ctx, graph, pool):
                     outputs = call()
+                captured_ok = True
             except TimeoutError:
-                if callable(on_before_retry):
-                    on_before_retry()
-                self.release_graph(graph, reclaim_virt_addr=True, full_gc=True)
-                self._graph_pool = None
-                del graph
                 raise
             except Exception as exc:
                 is_oom = _is_oom_error(exc)
@@ -344,23 +342,32 @@ class TorchJointRuntime:
                     traceback.clear_frames(exc.__traceback__)
                     exc.__traceback__ = None
                 del exc
-                if callable(on_before_retry):
-                    on_before_retry()
-                self.release_graph(graph, reclaim_virt_addr=True, full_gc=True)
-                del graph
-                # Clear the cached graph pool after ANY failed capture (not only OOM):
-                # a non-OOM capture_end failure (e.g. CANN error 107025) can leave the
-                # mempool wedged in recording state so subsequent aclgraph captures fail
-                # with `beginAllocateToPool: already recording to mempool_id`.
-                self._graph_pool = None
-                if attempt + 1 < attempts and is_oom:
-                    gc.collect()
-                    _empty_device_cache(self.torch, reclaim_virt_addr=True)
-                    continue
-                return None, {"status": "capture_failed", "case_id": case_id,
-                              "mode": "aclgraph", "reason": last_reason}
-            self._graph_captures += 1
-            return (graph, outputs), {"status": "captured", "case_id": case_id, "mode": "aclgraph"}
+                should_retry = attempt + 1 < attempts and is_oom
+            finally:
+                if not captured_ok:
+                    # Clear the cached graph pool FIRST (even before cleanup that may
+                    # itself raise, e.g. TimeoutError, or on KeyboardInterrupt/SystemExit)
+                    # so a wedged mempool is never reused by subsequent aclgraph captures.
+                    self._graph_pool = None
+                    exc_tb = sys.exc_info()[2]
+                    if exc_tb is not None and exc_tb.tb_next is not None:
+                        traceback.clear_frames(exc_tb.tb_next)
+                    exc_tb = None
+                    try:
+                        if callable(on_before_retry):
+                            on_before_retry()
+                    finally:
+                        self.release_graph(graph, reclaim_virt_addr=True, full_gc=True)
+                        del graph
+            if captured_ok:
+                self._graph_captures += 1
+                return (graph, outputs), {"status": "captured", "case_id": case_id, "mode": "aclgraph"}
+            if should_retry:
+                gc.collect()
+                _empty_device_cache(self.torch, reclaim_virt_addr=True)
+                continue
+            return None, {"status": "capture_failed", "case_id": case_id,
+                          "mode": "aclgraph", "reason": last_reason}
         return None, {"status": "capture_failed", "case_id": case_id,
                       "mode": "aclgraph", "reason": last_reason}
 
@@ -771,9 +778,22 @@ def _case_group(case: Mapping[str, Any], runtime: Any, executor: Any) -> Any:
 
 
 def _make_probe_reducer(runtime: Any, executor: Any, *, group: Any = None) -> Callable[[float], float] | None:
-    dist = getattr(runtime, "dist", None)
+    ctx = getattr(executor, "context", None) or {}
+    dist = getattr(runtime, "dist", None) if runtime is not None else None
+    if dist is None and isinstance(ctx, Mapping):
+        dist = ctx.get("dist")
+    initialized = bool(
+        (getattr(runtime, "initialized", False) if runtime is not None else False)
+        or (isinstance(ctx, Mapping) and ctx.get("dist_initialized"))
+    )
     red = getattr(getattr(dist, "ReduceOp", None), "MAX", None)
-    if not (getattr(runtime, "initialized", False) and dist is not None and red is not None and callable(getattr(executor.torch, "tensor", None))):
+    if not (
+        initialized
+        and dist is not None
+        and red is not None
+        and callable(getattr(dist, "all_reduce", None))
+        and callable(getattr(executor.torch, "tensor", None))
+    ):
         return None
     def _reduce(val: float) -> float:
         buf = executor.torch.tensor([float(val)], dtype=getattr(executor.torch, FLOAT32_NAME, None), device=device_of(getattr(executor, "context", {})))
@@ -1072,7 +1092,10 @@ def execute_joint_case(
     if blocker is not None:
         run_kwargs.update({"blocker": blocker, "blocker_receipt": blocker_receipt})
     case_group = _case_group(case, runtime, executor) if has_collective else None
-    reducer = _make_probe_reducer(runtime, executor, group=case_group)
+    subset_without_group = bool(
+        case_ranks and world_size > 1 and len(case_ranks) < world_size and case_group is None
+    )
+    reducer = None if subset_without_group else _make_probe_reducer(runtime, executor, group=case_group)
     if reducer is not None:
         run_kwargs["probe_reduce"] = reducer
     for node in pre:

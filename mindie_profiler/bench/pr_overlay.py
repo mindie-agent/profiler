@@ -22,7 +22,7 @@
 
 from __future__ import annotations
 
-import argparse, fnmatch, json, os, re, shutil, signal, stat
+import argparse, atexit, fnmatch, json, os, re, shutil, signal, stat
 import subprocess, sys, tempfile, threading
 from typing import Any, Iterable, Mapping, Sequence
 from ..lease_receipt import (
@@ -102,6 +102,23 @@ def _restore_signal_handlers(previous: Sequence[tuple[int, Any]]) -> None:
             raise
         except (OSError, ValueError):
             continue
+
+
+def _make_atexit_cleanup(cleanup_state: dict[str, Any]) -> Any:
+    """Build an idempotent atexit worktree cleanup callback for an active overlay."""
+
+    def _atexit_cleanup() -> None:
+        if cleanup_state["done"] or cleanup_state["plan"] is None:
+            return
+        cleanup_state["done"] = True
+        try:
+            remove_overlay(cleanup_state["plan"])
+        except TimeoutError:
+            raise
+        except (ValueError, RuntimeError, OSError):
+            pass
+
+    return _atexit_cleanup
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _STATUS_RE = re.compile(r"^[ACDMRTUXB][0-9]{0,3}$")
 _INERT_SUFFIXES = frozenset({
@@ -701,10 +718,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     failed_or_interrupted = False
     interrupted_signal: int | None = None
     trap_state: dict[str, Any] = {"cleaning": False, "signal": None}
+    cleanup_state: dict[str, Any] = {"plan": None, "done": False}
+    atexit_cleanup = _make_atexit_cleanup(cleanup_state)
+    atexit.register(atexit_cleanup)
     previous_handlers = _install_cleanup_signal_traps(trap_state)
     try:
         with scoped_lease_env(lease_overlay):
             plan = plan_overlay(args.repo, args.base, args.candidate, overlay_id=args.overlay_id, overlay_root=args.overlay_root)
+            cleanup_state["plan"] = plan
             staging = None
             if args.installed_package_dir:
                 phase = "stage"
@@ -713,6 +734,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.trial_cmd:
                 phase = "trials"
                 trials = run_paired_trials( plan, subprocess_trial_runner(args.trial_cmd), trials=args.trials)
+                if trials is not None and trials.get("status") != "completed":
+                    failed_or_interrupted = True
             payload: dict[str, Any] = {
                 "schema": "mindie-bench-pr-ab/1",
                 "plan": plan,
@@ -770,7 +793,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 except (ValueError, RuntimeError, OSError):
                     if not in_flight:
                         raise
+            cleanup_state["done"] = True
         finally:
+            atexit.unregister(atexit_cleanup)
             _restore_signal_handlers(previous_handlers)
     if trials is not None and trials.get("status") != "completed":
         return 1

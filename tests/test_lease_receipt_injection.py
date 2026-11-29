@@ -878,3 +878,268 @@ def test_observation_row_v2_includes_kv_len_contract_per_sequence() -> None:
     assert row["canonical_key_digest"] == "deadbeef01234567"
     assert row["clock_operator"] == "busy_union"
     assert row["duration_ms"] == pytest.approx(0.42)
+
+
+# ---------------------------------------------------------------------------
+# 4. RC-3: Sealed campaign_sha256 with lease metadata & rank-0-only --out emit
+# ---------------------------------------------------------------------------
+
+
+def test_rc3_campaign_manifest_and_out_seal_valid_with_lease_and_rank0_only_emit(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RC-3: Lease metadata must be included BEFORE campaign_sha256 sealing; only rank 0 emits --out."""
+    import types
+    from mindie_profiler.bench import timing
+    from mindie_profiler.bench.campaign_store import verify_seal
+
+    receipt = _make_gang_receipt(allowed_phy_ids=[2, 3], ascend_rt_visible_devices="2,3")
+    l0_plan = build_l0_plan(sku="DAV_2201", domains=[1], dtypes=["bf16"])
+    sliced = l0_plan["cases"][:1]
+    small_plan = seal_payload(
+        {**l0_plan, "cases": sliced, "reverse_index": {c["case_id"]: [] for c in sliced}},
+        "plan_sha256",
+    )
+    plan_path = tmp_path / "rc3_plan.json"
+    plan_path.write_text(json.dumps(small_plan), encoding="utf-8")
+
+    class _FakeNpu:
+        def set_device(self, ordinal: int) -> None:
+            self.ordinal = ordinal
+
+        def mem_get_info(self) -> tuple[int, int]:
+            return (16 * abi.GIB, 64 * abi.GIB)
+
+        def get_device_properties(self, ordinal: int) -> Any:
+            return types.SimpleNamespace(name="Ascend910B4", total_memory=64 * abi.GIB, clock_rate_mhz=1650.0)
+
+        def synchronize(self) -> None:
+            return None
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.__path__ = []  # type: ignore[attr-defined]
+    fake_torch.npu = _FakeNpu()  # type: ignore[attr-defined]
+    fake_dist = types.ModuleType("torch.distributed")
+    fake_dist.is_initialized = lambda: False  # type: ignore[attr-defined]
+    fake_torch.distributed = fake_dist  # type: ignore[attr-defined]
+    fake_torch_npu = types.ModuleType("torch_npu")
+    fake_torch_npu.npu = fake_torch.npu  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "torch.distributed", fake_dist)
+    monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
+    monkeypatch.setattr(abi, "_platform_resolver", lambda: (lambda _ord: 2))
+    monkeypatch.setenv(abi.LOCAL_RANK_ENV, "0")
+    monkeypatch.delenv(abi.VISIBLE_DEVICES_ENV, raising=False)
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("WORLD_SIZE", "1")
+
+    def fake_admit_context(**kw: Any) -> dict[str, Any]:
+        return {
+            "torch": kw["torch"],
+            "torch_npu": kw["torch_npu"],
+            "device": {"ordinal": 0, "physical_id": 2, "allowed_phy_ids": list(kw["allowed_phy_ids"])},
+            "protocol": timing.MeasurementProtocol(timing.TorchTimingRuntime(None, allow_cpu_smoke=True), warmups=0, trials=1, repeats=1),
+            "allow_cpu_smoke": True,
+        }
+
+    monkeypatch.setattr(timing, "admit_context", fake_admit_context)
+    monkeypatch.setattr(timing, "close_context", lambda _ctx: None)
+
+    camp_dir = tmp_path / "rc3_camp"
+    out_path = tmp_path / "rc3_out.json"
+    rc = campaign_runner.main(
+        [
+            "--plan", str(plan_path),
+            "--campaign-dir", str(camp_dir),
+            "--allow-cpu-smoke",
+            "--lease-json", json.dumps(receipt),
+            "--out", str(out_path),
+        ]
+    )
+    assert rc == 0
+    capsys.readouterr()
+
+    out_manifest = json.loads(out_path.read_text(encoding="utf-8"))
+    disk_manifests = list(camp_dir.rglob("campaign_manifest.json"))
+    assert len(disk_manifests) == 1
+    disk_manifest = json.loads(disk_manifests[0].read_text(encoding="utf-8"))
+
+    assert out_manifest["lease"]["lease_id"] == "lease-gang-002"
+    assert disk_manifest["lease"]["lease_id"] == "lease-gang-002"
+    assert verify_seal(out_manifest, "campaign_sha256") is True
+    assert verify_seal(disk_manifest, "campaign_sha256") is True
+    assert out_manifest["campaign_sha256"] == disk_manifest["campaign_sha256"]
+    assert abi.portable_violations(out_manifest) == []
+
+    # Rank != 0 under WORLD_SIZE > 1 must NOT write --out.
+    rank1_out = tmp_path / "rank1_should_not_exist.json"
+    monkeypatch.setenv("RANK", "1")
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.setattr(
+        campaign_runner,
+        "_run_normalized_campaign",
+        lambda *_a, **_kw: dict(out_manifest),
+    )
+
+    class _NoopRuntime:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            self.dist = None
+            self.groups: dict[str, Any] = {}
+            self.initialized = False
+
+        def init_process_group(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(campaign_runner, "TorchJointRuntime", _NoopRuntime)
+    rc_rank1 = campaign_runner.main(
+        [
+            "--plan", str(plan_path),
+            "--campaign-dir", str(camp_dir),
+            "--allow-cpu-smoke",
+            "--world-size", "2",
+            "--lease-json", json.dumps(receipt),
+            "--out", str(rank1_out),
+        ]
+    )
+    assert rc_rank1 == 0
+    assert not rank1_out.exists()
+    assert capsys.readouterr().out == ""
+
+
+# ---------------------------------------------------------------------------
+# 5. RC-9: Standalone --devices normalization across T3 CLIs + fail-closed exit 2
+# ---------------------------------------------------------------------------
+
+
+def test_rc9_standalone_devices_override_across_t3_clis_and_fail_closed(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RC-9: Standalone --devices must normalize onto allowed_phy_ids across all T3 CLIs and fail closed on conflicts."""
+    import types
+    from mindie_profiler.bench import timing
+
+    # 1. fabric-probe: --devices produces identical allowed_phy_ids to --allowed-phy-ids.
+    for flag, expected in (("--devices", [4, 5]), ("--allowed-phy-ids", [4, 5])):
+        rc = profiler_main(["fabric-probe", "--world-size", "2", "--ranks-per-node", "2", flag, "4,5"])
+        assert rc == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["allowed_phy_ids"] == expected
+    # Matching --devices and --allowed-phy-ids succeeds; conflicting fails closed with exit 2.
+    assert profiler_main(["fabric-probe", "--world-size", "2", "--ranks-per-node", "2", "--devices", "4,5", "--allowed-phy-ids", "4..5"]) == 0
+    capsys.readouterr()
+    assert profiler_main(["fabric-probe", "--world-size", "2", "--ranks-per-node", "2", "--devices", "4,5", "--allowed-phy-ids", "0,1"]) == 2
+    assert "conflict" in capsys.readouterr().err
+    assert profiler_main(["fabric-probe", "--world-size", "2", "--ranks-per-node", "2", "--devices", "bad"]) == 2
+    capsys.readouterr()
+
+    # 2. repro-op: standalone --devices injects ASCEND_RT_VISIBLE_DEVICES / MINDIE_ALLOWED_PHY_IDS.
+    binding_path = _make_repro_binding_file(tmp_path)
+    captured_env: dict[str, str] = {}
+    orig_exec = repro_op._execute_repro_script
+
+    def spy_exec(script_path: Path, *, env: Any, dry_run: bool = False, timeout_s: Any = None) -> dict[str, Any]:
+        captured_env.update(dict(env))
+        return orig_exec(script_path, env=env, dry_run=dry_run, timeout_s=timeout_s)
+
+    monkeypatch.setattr(repro_op, "_execute_repro_script", spy_exec)
+    assert repro_op.main(["--row", str(binding_path), "--run", "--dry-run", "--devices", "4,5"]) == 0
+    capsys.readouterr()
+    assert captured_env["ASCEND_RT_VISIBLE_DEVICES"] == "4,5"
+    assert captured_env["MINDIE_ALLOWED_PHY_IDS"] == "4,5"
+    assert repro_op.main(["--row", str(binding_path), "--dry-run", "--devices", "4,5", "--allowed-phy-ids", "0,1"]) == 2
+    assert "conflict" in capsys.readouterr().err
+
+    # 3. bench abi: standalone --devices populates allowed_phy_ids on device receipt.
+    class _FakeNpu:
+        def set_device(self, ordinal: int) -> None:
+            self.ordinal = ordinal
+
+        def mem_get_info(self) -> tuple[int, int]:
+            return (16 * abi.GIB, 64 * abi.GIB)
+
+        def get_device_properties(self, ordinal: int) -> Any:
+            return types.SimpleNamespace(name="Ascend910B4", total_memory=64 * abi.GIB)
+
+    class _FakeTorch:
+        npu = _FakeNpu()
+
+    monkeypatch.setattr(abi, "_load_torch", lambda: (_FakeTorch(), _FakeTorch.npu))
+    monkeypatch.setattr(abi, "_platform_resolver", lambda: (lambda _ord: 4))
+    monkeypatch.setenv(abi.LOCAL_RANK_ENV, "0")
+    monkeypatch.delenv(abi.VISIBLE_DEVICES_ENV, raising=False)
+    monkeypatch.delenv(abi.ALLOWED_PHY_IDS_ENV, raising=False)
+    abi_out = tmp_path / "rc9_abi.json"
+    assert bench_main(["abi", "--devices", "4,5", "--out", str(abi_out)]) == 0
+    capsys.readouterr()
+    abi_payload = json.loads(abi_out.read_text(encoding="utf-8"))
+    assert abi_payload["status"] == "ok"
+    assert abi_payload["device"]["allowed_phy_ids"] == [4, 5]
+    assert bench_main(["abi", "--devices", "4,5", "--allowed-phy-ids", "0,1"]) == 2
+    assert "conflict" in capsys.readouterr().err
+
+    # 4. bench run-plan: standalone --devices passes allowed_phy_ids=(4, 5) into admit_context.
+    l0_plan = build_l0_plan(sku="DAV_2201", domains=[1], dtypes=["bf16"])
+    sliced = l0_plan["cases"][:1]
+    small_plan = seal_payload(
+        {**l0_plan, "cases": sliced, "reverse_index": {c["case_id"]: [] for c in sliced}},
+        "plan_sha256",
+    )
+    plan_path = tmp_path / "rc9_plan.json"
+    plan_path.write_text(json.dumps(small_plan), encoding="utf-8")
+
+    fake_torch_mod = types.ModuleType("torch")
+    fake_torch_mod.__path__ = []  # type: ignore[attr-defined]
+    fake_torch_mod.npu = _FakeNpu()  # type: ignore[attr-defined]
+    fake_dist_mod = types.ModuleType("torch.distributed")
+    fake_dist_mod.is_initialized = lambda: False  # type: ignore[attr-defined]
+    fake_torch_mod.distributed = fake_dist_mod  # type: ignore[attr-defined]
+    fake_torch_npu_mod = types.ModuleType("torch_npu")
+    fake_torch_npu_mod.npu = fake_torch_mod.npu  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch", fake_torch_mod)
+    monkeypatch.setitem(sys.modules, "torch.distributed", fake_dist_mod)
+    monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu_mod)
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("WORLD_SIZE", "1")
+
+    admitted_phy: list[Any] = []
+
+    def spy_admit_context(**kw: Any) -> dict[str, Any]:
+        admitted_phy.append(kw["allowed_phy_ids"])
+        return {
+            "torch": kw["torch"],
+            "torch_npu": kw["torch_npu"],
+            "device": {"ordinal": 0, "physical_id": 4, "allowed_phy_ids": list(kw["allowed_phy_ids"])},
+            "protocol": timing.MeasurementProtocol(timing.TorchTimingRuntime(None, allow_cpu_smoke=True), warmups=0, trials=1, repeats=1),
+            "allow_cpu_smoke": True,
+        }
+
+    monkeypatch.setattr(timing, "admit_context", spy_admit_context)
+    monkeypatch.setattr(timing, "close_context", lambda _ctx: None)
+    rc_rp = campaign_runner.main(
+        [
+            "--plan", str(plan_path),
+            "--campaign-dir", str(tmp_path / "rc9_camp"),
+            "--allow-cpu-smoke",
+            "--devices", "4,5",
+        ]
+    )
+    assert rc_rp == 0
+    capsys.readouterr()
+    assert admitted_phy == [(4, 5)]
+    assert campaign_runner.main(
+        [
+            "--plan", str(plan_path),
+            "--campaign-dir", str(tmp_path / "rc9_camp"),
+            "--dry-run",
+            "--devices", "4,5",
+            "--allowed-phy-ids", "0,1",
+        ]
+    ) == 2
+    assert "conflict" in capsys.readouterr().err

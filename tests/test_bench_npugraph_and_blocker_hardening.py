@@ -989,7 +989,7 @@ def test_multirank_spmd_lockstep_for_eager_collectives_and_s1_subgraphs() -> Non
             nbytes=65_536,
             blocker=blocker,
             blocker_receipt=receipt,
-            probe_reduce=lambda _v: 500.0,
+            probe_reduce=lambda v: 0.0 if v == 0.0 else 500.0,
             captured=False,
             world_size=2,
             deadline_monotonic=(0.0 if slow else None),
@@ -1013,7 +1013,7 @@ def test_multirank_spmd_lockstep_for_eager_collectives_and_s1_subgraphs() -> Non
             nbytes=65_536,
             blocker=blocker,
             blocker_receipt=receipt,
-            probe_reduce=lambda _v: 30.0,
+            probe_reduce=lambda v: 0.0 if v == 0.0 else 30.0,
             multi_op=True,
             captured=False,
             world_size=2,
@@ -1037,9 +1037,295 @@ def test_multirank_spmd_lockstep_for_eager_collectives_and_s1_subgraphs() -> Non
             nbytes=timing.SMALL_COLLECTIVE_BYTES,
             blocker=blocker,
             blocker_receipt=receipt,
-            probe_reduce=lambda _v: 20.0,
+            probe_reduce=lambda v: 0.0 if v == 0.0 else 20.0,
             captured=False,
             world_size=2,
         )
     assert counts_c[0] == counts_c[1] == (1 + 1 + 2 * 2 * 3)
+
+
+def test_rc1_spmd_lockstep_without_probe_reduce_and_blocker_consensus() -> None:
+    """RC-1: Unreduced multi-rank lockstep forces deterministic modes; probe_reduce consensus-reduces blocker_ready."""
+    import threading
+    import time
+
+    # (a) Exact RC-1 counterexample: asymmetric delay with world_size=2 and probe_reduce=None.
+    results: list[tuple[int, list[str], bool]] = []
+    for delay in (0.0, 0.005):
+        calls: list[int] = []
+
+        def enqueue(d: float = delay, c: list[int] = calls) -> None:
+            c.append(1)
+            if d:
+                time.sleep(d)
+
+        proto = timing.MeasurementProtocol(
+            timing.TorchTimingRuntime(None, allow_cpu_smoke=True),
+            warmups=0,
+            trials=1,
+            repeats=2,
+        )
+        res = proto.run(enqueue, case_id="rank", kind="collective", nbytes=16 << 20, world_size=2)
+        results.append((len(calls), list(res["modes"]), bool(res["spmd_lockstep"])))
+    assert results[0] == results[1] == (2, ["eager"], True)
+
+    # (b) Asymmetric blocker_ready + multi_op=True with world_size=2 and probe_reduce=None still locks to ("eager",).
+    sb = timing.StreamBlocker().calibrate(0.2)
+    blocker = timing.AdaptiveBlockerArm(sb, lambda: None, max_hold_ms=16.0)
+    receipt = sb.receipt()
+    unreduced_counts = [0, 0]
+    unreduced_modes: list[list[str]] = []
+    for rk, has_blocker in ((0, True), (1, False)):
+        proto = timing.MeasurementProtocol(
+            timing.TorchTimingRuntime(None, allow_cpu_smoke=True),
+            warmups=1,
+            trials=1,
+            repeats=2,
+        )
+        res = proto.run(
+            lambda r=rk: unreduced_counts.__setitem__(r, unreduced_counts[r] + 1),
+            case_id=f"unreduced-multi-{rk}",
+            kind="collective",
+            nbytes=16 << 20,
+            blocker=blocker if has_blocker else None,
+            blocker_receipt=receipt if has_blocker else None,
+            multi_op=True,
+            captured=True,
+            world_size=2,
+        )
+        unreduced_modes.append(list(res["modes"]))
+    assert unreduced_counts[0] == unreduced_counts[1] == 3
+    assert unreduced_modes[0] == unreduced_modes[1] == ["eager"]
+
+    # (c) Real 2-thread Barrier MAX probe_reduce consensus-reduces asymmetric blocker_ready across ranks.
+    barrier = threading.Barrier(2)
+    slot_vals = [0.0, 0.0]
+
+    def make_barrier_max_reduce(rk: int) -> Any:
+        def _reduce(val: float) -> float:
+            slot_vals[rk] = float(val)
+            barrier.wait(timeout=5.0)
+            out = max(slot_vals[0], slot_vals[1])
+            barrier.wait(timeout=5.0)
+            return out
+
+        return _reduce
+
+    class _StubDevRuntime:
+        available = True
+        source = "torch.npu.Event(enable_timing=True)"
+
+        def require_device_timing(self) -> None:
+            return None
+
+        def synchronize(self) -> None:
+            return None
+
+        def new_event(self) -> Any:
+            return object()
+
+        def new_stream(self) -> Any:
+            return None
+
+    class _FixedTimer:
+        def __init__(self, dur_us: float) -> None:
+            self.dur_us = dur_us
+
+        def measure(self, fn: Any, **_kw: Any) -> dict[str, Any]:
+            fn()
+            return {
+                "duration_us": self.dur_us,
+                "enqueue_us": 5.0,
+                "stream_saturated_qualified": True,
+            }
+
+    consensus_counts = [0, 0]
+    consensus_payloads: dict[int, dict[str, Any]] = {}
+    errors: list[BaseException] = []
+
+    def _worker(rk: int, has_blocker: bool, dur_us: float) -> None:
+        try:
+            proto = timing.MeasurementProtocol(_StubDevRuntime(), warmups=1, trials=1, repeats=2)
+            proto.timer = _FixedTimer(dur_us)  # type: ignore[assignment]
+            consensus_payloads[rk] = proto.run(
+                lambda: consensus_counts.__setitem__(rk, consensus_counts[rk] + 1),
+                case_id=f"consensus-{rk}",
+                kind="collective",
+                nbytes=16 << 20,
+                blocker=blocker if has_blocker else None,
+                blocker_receipt=receipt if has_blocker else None,
+                probe_reduce=make_barrier_max_reduce(rk),
+                multi_op=True,
+                captured=False,
+                world_size=2,
+            )
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    t0 = threading.Thread(target=_worker, args=(0, True, 20.0))
+    t1 = threading.Thread(target=_worker, args=(1, False, 500.0))
+    t0.start()
+    t1.start()
+    t0.join(timeout=5.0)
+    t1.join(timeout=5.0)
+    assert not errors, errors
+    assert consensus_counts[0] == consensus_counts[1] == (1 + 1 + 1 * 1 * 2)
+    assert list(consensus_payloads[0]["modes"]) == list(consensus_payloads[1]["modes"]) == ["eager"]
+    assert consensus_payloads[0]["stream_saturated_available"] is False
+    assert consensus_payloads[1]["stream_saturated_available"] is False
+
+    # (d) campaign_runner single-node collective fallback wires _make_probe_reducer when runtime is None.
+    reduced_vals: list[float] = []
+
+    class _Buf:
+        def __init__(self, v: float) -> None:
+            self._v = float(v)
+
+        def item(self) -> float:
+            return self._v
+
+    class _FakeReduceOp:
+        MAX = "MAX"
+
+    class _FakeDist:
+        ReduceOp = _FakeReduceOp
+
+        def all_reduce(self, buf: _Buf, op: Any = None, group: Any = None) -> None:
+            assert op == "MAX"
+            reduced_vals.append(buf._v)
+
+    fake_torch = types.SimpleNamespace(
+        float32="fp32",
+        tensor=lambda vals, dtype=None, device=None: _Buf(vals[0]),
+    )
+    ctx_coll = {"dist": _FakeDist(), "dist_initialized": True, "device": {"ordinal": 0}}
+    exec_coll = types.SimpleNamespace(
+        torch=fake_torch,
+        context=ctx_coll,
+        build=lambda _node: (lambda: None),
+    )
+    seen_kw: dict[str, Any] = {}
+
+    class _CaptureProto:
+        def run(self, enqueue: Any, **kwargs: Any) -> dict[str, Any]:
+            seen_kw.update(kwargs)
+            reducer = kwargs.get("probe_reduce")
+            assert callable(reducer)
+            assert reducer(0.0) == 0.0
+            assert reducer(123.0) == 123.0
+            enqueue()
+            return {
+                "schema": timing.TIMING_SCHEMA,
+                "case_id": kwargs["case_id"],
+                "minimum_ms": 0.123,
+                "median_ms": 0.123,
+                "startup_ms": 0.0,
+                "timer_source": "torch.npu.Event(enable_timing=True)",
+                "qualified": True,
+                "modes": {"eager": {"qualified": True, "p50_us": 123.0, "trials": [{"trial": 0, "repeats_us": [123.0]}]}},
+            }
+
+    from mindie_profiler.bench.campaign_store import canonical_key_digest, normalize_canonical_key
+
+    coll_ckey = normalize_canonical_key({
+        "sig_version": 2,
+        "sku": "Ascend910_9392",
+        "soc_arch": "A3",
+        "kind": "collective",
+        "bench_builder": "all_reduce",
+        "upstream_abi": "hcclAllReduce",
+        "abi_backend": "hccl",
+        "capture_mode": "eager",
+        "residency": "cold_hbm",
+        "canonical_shapes": {"bytes": 4096},
+        "dtypes": {"input": "bf16", "output": "bf16"},
+        "layouts": {"input": "ND", "output": "ND"},
+    })
+    coll_case = {
+        "case_id": "coll-single-node",
+        "canonical_key": coll_ckey,
+        "canonical_key_digest": canonical_key_digest(coll_ckey),
+        "acquisition_uid": "acq-coll",
+        "capture_mode": "eager",
+        "residency": "cold_hbm",
+        "split": "train",
+        "work_bytes": 4096,
+        "nodes": [{
+            "node_id": "n0",
+            "kind": "collective",
+            "op": "all_reduce",
+            "builder": "all_reduce",
+            "dtype": "bf16",
+            "shape": {"bytes": 4096},
+        }],
+    }
+    entry, _rows, dest = campaign_runner._execute_measured_case(
+        coll_case,
+        executor=exec_coll,
+        protocol=_CaptureProto(),
+        runtime=None,
+        stage="s0_local",
+        soc_arch="A3",
+        rank=0,
+        world_size=2,
+        campaign_id="camp-1",
+        run_id="run-1",
+        env_id="env-1",
+        observed_clock_mhz=1650.0,
+        clock_source="npu_smi",
+        nominal_clock_mhz=1650.0,
+        baseline_clock_mhz=1650.0,
+        l2_bytes=None,
+        deadline_monotonic=None,
+        traced_intervals_provider=None,
+        home=None,
+    )
+    assert dest == "cases" and entry["status"] == "ok"
+    assert callable(seen_kw.get("probe_reduce"))
+    assert reduced_vals == [0.0, 123.0]
+
+
+def test_rc7_npugraph_capture_clears_pool_on_sigint_and_cleanup_timeout() -> None:
+    """RC-7: KeyboardInterrupt (SIGINT) and cleanup TimeoutError must reset graph and clear _graph_pool."""
+    import signal
+
+    # (a) SIGINT -> KeyboardInterrupt during capture clears _graph_pool, invokes on_before_retry, resets graph.
+    torch_i = _PoolTrackingTorch()
+    rt_i = subgraph_runtime.TorchJointRuntime(torch_i)
+    cleaned: list[bool] = []
+
+    def interrupted_call() -> Any:
+        torch_i.npu.track_output((4, 8))
+        signal.raise_signal(signal.SIGINT)
+
+    with pytest.raises(KeyboardInterrupt):
+        rt_i.capture(interrupted_call, "interrupted", on_before_retry=lambda: cleaned.append(True))
+
+    assert rt_i._graph_pool is None
+    assert torch_i.npu.graphs_reset == 1
+    assert cleaned == [True]
+    cap_next, rcpt_next = rt_i.capture(lambda: torch_i.npu.track_output((4, 8)), "following")
+    assert cap_next is not None and rcpt_next["status"] == "captured"
+    assert torch_i.npu.pools_passed == [(0, 1), (0, 2)]
+    rt_i.release_graph(cap_next[0], reclaim_virt_addr=True, full_gc=True)
+
+    # (b) TimeoutError raised inside release_graph during failed capture still clears _graph_pool first.
+    torch_t = _PoolTrackingTorch()
+    rt_t = subgraph_runtime.TorchJointRuntime(torch_t)
+    orig_release = rt_t.release_graph
+
+    def timeout_release(*args: Any, **kwargs: Any) -> None:
+        orig_release(*args, **kwargs)
+        raise TimeoutError("sync_cleanup_timeout")
+
+    rt_t.release_graph = timeout_release  # type: ignore[method-assign]
+    with pytest.raises(TimeoutError, match="sync_cleanup_timeout"):
+        rt_t.capture(lambda: (_ for _ in ()).throw(RuntimeError("capture_end_107025")), "c-clean-to")
+    assert rt_t._graph_pool is None
+    assert torch_t.npu.graphs_reset == 1
+    rt_t.release_graph = orig_release  # type: ignore[method-assign]
+    cap_after, rcpt_after = rt_t.capture(lambda: torch_t.npu.track_output((4, 8)), "after-clean-to")
+    assert cap_after is not None and rcpt_after["status"] == "captured"
+    assert torch_t.npu.pools_passed == [(0, 1), (0, 2)]
+    rt_t.release_graph(cap_after[0], reclaim_virt_addr=True, full_gc=True)
 

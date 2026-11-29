@@ -36,6 +36,7 @@ from ..lease_receipt import (
     LEASE_USAGE_EXIT_CODE,
     LeaseReceiptError,
     add_lease_arguments,
+    effective_allowed_phy_ids,
     lease_receipt_metadata,
     resolve_lease_overlay,
     scoped_lease_env,
@@ -726,12 +727,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         _emit(portable_receipt(export_builder_catalog(), home=os.environ.get("HOME")), args.output)
         return 0
+    eff_phy = effective_allowed_phy_ids(args, lease_overlay)
     allowed = (
         tuple(lease_overlay["allowed_phy_ids"])
         if lease_overlay is not None
         else parse_allowed_phy_ids(
-            args.allowed_phy_ids
-            if args.allowed_phy_ids is not None
+            eff_phy
+            if eff_phy is not None
             else os.environ.get(ALLOWED_PHY_IDS_ENV)
         )
     )

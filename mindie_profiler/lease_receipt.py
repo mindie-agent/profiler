@@ -607,13 +607,18 @@ def resolve_lease_overlay(
             nnodes=eff_nnodes,
             node_rank=eff_node_rank,
         )
-        if eff_phy_ids is not None and eff_devices is not None:
-            ids_a = parse_phy_id_list(eff_phy_ids, field_name="--allowed-phy-ids", allow_ranges=True)
+        if eff_devices is not None:
             ids_b = parse_phy_id_list(eff_devices, field_name="--devices", allow_ranges=True)
-            if ids_a != ids_b:
-                raise LeaseReceiptError(
-                    f"lease_receipt_conflict: --allowed-phy-ids={list(ids_a)} conflicts with --devices={list(ids_b)}"
+            if eff_phy_ids is not None:
+                ids_a = parse_phy_id_list(
+                    eff_phy_ids, field_name="--allowed-phy-ids", allow_ranges=True
                 )
+                if ids_a != ids_b:
+                    raise LeaseReceiptError(
+                        f"lease_receipt_conflict: --allowed-phy-ids={list(ids_a)} conflicts with --devices={list(ids_b)}"
+                    )
+            elif isinstance(args, argparse.Namespace):
+                args.allowed_phy_ids = ",".join(str(x) for x in ids_b)
         return None
 
     overlay = (
@@ -675,6 +680,24 @@ def scoped_lease_env(overlay: Mapping[str, Any] | None) -> Iterator[dict[str, st
                 os.environ[key] = prior
 
 
+def effective_allowed_phy_ids(
+    args: argparse.Namespace | Mapping[str, Any],
+    overlay: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Return normalized comma-separated physical die ids from overlay, --allowed-phy-ids, or --devices."""
+    if overlay is not None:
+        return str(overlay["ascend_rt_visible_devices"])
+    phy = _arg_value(args, "allowed_phy_ids", None)
+    if phy is not None:
+        return str(phy)
+    devices = _arg_value(args, "devices", None)
+    if devices is not None:
+        return ",".join(
+            str(x) for x in parse_phy_id_list(devices, field_name="--devices", allow_ranges=True)
+        )
+    return None
+
+
 def lease_receipt_metadata(overlay: Mapping[str, Any] | None) -> dict[str, Any] | None:
     """Return compact portable lease provenance (free of host IPs or local paths)."""
     if not overlay:
@@ -699,6 +722,7 @@ __all__ = [
     "LeaseReceiptError",
     "add_lease_arguments",
     "apply_lease_env",
+    "effective_allowed_phy_ids",
     "lease_receipt_metadata",
     "load_lease_file",
     "load_lease_json",

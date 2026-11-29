@@ -1473,10 +1473,20 @@ class MeasurementProtocol:
             blocker is not None and (blocker_receipt or {}).get("calibrated") is True
             and (blocker_receipt or {}).get("estimated_ms", 0) > 0
         )
+        if callable(probe_reduce):
+            # Unconditionally participate across all ranks (no short-circuit) so a
+            # MAX all-reduce returns > 0.0 whenever any rank lacks a calibrated blocker.
+            blocker_unready = float(probe_reduce(0.0 if blocker_ready else 1.0))
+            blocker_ready = bool(blocker_ready and blocker_unready <= 0.0)
         desired_hold_ms = float((blocker_receipt or {}).get("estimated_ms") or BLOCKER_TARGET_MS)
         probe_retries = 0
+        lockstep_unreduced = bool(spmd_lockstep and not callable(probe_reduce))
         if timing_modes:
             modes = tuple(str(m) for m in timing_modes)
+        elif lockstep_unreduced:
+            # Multi-rank lockstep without a cross-rank probe reducer must never select
+            # modes from rank-local probe timings or rank-local blocker readiness.
+            modes = ("eager",)
         else:
             probe_blocker = (
                 blocker
@@ -1523,7 +1533,7 @@ class MeasurementProtocol:
                 and float(probe_enq) >= _HOST_DISPATCH_SATURATION_RATIO * max(observed, 1.0)
             ):
                 modes = STREAM_SATURATION_MODES
-        if not timing_modes:
+        if not timing_modes and not lockstep_unreduced:
             if multi_op and not captured:
                 modes = ("stream_saturated",) if blocker_ready else ("eager",)
             elif captured and (kind == "collective" or not blocker_ready):

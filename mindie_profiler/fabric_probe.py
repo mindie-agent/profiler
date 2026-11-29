@@ -42,6 +42,7 @@ from .lease_receipt import (
     LEASE_USAGE_EXIT_CODE,
     LeaseReceiptError,
     add_lease_arguments,
+    effective_allowed_phy_ids,
     lease_receipt_metadata,
     resolve_lease_overlay,
     scoped_lease_env,
@@ -1025,7 +1026,7 @@ def build_fabric_probe_plan_from_args(args: argparse.Namespace) -> dict[str, Any
     topology = load_cli_json(args.topology) if args.topology else None
     from .bench.abi import resolve_allowed_phy_ids
 
-    resolved = resolve_allowed_phy_ids(args.allowed_phy_ids)
+    resolved = resolve_allowed_phy_ids(effective_allowed_phy_ids(args))
     phy_ids = list(resolved) if resolved else None
     return build_fabric_probe_plan(
         world_size=args.world_size,

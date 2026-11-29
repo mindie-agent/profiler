@@ -51,6 +51,7 @@ from ..lease_receipt import (
     LEASE_USAGE_EXIT_CODE,
     LeaseReceiptError,
     add_lease_arguments,
+    effective_allowed_phy_ids,
     lease_receipt_metadata,
     resolve_lease_overlay,
     scoped_lease_env,
@@ -106,6 +107,7 @@ from .subgraph_runtime import (
     _case_participating_ranks,
     _empty_device_cache,
     _included,
+    _make_probe_reducer,
     execute_joint_case,
     execute_local_case,
     is_collective,
@@ -858,12 +860,20 @@ def _execute_measured_case(
                 context["_actual_shape"] = {}
                 context.pop("_cold_coverage", None)
             enqueue = executor.build(node)
-            t_rec = wrapped_protocol.run(
-                enqueue,
-                case_id=str(case["case_id"]),
-                kind="collective",
-                nbytes=int(case.get("work_bytes") or 0),
+            case_ranks = _case_participating_ranks(case)
+            case_group = _case_group(case, runtime, executor)
+            subset_without_group = bool(
+                case_ranks and world_size > 1 and len(case_ranks) < world_size and case_group is None
             )
+            reducer = None if subset_without_group else _make_probe_reducer(runtime, executor, group=case_group)
+            coll_kwargs: dict[str, Any] = {
+                "case_id": str(case["case_id"]),
+                "kind": "collective",
+                "nbytes": int(case.get("work_bytes") or 0),
+            }
+            if reducer is not None:
+                coll_kwargs["probe_reduce"] = reducer
+            t_rec = wrapped_protocol.run(enqueue, **coll_kwargs)
             raw_rec = {
                 "status": "ok",
                 "qualified": bool(t_rec.get("qualified", True)),
@@ -1421,6 +1431,7 @@ def _run_normalized_campaign(
     run_id: str | None = None,
     traced_intervals_provider: Callable[[Mapping[str, Any]], Sequence[Any] | None] | None = None,
     home: str | None = None,
+    lease_metadata: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """[Cohesive-Pipeline] Execute ONLY the unmeasured delta of normalized ``plan``."""
     resolved_home = os.environ.get("HOME") if home is None else home
@@ -1710,7 +1721,7 @@ def _run_normalized_campaign(
             if clock_ops == {CLOCK_OPERATOR_BUSY_UNION}
             else CLOCK_OPERATOR_ELAPSED_SPAN
         )
-        manifest_body = portable_receipt({
+        raw_manifest: dict[str, Any] = {
             "schema": CAMPAIGN_SCHEMA,
             "campaign_id": campaign_id,
             "run_id": resolved_run_id,
@@ -1730,7 +1741,10 @@ def _run_normalized_campaign(
             "cases": cases_out,
             "blocked_cases": blocked_out,
             "worker_diagnostics": diag_out,
-        }, home=resolved_home)
+        }
+        if lease_metadata is not None:
+            raw_manifest["lease"] = dict(lease_metadata)
+        manifest_body = portable_receipt(raw_manifest, home=resolved_home)
         sealed = seal_payload(manifest_body, "campaign_sha256")
         manifest_path = store.bucket_dir(env_id) / "campaign_manifest.json"
         _atomic_write_json(manifest_path, sealed)
@@ -1761,6 +1775,7 @@ def run_campaign(
     run_id: str | None = None,
     traced_intervals_provider: Callable[[Mapping[str, Any]], Sequence[Any] | None] | None = None,
     home: str | None = None,
+    lease_metadata: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute ONLY the unmeasured delta of ``raw_plan`` and publish ``mindie-bench-campaign/1``."""
     return _run_normalized_campaign(
@@ -1786,6 +1801,7 @@ def run_campaign(
         run_id=run_id,
         traced_intervals_provider=traced_intervals_provider,
         home=home,
+        lease_metadata=lease_metadata,
     )
 
 
@@ -1836,9 +1852,10 @@ def _run_plan_parser() -> argparse.ArgumentParser:
 
 def _prepare_campaign_lease(args: argparse.Namespace) -> dict[str, Any] | None:
     lease_overlay = resolve_lease_overlay(args)
+    eff_phy = effective_allowed_phy_ids(args, lease_overlay)
+    if getattr(args, "allowed_phy_ids", None) is None and eff_phy is not None:
+        args.allowed_phy_ids = eff_phy
     if lease_overlay is not None:
-        if getattr(args, "allowed_phy_ids", None) is None:
-            args.allowed_phy_ids = lease_overlay["ascend_rt_visible_devices"]
         if getattr(args, "nnodes", None) is None:
             args.nnodes = lease_overlay["nnodes"]
         if getattr(args, "node_rank", None) is None:
@@ -1970,15 +1987,15 @@ def _execute_cli_plan_in_env(
                 retry_unsupported=bool(args.retry_unsupported),
                 l2_bytes=l2_bytes,
                 nominal_clock_mhz=props.get("clock_mhz"),
+                lease_metadata=lease_receipt_metadata(lease_overlay),
             )
         finally:
             executor.reset()
             runtime.close()
     finally:
         close_context(context)
-    if lease_overlay is not None:
-        manifest = {**manifest, "lease": lease_receipt_metadata(lease_overlay)}
-    _emit(manifest, args.output)
+    if world <= 1 or rank == 0:
+        _emit(manifest, args.output)
     return 0
 
 

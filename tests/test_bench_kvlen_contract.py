@@ -827,9 +827,10 @@ def test_absorbed_mla_batch_total_kvlen_and_gqa_per_seq_preservation() -> None:
     assert kw_46["key_rope"].shape == (46 * 65, 128, 64)
     assert kw_46["block_table"].shape == (46, 65)
     assert kw_46["actual_seq_lengths_kv"] == [8193] * 46
-    assert ctx_46["_actual_shape"]["kv_len"] == 376878
+    assert ctx_46["_actual_shape"]["kv_len"] == 8193
     assert ctx_46["_actual_shape"]["per_seq_kv_len"] == 8193
     assert ctx_46["_actual_shape"]["total_kv_tokens"] == 376878
+    assert ctx_46["_actual_shape"]["kv_len_semantics"] == "batch_total"
     assert shape_evidence_problem(case_46["shape"], ctx_46["_actual_shape"]) is None
     assert timing.estimate_working_set_bytes(case_46) < 1 * gib
     assert timing.case_over_budget(case_46, {"cap_bytes": 8 * gib}) is False
@@ -855,9 +856,22 @@ def test_absorbed_mla_batch_total_kvlen_and_gqa_per_seq_preservation() -> None:
     _n, args_208, kw_208 = [c for c in calls if c[0] == "npu_fused_infer_attention_score"][-1]
     assert args_208[1].shape == (208 * 2, 128, 512)
     assert kw_208["actual_seq_lengths_kv"] == [133] * 208
-    assert ctx_208["_actual_shape"]["kv_len"] == 27664
+    assert ctx_208["_actual_shape"]["kv_len"] == 133
+    assert ctx_208["_actual_shape"]["per_seq_kv_len"] == 133
     assert ctx_208["_actual_shape"]["total_kv_tokens"] == 27664
+    assert ctx_208["_actual_shape"]["kv_len_semantics"] == "batch_total"
     assert shape_evidence_problem(case_208["shape"], ctx_208["_actual_shape"]) is None
+    # RC-8: shape_evidence_problem honors per_sequence kv_len under batch_total semantics,
+    # accepts non-divisible batch-total ceiling, and still rejects genuine mismatches.
+    assert shape_evidence_problem(
+        {"sequences": 3, "kv_len": 100},
+        {"sequences": 3, "kv_len": 34, "total_kv_tokens": 100, "kv_len_semantics": "batch_total"},
+    ) is None
+    assert shape_evidence_problem(
+        case_208["shape"], {**ctx_208["_actual_shape"], "kv_len": 64}
+    ) == "mismatch"
+    no_sem = {k: v for k, v in ctx_208["_actual_shape"].items() if k != "kv_len_semantics"}
+    assert shape_evidence_problem(case_208["shape"], no_sem) == "mismatch"
 
     # 3. Shard max: sequences=512, kv_len=67111936 (= 512 * 131078) via work_flops AND via 5D strides alone.
     case_512_flops = {

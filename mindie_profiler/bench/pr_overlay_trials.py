@@ -303,6 +303,21 @@ def subprocess_trial_runner(command: str, *, timeout_s: float | None = None):
             proc.communicate()
             raise TimeoutError(
                 f"trial {trial} arm {arm} exceeded the {limit:.0f}s limit") from exc
+        except BaseException:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except TimeoutError:
+                    raise
+                except OSError:
+                    pass
+            try:
+                proc.communicate()
+            except TimeoutError:
+                raise
+            except OSError:
+                pass
+            raise
         wall_duration_ms = (time.perf_counter() - started) * 1000.0
         device_ms, receipt_outputs = _parse_receipt(stdout)
         return {

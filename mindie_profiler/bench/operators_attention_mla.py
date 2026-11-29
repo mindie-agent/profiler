@@ -345,7 +345,7 @@ def build_absorbed_mla(
     extra_actual: dict[str, Any] = {"total_kv_tokens": geom.total_kv_tokens}
     if shape.get("kv_len") is not None:
         extra_actual["kv_len"] = (
-            geom.total_kv_tokens if geom.kv_source == "kv_len_batch_total" else geom.max_kv
+            geom.per_seq_kv_len if geom.kv_source == "kv_len_batch_total" else geom.max_kv
         )
     if geom.kv_source == "kv_len_batch_total":
         extra_actual["per_seq_kv_len"] = geom.per_seq_kv_len

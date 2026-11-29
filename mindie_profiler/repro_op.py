@@ -51,6 +51,7 @@ from .lease_receipt import (
     LeaseReceiptError,
     add_lease_arguments,
     apply_lease_env,
+    effective_allowed_phy_ids,
     lease_receipt_metadata,
     parse_phy_id_list,
     resolve_lease_overlay,
@@ -742,8 +743,9 @@ def _build_repro_run_env(
 ) -> dict[str, str]:
     run_env = apply_lease_env(os.environ, lease_overlay)
     if lease_overlay is None:
-        if args.allowed_phy_ids is not None:
-            phy_str = ",".join(str(x) for x in parse_phy_id_list(args.allowed_phy_ids))
+        phy_raw = effective_allowed_phy_ids(args)
+        if phy_raw is not None:
+            phy_str = ",".join(str(x) for x in parse_phy_id_list(phy_raw))
             run_env["ASCEND_RT_VISIBLE_DEVICES"] = phy_str
             run_env["MINDIE_ALLOWED_PHY_IDS"] = phy_str
             run_env["MINDIE_BENCH_ALLOWED_PHY_IDS"] = phy_str

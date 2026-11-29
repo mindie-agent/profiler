@@ -780,3 +780,121 @@ def test_real_subprocess_signal_leaves_zero_residual_worktrees(
     assert proc.returncode == 128 + int(sig)
     assert not root.exists()
     assert len(_registered_worktrees(repo)) == 1
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX subprocess SIGINT/SIGTERM orphan-child test")
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+def test_rc2_signal_kills_non_self_exiting_trial_child_and_removes_worktrees(
+    tmp_path: Path, sig: signal.Signals,
+) -> None:
+    """RC-2(a): SIGTERM/SIGINT must kill trial subprocesses that do NOT self-exit on parent death."""
+    repo, base = _make_repo(tmp_path)
+    root = tmp_path / f"mindie_pr_overlay_orphan_{int(sig)}"
+    pid_file = tmp_path / f"child-{int(sig)}.pid"
+    sleeper = tmp_path / f"sleeper-{int(sig)}.py"
+    sleeper.write_text(
+        "import os, pathlib, time\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    trial_cmd = f'"{sys.executable}" "{sleeper}"'
+    env = {**os.environ, "PYTHONPATH": str(_REPO_ROOT)}
+    proc = subprocess.Popen(
+        [
+            sys.executable, "-B", "-m", "mindie_profiler", "bench", "pr-ab",
+            "--repo", str(repo),
+            "--base", base,
+            "--candidate", "HEAD",
+            "--overlay-id", f"orphan-{int(sig)}",
+            "--overlay-root", str(root),
+            "--trial-cmd", trial_cmd,
+            "--trials", "1",
+        ],
+        cwd=str(_REPO_ROOT),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    cpid: int | None = None
+    try:
+        deadline = time.monotonic() + 15.0
+        while not pid_file.exists():
+            if proc.poll() is not None:
+                out, err = proc.communicate(timeout=5)
+                raise AssertionError(
+                    f"pr-ab exited early ({proc.returncode}): out={out!r} err={err!r}"
+                )
+            assert time.monotonic() < deadline, "timed out waiting for trial child PID"
+            time.sleep(0.02)
+        cpid = int(pid_file.read_text(encoding="utf-8").strip())
+        proc.send_signal(sig)
+        _out, _err = proc.communicate(timeout=20.0)
+        assert proc.returncode == 128 + int(sig)
+        assert not root.exists()
+        assert len(_registered_worktrees(repo)) == 1
+        with pytest.raises(ProcessLookupError):
+            os.kill(cpid, 0)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate(timeout=5)
+        if cpid is not None:
+            try:
+                os.kill(cpid, signal.SIGKILL)
+            except OSError:
+                pass
+
+
+def test_rc2_failed_trial_without_remove_cleans_worktrees_and_atexit_trap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RC-2(b/c): Failing trials without --remove still clean worktrees; atexit trap is registered & idempotent."""
+    import atexit
+    import json
+
+    repo, base = _make_repo(tmp_path)
+    root = tmp_path / "mindie_pr_overlay_failed_noremove"
+    out_file = tmp_path / "result.json"
+    fail_cmd = f'"{Path(sys.executable).as_posix()}" -c "raise SystemExit(1)"'
+
+    registered: list[Any] = []
+    unregistered: list[Any] = []
+    orig_reg = atexit.register
+    orig_unreg = atexit.unregister
+
+    def spy_reg(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        registered.append(fn)
+        return orig_reg(fn, *args, **kwargs)
+
+    def spy_unreg(fn: Any) -> None:
+        unregistered.append(fn)
+        orig_unreg(fn)
+
+    monkeypatch.setattr(atexit, "register", spy_reg)
+    monkeypatch.setattr(atexit, "unregister", spy_unreg)
+
+    rc = po.main([
+        "--repo", str(repo), "--base", base, "--candidate", "HEAD",
+        "--overlay-root", str(root), "--overlay-id", "failed-noremove",
+        "--trial-cmd", fail_cmd, "--trials", "1", "--out", str(out_file),
+    ])
+    assert rc == 1
+    assert not root.exists()
+    assert len(_registered_worktrees(repo)) == 1
+    payload = json.loads(out_file.read_text(encoding="utf-8"))
+    assert payload["trials"]["status"] == "failed"
+    assert len(registered) == 1 and unregistered == registered
+
+    # Verify idempotent atexit callback removes an active overlay when invoked before finally.
+    root_atexit = tmp_path / "mindie_pr_overlay_atexit"
+    plan = po.plan_overlay(repo, base, "HEAD", overlay_id="atexit-direct", overlay_root=root_atexit)
+    assert root_atexit.exists() and len(_registered_worktrees(repo)) == 3
+    cb = po._make_atexit_cleanup({"plan": plan, "done": False})
+    cb()
+    assert not root_atexit.exists()
+    assert len(_registered_worktrees(repo)) == 1
+    # Second invocation is a safe no-op.
+    cb()
+    assert len(_registered_worktrees(repo)) == 1

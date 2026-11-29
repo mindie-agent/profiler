@@ -706,10 +706,32 @@ _DISPATCH_DIMENSIONS = frozenset({
 })
 
 
+def _batch_total_kv_len_matches(
+    requested: Mapping[str, Any], actual: Mapping[str, Any]
+) -> bool:
+    if actual.get("kv_len_semantics") != "batch_total":
+        return False
+    req_kv = _optional_positive_int(requested.get("kv_len"))
+    act_kv = _optional_positive_int(actual.get("kv_len"))
+    seqs = _optional_positive_int(actual.get("sequences") or requested.get("sequences"))
+    if req_kv is None or act_kv is None or seqs is None:
+        return False
+    if act_kv * seqs == req_kv:
+        return True
+    total_kv = _optional_positive_int(actual.get("total_kv_tokens"))
+    if total_kv is not None and total_kv == req_kv:
+        return act_kv == -(-req_kv // seqs)
+    return False
+
+
 def shape_evidence_problem(requested: Mapping[str, Any], actual: Mapping[str, Any]) -> str | None:
     """Reject conflicting geometry and missing declared dispatch dimensions."""
     shared = requested.keys() & actual.keys()
-    if any(requested[key] != actual[key] for key in shared):
+    for key in shared:
+        if requested[key] == actual[key]:
+            continue
+        if key == "kv_len" and _batch_total_kv_len_matches(requested, actual):
+            continue
         return "mismatch"
     if requested and (not shared or _DISPATCH_DIMENSIONS.intersection(requested.keys() - shared)):
         return "missing"
