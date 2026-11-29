@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from mindie_profiler.body_matrix_contracts import (
+from mindie_profiler.observed_contracts.matrix import (
     observed_matrix_contract, matrix_contract_diagnostic, matrix_contract_scope,
 )
 from mindie_profiler.normalized import kernel_rows

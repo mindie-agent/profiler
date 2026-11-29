@@ -38,7 +38,6 @@ from .enrichment_anomaly import (
     underfeed_summary,
     wait_anchor_summary,
 )
-from .enrichment_model import _coerce_hardware, _normalize_registry, apply_modeling
 from .events import Observation
 from .scene_detector import (
     StepSample,
@@ -212,6 +211,33 @@ def _merge_limitations_and_findings(
     _merge_findings(report, findings)
 
 
+def _attach_hotspot_alignment_scope(rows: Sequence[dict[str, Any]]) -> None:
+    """Preserve unmodeled hotspot alignment scope metadata after modeling retirement."""
+    for row in rows:
+        alignment = row.get("modeling_alignment")
+        if not isinstance(alignment, dict):
+            alignment = {
+                "status": "unmodeled",
+                "ideal_hardware_lower_bound_ms": None,
+                "model_predicted_ms": None,
+                "model_provider": None,
+                "model_assumptions": None,
+                "unmodeled_reason": "modeling_owned_by_mindie_sim",
+            }
+            row["modeling_alignment"] = alignment
+        locator = row.get("evidence_locator") or {}
+        alignment.setdefault("measured_device_ms", row.get("measured_device_ms_p50"))
+        alignment["scope"] = {
+            **locator,
+            "rank_id": row.get("rank_id"),
+            "rank_index": row.get("rank_index"),
+            "semantic_block": row.get("semantic_block"),
+            "kernel_name": row.get("kernel_name"),
+            "measured_device_ms_p50": row.get("measured_device_ms_p50"),
+            "measured_basis": "core hotspot measured_device_ms_p50 from clipped event durations",
+        }
+
+
 def enrich_report(
     report: dict[str, Any],
     *,
@@ -227,10 +253,9 @@ def enrich_report(
     source_identity: Mapping[str, Any] | None = None,
     sparse_geometry: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Attach scene, steady, measured anomaly/PMU, advisor rules, and optional modeling fragments."""
+    """Attach scene, steady, measured anomaly/PMU, and advisor rule fragments."""
 
-    hardware, hardware_error = _coerce_hardware(model_hardware)
-    registry, registry_limitations = _normalize_registry(model_inputs, hardware)
+    del model_provider, model_inputs, model_hardware
     scene_detection = _scene_detection(scene)
     steady = _steady_suggestion(observations, requested_steps, steady_config)
     wait_anchor = wait_anchor_summary(observations)
@@ -243,13 +268,8 @@ def enrich_report(
         sparse_geometry=sparse_geometry,
     )
     advisor = evaluate_advisor_rules(observations, host_events=host_events)
-    modeling = apply_modeling(
-        report.get("top_hotspot_kernels", []),
-        provider=model_provider,
-        registry=registry,
-        hardware=hardware,
-        hardware_error=hardware_error,
-    )
+    modeling = {"status": "not_run", "reason": "modeling_owned_by_mindie_sim"}
+    _attach_hotspot_alignment_scope(report.get("top_hotspot_kernels", []))
     attach_wait_anchor(report.get("top_hotspot_kernels", []), wait_anchor)
 
     anomaly_limitations: list[dict[str, Any]] = []
@@ -261,8 +281,6 @@ def enrich_report(
     anomaly_limitations.extend(aicpu.get("limitations", []))
     anomaly_limitations.extend(pmu.get("limitations", []))
     anomaly_limitations.extend(steady.get("limitations", []))
-    anomaly_limitations.extend(registry_limitations)
-    anomaly_limitations.extend(modeling.get("limitations", []))
     _merge_limitations_and_findings(report, anomaly_limitations)
     _merge_findings(
         report,

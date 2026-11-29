@@ -6,7 +6,7 @@ import pytest
 
 from mindie_profiler.normalized import kernel_rows
 from mindie_profiler.tensor_contracts import observed_contract
-from mindie_profiler.body_matrix_contracts import matrix_contract_diagnostic
+from mindie_profiler.observed_contracts.matrix import matrix_contract_diagnostic
 
 FIXTURE = Path(__file__).parent / 'fixtures/decode_forward/v41_dp8_first_body.csv'
 

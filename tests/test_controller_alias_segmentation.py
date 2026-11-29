@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from mindie_profiler.decode_segmentation import (
+from examples.structure.decode_segmentation import (
     _Row, _scope, auto_segment_decode_forwards, is_aicpu_controller,
 )
 from mindie_profiler.normalized import kernel_rows, shapes

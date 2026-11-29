@@ -575,7 +575,7 @@ def replay_case(row, base, *, max_events=5_000_000, timeout_s=30,
     boundary_path = _path(base, row["boundaries_path"]) if not automatic else None
     boundaries = _read(boundary_path) if boundary_path else None
     if automatic:
-        from mindie_profiler.decode_segmentation import auto_segment_decode_forwards
+        from decode_segmentation import auto_segment_decode_forwards
 
         case_path = _path(base, row["sim_case_path"])
         case = _read(case_path)

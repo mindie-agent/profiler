@@ -161,12 +161,6 @@ def test_counted_keys_all_reproducer_ingress(carrier, direction, counted_key,
         binding["status"] = "blocked" if blocked else "ready"
         with pytest.raises(ProfilerUsageError):
             op.generate_single_op_reproducer(binding, output_dir="caller")
-        for tool in (registry.call_mcp_tool, op.call_mcp_tool):
-            for args in ({"occurrence": binding}, view):
-                envelope = tool("repro_op", args)
-                assert envelope["status"] == "blocked"
-                assert "artifact_id" not in envelope
-                _bounded(envelope)
         for payload in (raw, binding):
             monkeypatch.setattr(op, "load_cli_json", lambda path: payload)
             for mode in (["--dry-run"], ["--output-dir", "caller"]):
@@ -179,85 +173,6 @@ def test_counted_keys_all_reproducer_ingress(carrier, direction, counted_key,
             assert cli(["repro-op", "--capture", "virtual.json", *mode]) == 2
             assert "Traceback" not in capsys.readouterr().err
     assert calls[0] == 0
-    assert not list(tmp_path.iterdir())
-
-
-@pytest.mark.parametrize("carrier", ["dict", "userdict", "proxy", "custom"])
-@pytest.mark.parametrize("tool", [registry.call_mcp_tool, op.call_mcp_tool])
-def test_mapping_arguments_generate_and_resolve(carrier, tool, tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("MINDIE_REPRO_SHORT_ROOT", "cas")
-    binding = paged_binding()
-    before = copy.deepcopy(binding)
-    nested = _wrap(binding, carrier)
-    args = _wrap({"occurrence": nested, "output_dir": "out"}, carrier)
-    result = tool("repro_op", args)
-    assert result["status"] == "ready"
-    _bounded(result)
-    path = Path(result["artifact_path"])
-    assert "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest() == result["artifact_id"]
-    namespace = _load_help(path)
-    # Exercise embedded dependencies as well as module loading and --help.
-    small = _wrap({((("leaf",),),): None}, carrier)
-    for name in ("validate_container_depth", "validate_json_integers", "bounded_summary"):
-        assert namespace[name](small) == getattr(values, name)(small)
-    assert namespace["bounded_mapping"](_wrap({"x": [1]}, carrier)) == {"x": [1]}
-    request = _wrap({"resolve_artifact_id": result["artifact_id"]}, carrier)
-    resolved = tool("repro_op", request)
-    assert resolved["resolved"] is True and resolved["retrievable"] is True
-    assert Path(resolved["artifact_path"]).read_bytes() == path.read_bytes()
-    assert Path(resolved["manifest_path"]).read_bytes() == Path(result["manifest_path"]).read_bytes()
-    _bounded(resolved)
-    assert binding == before and args["occurrence"] is nested
-    assert dict(request) == {"resolve_artifact_id": result["artifact_id"]}
-    assert list(args) == ["occurrence", "output_dir"]
-
-
-@pytest.mark.parametrize("tool", [registry.call_mcp_tool, op.call_mcp_tool])
-@pytest.mark.parametrize("arguments", [None, [], "text", 1, {}, {"occurrence": []}])
-def test_malformed_mapping_arguments_are_bounded(tool, arguments, tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("MINDIE_REPRO_SHORT_ROOT", "cas")
-    envelope = tool("repro_op", arguments)
-    assert envelope["status"] == "blocked"
-    if arguments is not None and not isinstance(arguments, Mapping):
-        assert envelope["reason"] == "repro_op arguments must be an object"
-    _bounded(envelope)
-    assert not list(tmp_path.iterdir())
-
-
-@pytest.mark.parametrize("site", ["len", "iter", "getitem", "hash", "eq"])
-@pytest.mark.parametrize("error_type", [TimeoutError, Deadline])
-@pytest.mark.parametrize("resolution", [False, True])
-def test_outer_mapping_callback_timeout_identity(site, error_type, resolution,
-                                                tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("MINDIE_REPRO_SHORT_ROOT", "cas")
-    sentinel = error_type("mapping deadline")
-    key = "resolve_artifact_id" if resolution else "occurrence"
-    item = "sha256:" + "0" * 64 if resolution else paged_binding()
-
-    class Fault(ReadOnly):
-        def __len__(self):
-            if site == "len":
-                raise sentinel
-            return super().__len__()
-
-        def __iter__(self):
-            if site == "iter":
-                raise sentinel
-            return super().__iter__()
-
-        def __getitem__(self, name):
-            if site == "getitem":
-                raise sentinel
-            key_timeout_callback(site, sentinel)()
-            return super().__getitem__(name)
-
-    for tool in (registry.call_mcp_tool, op.call_mcp_tool):
-        with pytest.raises(TimeoutError) as caught:
-            tool("repro_op", Fault({key: item}))
-        assert caught.value is sentinel
     assert not list(tmp_path.iterdir())
 
 

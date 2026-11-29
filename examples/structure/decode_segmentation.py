@@ -16,13 +16,16 @@ from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, is_dataclass
 from math import prod
 
-from .accounting import union_length
-from .decode_active_event import _FieldShare, _active_event, note_pool
-from .events import ProfilerUsageError
-from .forward_spans import _statistics
-from .normalized import row_from_event
-from .body_attention_contracts import fia_block_table_slot
-from .communication_bounds import dual_stream_moe_hidden_consumer, padded_hidden_consumer
+from mindie_profiler.accounting import union_length
+try:
+    from .decode_active_event import _FieldShare, _active_event, note_pool
+except ImportError:
+    from decode_active_event import _FieldShare, _active_event, note_pool
+from mindie_profiler.events import ProfilerUsageError
+from mindie_profiler.forward_spans import _statistics
+from mindie_profiler.normalized import row_from_event
+from mindie_profiler.observed_contracts.attention import fia_block_table_slot
+from mindie_profiler.communication_bounds import dual_stream_moe_hidden_consumer, padded_hidden_consumer
 
 _MATRICES = {"MatMul", "MatMulV2", "MatMulV3", "QuantBatchMatmulV3",
              "QuantBatchMatmulV4", "TransposeBatchMatMul", "BatchMatMulV2"}

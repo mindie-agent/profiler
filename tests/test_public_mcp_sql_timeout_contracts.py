@@ -43,153 +43,20 @@ from unittest.mock import patch
 import pytest
 
 from mindie_profiler import (
-    aclgraph_mcp,
-    cann_abi,
     collect,
     fabric_probe,
     inventory,
     kernel_inventory,
     native_capture,
     native_capture_shm,
-    op_api_registry,
     profiler_configs,
-    public,
-    repro_mcp,
-    repro_op,
 )
 analyze_mod = importlib.import_module("mindie_profiler.analyze")
-from mindie_profiler.events import ProfilerQueryError, ProfilerUsageError
+from mindie_profiler.events import ProfilerQueryError
 from mindie_profiler.sql import _authorizer, open_readonly, run_sql
-from temp_workspaces import make_temp_workspace
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PKG_ROOT = REPO_ROOT / "mindie_profiler"
-
-
-def _compact(value: object) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
-
-
-def _paged_attention_raw_row() -> dict[str, object]:
-    return {
-        "op_type": "aclnnPagedAttention",
-        "cann_version": "8.0",
-        "input_shapes": ["[16,8,128]", "[256,16,8,128]", "[256,16,8,128]", "[16,16]", "[16]"],
-        "input_names": ["query", "key_cache", "value_cache", "block_table", "context_lens"],
-        "input_dtypes": ["BF16", "BF16", "BF16", "INT32", "INT32"],
-        "input_formats": ["ND"] * 5,
-        "output_shapes": ["[16,8,128]"],
-        "output_names": ["out"],
-        "output_dtypes": ["BF16"],
-        "output_formats": ["ND"],
-        "attrs": {"num_kv_heads": 8, "num_heads": 8, "scale_value": 0.088, "kv_len": 2048},
-    }
-
-
-def test_aclgraph_and_all_mcp_descriptors_publish_exact_bounded_input_schemas() -> None:
-    all_groups = (
-        aclgraph_mcp.TOOL_SPECS,
-        op_api_registry.MCP_TOOL_SPECS,
-        repro_mcp.MCP_TOOL_SPECS,
-    )
-    try:
-        import tiktoken
-
-        encoders = [tiktoken.get_encoding("cl100k_base"), tiktoken.get_encoding("o200k_base")]
-    except (ImportError, OSError):
-        encoders = []
-    for specs in all_groups:
-        for spec in specs:
-            assert "inputSchema" in spec and "input" not in spec
-            schema = spec["inputSchema"]
-            assert schema["type"] == "object"
-            assert schema["additionalProperties"] is False
-            serialized = _compact(spec)
-            for enc in encoders:
-                assert len(enc.encode(serialized, disallowed_special=())) <= 250
-
-    for spec in aclgraph_mcp.TOOL_SPECS:
-        fn = getattr(aclgraph_mcp, spec["name"])
-        assert set(spec["inputSchema"]["properties"]) == set(inspect.signature(fn).parameters)
-
-    valid_calls = [
-        (
-            "aclgraph_diagnose",
-            {
-                "region": {
-                    "name": "r0",
-                    "branch_a": {"op": "a", "stream_id": 0, "start_us": 0, "end_us": 10},
-                    "branch_b": {"op": "b", "stream_id": 1, "start_us": 5, "end_us": 15},
-                }
-            },
-        ),
-        ("aclgraph_sq_budget", {"captured_batch_sizes": 4, "subgraphs_per_step": 8, "active_streams_per_graph": 4}),
-        ("aclgraph_superkernel", {"static_decode": True, "capturable_ops": True, "dynamic_tiling_host_sync": False}),
-        ("aclgraph_launch_floor", {"mode": "full", "superkernel": True}),
-    ]
-    for tool_name, payload in valid_calls:
-        out = aclgraph_mcp.call_tool(tool_name, payload)
-        assert out["ok"] == 1
-        assert len(_compact(out).encode("utf-8")) <= 250
-
-    bad = aclgraph_mcp.call_tool("aclgraph_launch_floor", {"mode": "full", "unexpected_kw": 1})
-    assert bad["ok"] == 0 and bad["err"] == "EARGS"
-
-
-def test_repro_mcp_binds_raw_occurrence_and_forwards_seed_and_cann_version(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    short_dir = str(make_temp_workspace("mpc_", base="/tmp"))
-    monkeypatch.setenv("MINDIE_REPRO_SHORT_ROOT", short_dir)
-    monkeypatch.setenv("MINDIE_DATA_HOME", str(tmp_path / "data"))
-    raw = _paged_attention_raw_row()
-    out_dir = tmp_path / "repro"
-    try:
-        res_a = repro_mcp.call_mcp_tool(
-            "repro_op",
-            {"occurrence": raw, "cann_version": "8.0", "seed": 123, "output_dir": str(out_dir)},
-        )
-        res_b = repro_mcp.call_mcp_tool(
-            "repro_op",
-            {"occurrence": raw, "cann_version": "8.0", "seed": 456, "output_dir": str(out_dir)},
-        )
-        assert res_a["status"] == "ready" and res_b["status"] == "ready"
-        assert res_a["artifact_id"] != res_b["artifact_id"]
-
-        script_path = Path(res_a["artifact_path"])
-        compile(script_path.read_text(encoding="utf-8"), str(script_path), "exec")
-        cp = subprocess.run(
-            [sys.executable, "-B", str(script_path), "--dry-run"],
-            text=True,
-            capture_output=True,
-            timeout=15,
-            check=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        dry = json.loads(cp.stdout)
-        assert dry["status"] == "dry_run"
-        assert dry["seed"] == 123
-
-        intercepted: list[dict[str, object]] = []
-
-        def _stub(bound_occ: dict[str, object], **kwargs: object) -> dict[str, object]:
-            intercepted.append({"occurrence": bound_occ, "kwargs": kwargs})
-            raise ProfilerUsageError("intercepted")
-
-        with patch.object(repro_op, "generate_single_op_reproducer", side_effect=_stub):
-            blocked = repro_mcp.call_mcp_tool(
-                "repro_op",
-                {"occurrence": {"op_type": "aclnnPagedAttention"}, "seed": 123, "cann_version": "9.0"},
-            )
-        assert blocked["status"] == "blocked"
-        assert len(intercepted) == 1
-        forwarded_occ = intercepted[0]["occurrence"]
-        forwarded_kw = intercepted[0]["kwargs"]
-        assert isinstance(forwarded_occ, dict) and forwarded_occ["cann_version"] == "9.0"
-        assert isinstance(forwarded_kw, dict) and forwarded_kw["seed"] == 123 and forwarded_kw["cann_version"] == "9.0"
-    finally:
-        shutil.rmtree(short_dir, ignore_errors=True)
 
 
 def test_fabric_probe_script_emission_reports_ok_and_exits_zero(
@@ -274,11 +141,6 @@ def test_caller_timeout_identity_propagates_across_boundaries_and_all_broad_hand
     with patch.object(inventory, "probe_csv", side_effect=sentinel):
         with pytest.raises(TimeoutError) as exc_info:
             inventory._csv_file_fact(csv_file)
-        assert exc_info.value is sentinel
-
-    with patch.object(public, "compare_profiles", side_effect=sentinel), patch.object(public, "_json_object", return_value={}):
-        with pytest.raises(TimeoutError) as exc_info:
-            public.main(["compare", "--baseline", "a", "--candidate", "b"])
         assert exc_info.value is sentinel
 
     status_dir = tmp_path / "cap"

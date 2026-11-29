@@ -21,7 +21,6 @@ test = [
 
 [project.scripts]
 mindie-profiler = "mindie_profiler.__main__:main"
-mindie-profiler-api = "mindie_profiler.public:main"
 
 [tool.setuptools.packages.find]
 include = ["mindie_profiler*"]

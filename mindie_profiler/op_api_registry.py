@@ -509,75 +509,6 @@ def catalog_summary(path: str | Path | None = None) -> dict[str, Any]:
             "families": families, "surfaces": surfaces, "padding_modes": modes}
 
 
-MCP_TOOL_SPECS = (
-    {
-        "name": "inspect_op_abi",
-        "description": "Inspect an Ascend operator C-ABI signature and slot contract.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "op_name": {"type": "string", "description": "Operator or kernel name."},
-                "cann_version": {"type": "string", "description": "CANN release tag."},
-                "span": {
-                    "type": "array", "minItems": 2, "maxItems": 2,
-                    "items": {"type": "integer"},
-                    "description": "Slot range [start, end).",
-                },
-                "catalog_sha256_16": {"type": "string", "description": "16-hex catalog digest."},
-                "page": {"type": "integer", "minimum": 0, "description": "Catalog page index."},
-                "cursor": {"type": "integer", "minimum": 0, "description": "Pagination cursor."},
-                "slot_offset": {"type": "integer", "minimum": 0, "description": "Starting slot index."},
-            },
-            "required": [], "additionalProperties": False,
-        },
-    },
-)
-
-
-def call_mcp_tool(name: str, arguments: Any = None) -> dict[str, Any]:
-    from .token_budget import bounded_envelope
-    if name == "repro_op":
-        from .repro_op import call_mcp_tool as repro_tool
-        return repro_tool(name, arguments)
-    args = bounded_mapping(arguments) if arguments is not None else {}
-    if name == "inspect_op_abi":
-        continuation = args.get("span") or args.get("catalog_span")
-        if continuation is not None:
-            resolved = resolve_op_abi_catalog_span(
-                continuation,
-                catalog_sha256_16=args.get("catalog_sha256_16"))
-            return span_page(
-                resolved["api"], resolved["artifact"], resolved["entry"],
-                args.get("page", args.get("cursor",
-                                         args.get("slot_offset", 0))))
-        name = str(args.get("op_name") or "")
-        match = catalog_operator(name, cann_version=args.get("cann_version"))
-        if match is None:
-            raise ProfilerUsageError(f"operator not catalogued: {name!r}")
-        index = _index()
-        card = _full_card(match)
-        envelope = {
-            "schema": CARD_SCHEMA, "api": match["name"],
-            "abi_id": match["abi_id"], "signature": card["signature"],
-            "schema_pinned": card["schema_pinned"],
-            "capture_verified": card["capture_verified"],
-            "version_qualified": card["version_qualified"],
-            "qualification_state": card["qualification_state"],
-            "release_basis": match["release_basis"],
-            "complete": card["complete"],
-            "padding": card["padding"],
-            "repro_supported": card["repro_supported"],
-            "repro_status": card["repro_status"],
-            "artifact": _catalog_reference(index, match["name"]),
-        }
-        bounded = bounded_envelope(envelope, limit=MCP_TOKEN_LIMIT)
-        if estimate_tokens(bounded) > MCP_TOKEN_LIMIT - 4:
-            envelope.pop("complete", None)
-            bounded = bounded_envelope(envelope, limit=MCP_TOKEN_LIMIT)
-        return bounded
-    raise ProfilerUsageError(f"unknown profiler tool: {name!r}")
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="mindie-profiler inspect-op-abi",
@@ -606,7 +537,7 @@ def main(argv: list[str] | None = None) -> int:
 __all__ = [
     "BINDING_SCHEMA", "CARD_SCHEMA", "CARD_TOKEN_LIMIT", "CATALOG_SCHEMA",
     "DIRECT_CARD_LIMIT", "MCP_TOKEN_LIMIT",
-    "MCP_TOOL_SPECS", "bind_captured_occurrence", "call_mcp_tool",
+    "bind_captured_occurrence",
     "catalog_entry", "catalog_operator", "catalog_summary", "inspect_op_abi",
     "load_catalog", "main", "operator_names",
     "resolve_op_abi_catalog_span",

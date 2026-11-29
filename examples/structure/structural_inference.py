@@ -33,21 +33,35 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, fields, is_dataclass, replace
 from types import MappingProxyType
 from typing import Any, Callable, Mapping, Sequence
-from .classify import classify_event, fold_text
-from .profiler_configs import DEFAULT_STRUCTURAL_INFERENCE_CONFIG, StructuralInferenceConfig
+from mindie_profiler.classify import classify_event, fold_text
+from mindie_profiler.profiler_configs import DEFAULT_STRUCTURAL_INFERENCE_CONFIG, StructuralInferenceConfig
 
-from .structural_inference_primitives import (
-    AgentDecisionItem, BodyTopologyInference, CANONICAL_L1_FAMILIES,
-    FrameworkEnvelopeInference, FusedCompositeInference, KNOWN_FUSED_COMPOSITES,
-    OperatorObservation, STRUCTURAL_INFERENCE_SCHEMA, SpeculativeModuleInference,
-    StructuralInferenceReport, _AT, _COMM_TOKENS, _GLUE_TOKENS, _L2_KEYS, _LAUNCH_SUFFIX,
-    _LAYER_FAMS, _LINEAR_ATTN_FAMS, _NQ, _PRIMARY_ANCHORS, _Rec, _SINGLE_RULES,
-    _SPEC_METHOD_TOKENS, _STEP_BOUNDARY_TOKENS, _TAIL_SUFFIX, _attention_subgraph,
-    _canonical_name, _composite_subgraph, _dsa_token, _extract, _glue_op,
-    _has_cast_token, _is_metadata, _is_moe_comp, _joined_fold, _largest_divisor_at_most,
-    _multi_family, _nonneg_int, _pick, _plain_add, _positive_int, _resolve_duration,
-    _shape_key, _to_plain, classify_canonical_l1_family,
-)
+try:
+    from .structural_inference_primitives import (
+        AgentDecisionItem, BodyTopologyInference, CANONICAL_L1_FAMILIES,
+        FrameworkEnvelopeInference, FusedCompositeInference, KNOWN_FUSED_COMPOSITES,
+        OperatorObservation, STRUCTURAL_INFERENCE_SCHEMA, SpeculativeModuleInference,
+        StructuralInferenceReport, _AT, _COMM_TOKENS, _GLUE_TOKENS, _L2_KEYS, _LAUNCH_SUFFIX,
+        _LAYER_FAMS, _LINEAR_ATTN_FAMS, _NQ, _PRIMARY_ANCHORS, _Rec, _SINGLE_RULES,
+        _SPEC_METHOD_TOKENS, _STEP_BOUNDARY_TOKENS, _TAIL_SUFFIX, _attention_subgraph,
+        _canonical_name, _composite_subgraph, _dsa_token, _extract, _glue_op,
+        _has_cast_token, _is_metadata, _is_moe_comp, _joined_fold, _largest_divisor_at_most,
+        _multi_family, _nonneg_int, _pick, _plain_add, _positive_int, _resolve_duration,
+        _shape_key, _to_plain, classify_canonical_l1_family,
+    )
+except ImportError:
+    from structural_inference_primitives import (
+        AgentDecisionItem, BodyTopologyInference, CANONICAL_L1_FAMILIES,
+        FrameworkEnvelopeInference, FusedCompositeInference, KNOWN_FUSED_COMPOSITES,
+        OperatorObservation, STRUCTURAL_INFERENCE_SCHEMA, SpeculativeModuleInference,
+        StructuralInferenceReport, _AT, _COMM_TOKENS, _GLUE_TOKENS, _L2_KEYS, _LAUNCH_SUFFIX,
+        _LAYER_FAMS, _LINEAR_ATTN_FAMS, _NQ, _PRIMARY_ANCHORS, _Rec, _SINGLE_RULES,
+        _SPEC_METHOD_TOKENS, _STEP_BOUNDARY_TOKENS, _TAIL_SUFFIX, _attention_subgraph,
+        _canonical_name, _composite_subgraph, _dsa_token, _extract, _glue_op,
+        _has_cast_token, _is_metadata, _is_moe_comp, _joined_fold, _largest_divisor_at_most,
+        _multi_family, _nonneg_int, _pick, _plain_add, _positive_int, _resolve_duration,
+        _shape_key, _to_plain, classify_canonical_l1_family,
+    )
 
 def _anchor_total(recs: Sequence[_Rec], pred: Callable[[_Rec], bool]) -> int:
     groups: dict[str, int] = defaultdict(int)

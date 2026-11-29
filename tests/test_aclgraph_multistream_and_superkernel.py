@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import pytest
 
-from mindie_profiler.aclgraph_mcp import call_tool
 from mindie_profiler.aclgraph_multistream import (
     ACLGraphModelError,
     ACLGraphWrapperModel,
@@ -33,7 +32,6 @@ from mindie_profiler.aclgraph_multistream import (
     diagnose_region,
     effective_launch_floor_us,
 )
-from mindie_profiler.token_budget import envelope_size
 
 
 def _interval(
@@ -168,29 +166,3 @@ def test_superkernel_eligibility_and_dcci() -> None:
     assert effective_launch_floor_us("full", superkernel=True) < effective_launch_floor_us("full")
     with pytest.raises(ACLGraphModelError):
         effective_launch_floor_us("magic")
-
-
-def test_mcp_envelopes_bounded_and_hostile() -> None:
-    region = {
-        "name": "AscendSharedExperts Gate-Up || Dispatch",
-        "branch_a": {"op": "gate_up", "stream_id": 0, "start_us": 0, "end_us": 100, "aic_blocks": 20},
-        "branch_b": {"op": "dispatch", "stream_id": 1, "start_us": 0, "end_us": 100, "aiv_blocks": 20},
-    }
-    calls = [
-        ("aclgraph_diagnose", {"region": region}),
-        ("aclgraph_diagnose", {"region": {**region, "name": "x" * 5000}}),
-        ("aclgraph_sq_budget", {"captured_batch_sizes": 8, "subgraphs_per_step": 32, "active_streams_per_graph": 16}),
-        ("aclgraph_superkernel", {"static_decode": False}),
-        ("aclgraph_launch_floor", {"mode": "piecewise"}),
-        ("aclgraph_launch_floor", {"mode": "x" * 5000}),
-        ("nope", {}),
-    ]
-    for name, arguments in calls:
-        result = call_tool(name, arguments)
-        size = envelope_size(result)
-        assert size["utf8_bytes"] <= 250
-        assert size["token_estimate"] <= 250
-        assert isinstance(result, dict)
-    assert call_tool("aclgraph_diagnose", {"region": region})["code"] == "OK"
-    assert call_tool("aclgraph_sq_budget", {"captured_batch_sizes": 8, "subgraphs_per_step": 32, "active_streams_per_graph": 16})["err"] == "207008"
-    assert call_tool("aclgraph_superkernel", {"static_decode": False})["eligible"] == 0

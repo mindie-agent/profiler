@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from mindie_profiler.body_fused_contracts import (
+from mindie_profiler.observed_contracts.fusion import (
     KIMI_NORM_GATE,
     NORM_GATE,
     QKV_NORM_ROPE,

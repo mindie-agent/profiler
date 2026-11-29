@@ -101,8 +101,8 @@ class ProfilerUsageError(ProfilerError):
 
 _REMOTE_GUIDE_HINT = (
     "If this capture resides on a remote Ascend host/container, do NOT copy raw "
-    "msprof directories locally; run 'mindie-profiler remote-guide --root "
-    "<remote_dir>' for in-place remote-dev commands."
+    "msprof directories locally; run 'mindie-profiler inventory/analyze/export-sim-case' "
+    "in-place on the remote host and transfer only compact JSON summaries."
 )
 _MISSING_PATH_TOKENS = (
     "profiling root not found", "input does not exist", "does not exist",

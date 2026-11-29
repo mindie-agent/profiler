@@ -17,7 +17,7 @@ import sys
 import tempfile
 import time
 
-from mindie_profiler.decode_segmentation import (
+from decode_segmentation import (
     _Row, _norm, _norm_start, _head, _body_end, _scope, _activation,
     _MATRICES, _ANCHORS, _PREFILL_ANCHORS, _fused_ffn,
 )

@@ -23,7 +23,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .normalized import shapes
+from mindie_profiler.normalized import shapes
 
 _LOCATOR_SHARED_KEYS = {"source", "table", "stream_id", "device_id"}
 _MAX_POOL_ENTRIES = 8_192

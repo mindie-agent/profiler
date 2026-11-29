@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from mindie_profiler.vllm_online_evidence import (
+from tests.vllm_online_evidence import (
     OnlineEvidenceError,
     _CREATE_NO_WINDOW,
     build_vllm_argv,
@@ -30,7 +30,7 @@ from mindie_profiler.vllm_online_evidence import (
     validate_budget,
     write_tiny_llama_model,
 )
-from mindie_profiler.vllm_online_memory import (
+from tests.vllm_online_memory import (
     MEMORY_REQUIRED_PHASES,
     classify_online_status,
     partial_result_limitations,
@@ -368,11 +368,11 @@ def test_export_db_for_roots_sets_create_no_window_only_on_windows(tmp_path, mon
         captured.update(kwargs)
         return _FakeCompleted()
 
-    monkeypatch.setattr("mindie_profiler.vllm_online_evidence.subprocess.run", fake_run)
-    monkeypatch.setattr("mindie_profiler.vllm_online_evidence.os.name", "nt")
+    monkeypatch.setattr("tests.vllm_online_evidence.subprocess.run", fake_run)
+    monkeypatch.setattr("tests.vllm_online_evidence.os.name", "nt")
     export_db_for_roots([tmp_path / "raw_ascend_pt"], timeout_s=1.0)
     assert captured["creationflags"] == _CREATE_NO_WINDOW
 
-    monkeypatch.setattr("mindie_profiler.vllm_online_evidence.os.name", "posix")
+    monkeypatch.setattr("tests.vllm_online_evidence.os.name", "posix")
     export_db_for_roots([tmp_path / "raw_ascend_pt"], timeout_s=1.0)
     assert "creationflags" not in captured

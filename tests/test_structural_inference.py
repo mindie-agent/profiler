@@ -26,7 +26,7 @@ from pathlib import Path
 
 import pytest
 
-from mindie_profiler import (
+from examples.structure.structural_inference import (
     STRUCTURAL_INFERENCE_SCHEMA,
     classify_canonical_l1_family,
     infer_trace_structure,

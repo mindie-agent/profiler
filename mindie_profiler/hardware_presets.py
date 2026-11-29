@@ -27,11 +27,46 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from functools import lru_cache
 import json
+import math
 from pathlib import Path
 from typing import Any, Mapping
 
 from .events import ProfilerUsageError
-from .modeling_inputs import HardwareSpec
+
+
+def _finite(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+@dataclass(frozen=True)
+class HardwareSpec:
+    """Raw physical peaks for one declared Ascend SKU and execution dtype."""
+
+    name: str
+    peak_flops_per_s: float
+    memory_bandwidth_bytes_per_s: float
+
+    def validation_errors(self) -> tuple[str, ...]:
+        errors: list[str] = []
+        if not isinstance(self.name, str) or not self.name.strip():
+            errors.append("hardware_name")
+        if not _finite(self.peak_flops_per_s) or float(self.peak_flops_per_s) <= 0:
+            errors.append("hardware_peak_flops_per_s")
+        if not _finite(self.memory_bandwidth_bytes_per_s) or float(self.memory_bandwidth_bytes_per_s) <= 0:
+            errors.append("hardware_memory_bandwidth_bytes_per_s")
+        return tuple(errors)
+
+    @classmethod
+    def from_sku(cls, sku_or_alias: str, *, dtype: str = "bf16") -> "HardwareSpec":
+        """Resolve a declared Ascend SKU/alias to peaks for one execution dtype."""
+        return resolve_hardware_preset(sku_or_alias, dtype=dtype)
+
+    def canonical(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "peak_flops_per_s": self.peak_flops_per_s,
+            "memory_bandwidth_bytes_per_s": self.memory_bandwidth_bytes_per_s,
+        }
 
 #: Lossless dtype spelling aliases -> canonical operand dtype name.
 _DTYPE_PEAK_KEYS = {

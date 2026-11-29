@@ -23,11 +23,6 @@ sys.path.insert(0, str(ROOT))
 from mindie_profiler import analyze_profile
 from mindie_profiler.compare import compare_profiles
 from mindie_profiler.memory_profile import attribute_memory
-from mindie_profiler.modeling_inputs import (
-    HardwareSpec,
-    KernelInputs,
-    estimate_ideal_hardware_lower_bound,
-)
 from tests.test_profiler_core import STEP4, STEP5, build_run
 from tests.test_profiler_memory import _manifest_full
 
@@ -79,13 +74,6 @@ def check_memory(result):
     assert not components["activation"]["included_in_sum"]
 
 
-def check_ideal(result):
-    assert result.status == "modeled"
-    assert math.isclose(result.compute_ms, 128 / 1e12 * 1000)
-    assert math.isclose(result.memory_ms, 112 / 1e9 * 1000)
-    assert result.lower_bound_ms == result.memory_ms
-
-
 def main():
     with tempfile.TemporaryDirectory(prefix="mindie-profiler-benchmark-") as directory:
         root = build_run(Path(directory))
@@ -106,14 +94,6 @@ def main():
         metrics.append(measure(
             "c7_memory_non_additive_attribution", 200,
             lambda: attribute_memory(manifest), check_memory,
-        ))
-        inputs = KernelInputs(
-            shape=(2, 4, 8), dtype="bf16", layout="row_major",
-            hardware=HardwareSpec("synthetic-roofline", 1e12, 1e9), op_kind="matmul",
-        )
-        metrics.append(measure(
-            "c7_local_ideal_roofline", 1000,
-            lambda: estimate_ideal_hardware_lower_bound(inputs), check_ideal,
         ))
         after = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in files}
         assert before == after

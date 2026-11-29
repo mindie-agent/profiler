@@ -54,10 +54,6 @@ SUBCOMMANDS = (
     "aclgraph",
     "version",
     "doctor",
-    "remote-guide",
-    "guide",
-    "stage-remote",
-    "how-to-run",
     "bench",
 )
 
@@ -459,10 +455,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             from .cli_advisor import doctor_main
 
             return doctor_main(rest)
-        if command in {"remote-guide", "guide", "stage-remote", "how-to-run"}:
-            from .cli_advisor import remote_guide_main
-
-            return remote_guide_main(rest)
         if command == "capture":
             from .cli_capture import main as capture_main
 
@@ -472,9 +464,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             return inspect_main(rest)
         if command == "aclgraph":
-            from .aclgraph_mcp import main as aclgraph_main
-
-            return aclgraph_main(rest)
+            print(
+                "mindie_profiler: legacy aclgraph MCP dispatcher was retired; "
+                "use native aclgraph CLI subcommands (diagnose/sq-budget/superkernel/launch-floor).",
+                file=sys.stderr,
+            )
+            return 2
         if command == "repro-op":
             from .repro_op import main as repro_main
 

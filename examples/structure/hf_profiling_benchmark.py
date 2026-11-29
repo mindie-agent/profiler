@@ -59,7 +59,7 @@ except ImportError:
         cell_from_dict, predict_cell, structure_fingerprint,
     )
 from fleet_operator_modeling import enrich_all_fleet_captures, enrich_fleet_capture_with_operator_and_step_modeling, parse_kernel_details_summary, predict_capture_operators_and_step  # noqa: E402
-from mindie_profiler.structural_inference import infer_trace_structure  # noqa: E402
+from structural_inference import infer_trace_structure  # noqa: E402
 from mindie_sim.prediction.structure import parse_case  # noqa: E402
 from runtime_identity import simulator_identity  # noqa: E402
 RESULTS_DIR, CASES_DIR = ROOT / "examples" / "structure" / "results", ROOT / "examples" / "structure" / "cases"

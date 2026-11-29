@@ -45,7 +45,7 @@ TINY_MODEL_SCHEMA = "mindie-tiny-llama-model/1"
 ARTIFACT_SCHEMA = "mindie-vllm-profile-artifacts/1"
 DB_EXPORT_SCHEMA = "mindie-vllm-db-export/1"
 MAX_ARTIFACT_FILES = 20_000
-from ._host_exec import CREATE_NO_WINDOW as _CREATE_NO_WINDOW, kill_windows_process_tree, utf8_python_env
+from mindie_profiler._host_exec import CREATE_NO_WINDOW as _CREATE_NO_WINDOW, kill_windows_process_tree, utf8_python_env
 
 
 def _no_window_kwargs() -> dict[str, int]:

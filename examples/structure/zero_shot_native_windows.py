@@ -5,7 +5,7 @@
   ``kernel_details.csv(.gz)`` timetable under configurable producer roots and
   publish typed, independently keyed observations.  Decode timetables are
   segmented with the maintained
-  :func:`mindie_profiler.decode_segmentation.auto_segment_decode_forwards`;
+  :func:`examples.structure.decode_segmentation.auto_segment_decode_forwards`;
   prefill timetables use the maintained
   :func:`scoped_native_replay.extract_full_observation` mechanism.  Both paths
   are wrapped by one raw streaming scan that keeps device-span versus additive
@@ -67,7 +67,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
-from mindie_profiler.decode_segmentation import auto_segment_decode_forwards
+from decode_segmentation import auto_segment_decode_forwards
 from mindie_profiler.events import (ProfilerQueryError, ProfilerSchemaError,
                                    ProfilerUsageError, SourceRef)
 from mindie_profiler.sources_csv import CsvSource, probe_csv

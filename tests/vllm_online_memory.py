@@ -18,7 +18,10 @@ import json
 from pathlib import Path
 from typing import Any
 
-from .vllm_online_evidence import OnlineEvidenceError
+try:
+    from .vllm_online_evidence import OnlineEvidenceError
+except ImportError:
+    from vllm_online_evidence import OnlineEvidenceError
 
 
 def validate_memory_probe_options(

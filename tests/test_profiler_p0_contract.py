@@ -179,7 +179,6 @@ def test_isolated_inventory_does_not_load_simulation(tmp_path):
         "import sys; "
         f"sys.path.insert(0, {str(repo_root)!r}); "
         "import mindie_profiler; "
-        "import mindie_profiler.modeling_inputs; "
         "from mindie_profiler.cli import main; "
         "assert 'mindie_sim' not in sys.modules; "
         f"inv = mindie_profiler.inventory_profile({str(root)!r}); "

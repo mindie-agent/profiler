@@ -14,12 +14,6 @@ import pytest
 from mindie_profiler import Window, analyze_profile
 from mindie_profiler import anomaly_discovery as ad
 from mindie_profiler import scene_detector as sd
-from mindie_profiler.theoretical_model import (
-    HardwareSpec,
-    KernelInputs,
-    ProviderIdentity,
-    ProviderPrediction,
-)
 
 CORE_CSV = Path(__file__).resolve().parent / "fixtures" / "profiler_core" / "rank_0" / "kernel_details.csv"
 
@@ -82,22 +76,6 @@ def _shifted_core_csv(tmp_path, offsets, *, extra_rows=()):
                 row[columns[name]] = value
             writer.writerow(row)
     return destination.parent.parent
-
-
-class _FixtureProvider:
-    identity = ProviderIdentity("fixture-only-provider", "9.9.9")
-
-    def available(self) -> bool:
-        return True
-
-    def predict(self, request):
-        measured = request.measured_device_ms or 0.01
-        return ProviderPrediction(
-            predicted_ms=measured * 0.8,
-            model_assumptions="fixture-only assumptions",
-            input_signature=request.input_signature,
-            evidence=("fixture:analyze-integration",),
-        )
 
 
 def _windows(steps=(1, 2, 3)):
@@ -492,47 +470,6 @@ def test_analyze_profile_c7_integration_preserves_accounting_and_uses_measured_w
     assert missing_scene["scene_detection"]["uncertainty_reason"] == "missing_explicit_scene_annotation"
 
 
-def test_analyze_profile_optional_modeling_shows_measured_ideal_prediction_and_scope(tmp_path):
-    root = _shifted_core_csv(tmp_path, offsets=(0, 100, 200))
-    baseline = analyze_profile(root, windows=_windows())
-    inputs = KernelInputs(shape=(1, 4, 8), dtype="bf16", layout="ND", op_kind="matmul")
-    report = analyze_profile(
-        root,
-        windows=_windows(),
-        scene={"mode": "inference", "phase": "decode"},
-        model_provider=_FixtureProvider(),
-        model_inputs={"aclnnFlashAttention": inputs},
-        model_hardware=HardwareSpec("fixture-only-npu", 1e12, 1e9),
-    )
-
-    for key in (
-        "wall_ms_p50", "busy_union_ms_p50", "kernel_sum_ms_p50", "exposed_comm_ms_p50",
-        "host_gap_ms_p50", "total_cost_ms_p50", "underfeed_bubble_ratio", "aicpu_exposed_ratio",
-    ):
-        assert report["step_accounting"][key] == baseline["step_accounting"][key]
-
-    hotspot = next(item for item in report["top_hotspot_kernels"] if item["kernel_name"] == "aclnnFlashAttention")
-    alignment = hotspot["modeling_alignment"]
-    assert alignment["status"] == "modeled"
-    assert alignment["measured_device_ms"] == pytest.approx(0.01)
-    assert alignment["ideal_hardware_lower_bound_ms"] is not None
-    assert alignment["ideal_hardware_lower_bound_ms"] > 0
-    assert alignment["model_predicted_ms"] == pytest.approx(0.008)
-    assert alignment["model_provider"] == "fixture-only-provider@9.9.9"
-    assert alignment["model_assumptions"] == "fixture-only assumptions"
-    assert alignment["ideal_assumptions"]
-    assert alignment["scope"]["rank_id"] == "rank_0"
-    assert alignment["scope"]["window_bounds_ns"]
-    assert alignment["model_input_scope"]["shape"] == [1, 4, 8]
-    assert alignment["model_input_scope"]["hardware"] == "fixture-only-npu"
-    assert report["enrichment"]["modeling"]["hotspots_modeled"] == 1
-    assert any(
-        item["modeling_alignment"]["unmodeled_reason"] == "no model inputs supplied for this hotspot"
-        for item in report["top_hotspot_kernels"]
-        if item["kernel_name"] != "aclnnFlashAttention"
-    )
-
-
 def test_analyze_profile_aicpu_finding_uses_overlap_and_preserves_evidence(tmp_path):
     root = _shifted_core_csv(
         tmp_path,
@@ -591,24 +528,7 @@ def test_analyze_profile_epoch_scale_ns_uses_local_origin_for_float_conversion(t
     assert report["top_hotspot_kernels"][0]["modeling_alignment"]["scope"]["window_bounds_ns"][0][0] == origin_ns
     assert report["top_hotspot_kernels"][0]["modeling_alignment"]["scope"]["window_bounds_ns"][0][1] == origin_ns + 60_000
     assert "time_origin_policy" in report
-
-
-def test_analyze_profile_provider_without_inputs_remains_unmodeled(tmp_path):
-    root = _shifted_core_csv(tmp_path, offsets=(0,))
-    report = analyze_profile(
-        root,
-        windows=[Window(0, 60_000, step=4, label="step_4")],
-        model_provider=_FixtureProvider(),
-    )
-
-    assert report["top_hotspot_kernels"]
-    assert all(
-        item["modeling_alignment"]["status"] == "unmodeled"
-        and item["modeling_alignment"]["model_predicted_ms"] is None
-        and "no model inputs supplied" in item["modeling_alignment"]["unmodeled_reason"]
-        for item in report["top_hotspot_kernels"]
-    )
-    assert "model_inputs_missing" in {item["code"] for item in report["limitations"]}
+    assert report["enrichment"]["modeling"] == {"status": "not_run", "reason": "modeling_owned_by_mindie_sim"}
 
 
 def test_aicpu_actual_counters_are_preserved_and_used_as_limitation_evidence():

@@ -274,7 +274,7 @@ def _stream_attention_binding(path: Path, window: Mapping[str, Any] | None, laye
     }
     if not path.is_file() or path.name.endswith(".gz"):
         return binding
-    from mindie_profiler.body_attention_contracts import observed_attention_contract
+    from mindie_profiler.observed_contracts.attention import observed_attention_contract
 
     index: dict[tuple, dict[str, Any]] = {}
     try:

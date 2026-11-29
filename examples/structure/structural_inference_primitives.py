@@ -15,7 +15,7 @@ import math
 import re
 from dataclasses import dataclass, fields, is_dataclass, replace
 from typing import Any, Callable, Mapping, Sequence
-from .classify import classify_event, fold_text
+from mindie_profiler.classify import classify_event, fold_text
 
 STRUCTURAL_INFERENCE_SCHEMA = "mindie-structural-inference/1"
 

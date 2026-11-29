@@ -718,7 +718,5 @@ def main(argv: list[str] | None = None) -> int:
     print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
     return 0 if result["status"] == "ready" else 4
 
-from .repro_mcp import MCP_TOOL_SPECS, call_mcp_tool  # noqa: E402
-
 if __name__ == "__main__":
     raise SystemExit(main())

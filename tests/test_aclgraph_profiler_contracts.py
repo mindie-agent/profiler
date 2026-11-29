@@ -2,7 +2,7 @@
 
 [Role]
   Exercise all NR-S9 `mindie_profiler` surfaces (`aclgraph_dag`, `aclgraph_schema`,
-  `aclgraph_multistream`, `aclgraph_mcp`, and `memory_evidence` service helpers)
+  `aclgraph_multistream`, and `memory_evidence` service helpers)
   without requiring `mindie_knowledge` in the `profiler` repository test suite.
 [Invariants]
   Every MCP response stays <= 250 UTF-8 bytes and <= 250 BPE tokens; invalid
@@ -23,13 +23,6 @@ from dataclasses import fields, replace
 import pytest
 
 from mindie_profiler import aclgraph_multistream as multistream
-from mindie_profiler.aclgraph_mcp import (
-    TOOL_SPECS as ACL_SPECS,
-    aclgraph_diagnose,
-    aclgraph_launch_floor,
-    aclgraph_superkernel,
-    call_tool as acl_call,
-)
 from mindie_profiler.aclgraph_multistream import (
     ACLGraphModelError,
     ACLGraphWrapperModel,
@@ -42,7 +35,6 @@ from mindie_profiler.aclgraph_multistream import (
     diagnose_region,
     effective_launch_floor_us,
 )
-from mindie_profiler.token_budget import envelope_size
 
 BAD_BOOLS = (0, 1, 2, -1, 0.0, 1.0, "", "true", "false", None, [], {}, (True,))
 
@@ -70,46 +62,6 @@ def event_graph(release: float, *, observed: bool = False) -> dict:
         ],
         events=[dict(id="e", record="a", wait="b")],
     )
-
-
-def test_aclgraph_mcp_token_budgets_and_compact_identity() -> None:
-    assert len(ACL_SPECS) == 4
-    acl_calls = [
-        (
-            "aclgraph_diagnose",
-            {
-                "region": {
-                    "name": "n" * 5000,
-                    "branch_a": {"op": "a", "stream_id": 0, "start_us": 0, "end_us": 1},
-                    "branch_b": {"op": "b", "stream_id": 0, "start_us": 0, "end_us": 1},
-                }
-            },
-        ),
-        (
-            "aclgraph_diagnose",
-            {
-                "region": {
-                    "name": "r",
-                    "branch_a": {"op": "AllReduce", "stream_id": 0, "start_us": 0, "end_us": 10},
-                    "branch_b": {"op": "dispatch", "stream_id": 1, "start_us": 0, "end_us": 10},
-                }
-            },
-        ),
-        (
-            "aclgraph_sq_budget",
-            {"captured_batch_sizes": 8, "subgraphs_per_step": 32, "active_streams_per_graph": 16},
-        ),
-        ("aclgraph_superkernel", {"static_decode": True}),
-        ("aclgraph_launch_floor", {"mode": "full"}),
-        ("aclgraph_launch_floor", {"mode": "bad_backend", "superkernel": True}),
-        ("missing", {}),
-    ]
-    for name, arguments in acl_calls:
-        result = acl_call(name, arguments)
-        size = envelope_size(result)
-        assert size["utf8_bytes"] <= 250, (name, size)
-        assert size["token_estimate"] <= 250, (name, size)
-        assert result.get("err") != "EBUDGET"
 
 
 def test_aclgraph_draft_evidence_and_mode_order() -> None:
@@ -163,8 +115,6 @@ def test_multistream_dag_critical_path_and_root_closure() -> None:
     assert result.details["event_count"] == 3
     assert result.details["overlap_us"] == 6
     assert result.details["capture_hazards"] == ()
-    mcp = aclgraph_diagnose(fork_graph())
-    assert mcp["ok"] == 1 and mcp["wall"] == 18 and mcp["net"] == 3
 
 
 def test_records_waits_and_event_forms_are_equivalent() -> None:
@@ -249,7 +199,6 @@ def test_invalid_graph_evidence_fails_closed(bad: str) -> None:
         g["events"] = False
     with pytest.raises(ValueError):
         ParallelRegion.from_mapping(g)
-    assert aclgraph_diagnose(g)["ok"] == 0
 
 
 def test_dependency_serialization_and_release_intervals() -> None:
@@ -329,8 +278,6 @@ def test_nonbinding_event_does_not_override_release_evidence(release: float, obs
     assert actual.details["cross_stream_event_delays_us"] == {}
     assert actual.cause == "insufficient_trace_evidence_for_event_attribution"
     assert actual.evidence_grade == "observed"
-    envelope = aclgraph_diagnose(graph)
-    assert envelope["ok"] == 1 and envelope["grade"] == "observed"
 
 
 @pytest.mark.parametrize("observed", [False, True])
@@ -388,8 +335,6 @@ def test_aclgraph_boolean_parameters_and_dataclass_fields_reject_non_bools(bad: 
     for fn, args in (
         (multistream.check_superkernel_eligibility, ()),
         (multistream.effective_launch_floor_us, ("full",)),
-        (aclgraph_launch_floor, ()),
-        (aclgraph_superkernel, ()),
     ):
         bool_params = [
             p.name
@@ -400,9 +345,5 @@ def test_aclgraph_boolean_parameters_and_dataclass_fields_reject_non_bools(bad: 
             options: dict[str, object] = {flag: bad}
             if fn is multistream.check_superkernel_eligibility:
                 options.setdefault("static_decode", True)
-            if fn.__module__.endswith("_mcp"):
-                res = fn(*args, **options)
-                assert res["ok"] == 0 and res["err"] == "EARGS"
-            else:
-                with pytest.raises(ValueError, match=flag):
-                    fn(*args, **options)
+            with pytest.raises(ValueError, match=flag):
+                fn(*args, **options)

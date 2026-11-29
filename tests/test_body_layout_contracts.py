@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from mindie_profiler.body_layout_contracts import (
+from mindie_profiler.observed_contracts.vocabulary import (
     observed_layout_contract, layout_contract_diagnostic, layout_contract_scope,
 )
 from mindie_profiler.normalized import kernel_rows

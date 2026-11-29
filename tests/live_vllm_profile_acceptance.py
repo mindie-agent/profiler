@@ -45,7 +45,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from mindie_profiler.collect import ProfileController, profile_window_from_serve_args
-from mindie_profiler.vllm_online_evidence import (
+from tests.vllm_online_evidence import (
     OnlineEvidenceError,
     build_vllm_argv,
     completion_payload,
@@ -60,7 +60,7 @@ from mindie_profiler.vllm_online_evidence import (
     write_json_atomic,
     write_tiny_llama_model,
 )
-from mindie_profiler.vllm_online_memory import (
+from tests.vllm_online_memory import (
     MEMORY_REQUIRED_PHASES,
     classify_online_status,
     partial_result_limitations,
