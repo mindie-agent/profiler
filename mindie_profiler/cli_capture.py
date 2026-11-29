@@ -45,6 +45,15 @@ from .collect import (
     profile_window_from_serve_args,
 )
 from .events import ProfilerUsageError
+from .lease_receipt import (
+    LEASE_USAGE_EXIT_CODE,
+    LeaseReceiptError,
+    add_lease_arguments,
+    apply_lease_env,
+    lease_receipt_metadata,
+    parse_phy_id_list,
+    resolve_lease_overlay,
+)
 from .native_capture import capture_profile, prepare_standby_session
 from .native_capture_shm import AICORE_METRICS_MAP
 from .report import write_report
@@ -287,12 +296,39 @@ def build_capture_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cleanup-grace-s", type=float, default=10.0)
     parser.add_argument("--outer-timeout-s", type=float, default=None)
     parser.add_argument("--top", type=int, default=12, help="hotspot rows retained per worker")
+    add_lease_arguments(parser)
     parser.add_argument(
         "command",
         nargs=argparse.REMAINDER,
         help="target command after '--' (launch mode)",
     )
     return parser
+
+
+def _build_capture_extra_env(
+    args: argparse.Namespace,
+    lease_overlay: Mapping[str, Any] | None,
+) -> dict[str, str]:
+    if lease_overlay is not None:
+        return apply_lease_env({}, lease_overlay)
+    extra: dict[str, str] = {}
+    phy_raw = args.allowed_phy_ids if args.allowed_phy_ids is not None else args.devices
+    if phy_raw is not None:
+        phy_str = ",".join(str(x) for x in parse_phy_id_list(phy_raw))
+        extra["ASCEND_RT_VISIBLE_DEVICES"] = phy_str
+        extra["MINDIE_ALLOWED_PHY_IDS"] = phy_str
+        extra["MINDIE_BENCH_ALLOWED_PHY_IDS"] = phy_str
+    if args.fence_token is not None:
+        extra["MINDIE_FENCE_TOKEN"] = str(args.fence_token)
+    if args.master_addr:
+        extra["MASTER_ADDR"] = str(args.master_addr).strip()
+    if args.master_port is not None:
+        extra["MASTER_PORT"] = str(args.master_port)
+    if args.nnodes is not None:
+        extra["NNODES"] = str(args.nnodes)
+    if args.node_rank is not None:
+        extra["NODE_RANK"] = str(args.node_rank)
+    return extra
 
 
 def main(argv: Sequence[str]) -> int:
@@ -302,6 +338,16 @@ def main(argv: Sequence[str]) -> int:
     args = build_capture_parser().parse_args(raw)
     if args.shim_lru_max < 1:
         raise ProfilerUsageError("--shim-lru-max must be a positive integer")
+    try:
+        lease_overlay = resolve_lease_overlay(args)
+        if lease_overlay is None and args.allowed_phy_ids is not None:
+            parse_phy_id_list(args.allowed_phy_ids)
+        if lease_overlay is None and args.devices is not None:
+            parse_phy_id_list(args.devices, field_name="--devices")
+    except LeaseReceiptError as exc:
+        print(f"mindie-profiler capture: {exc}", file=sys.stderr)
+        return LEASE_USAGE_EXIT_CODE
+    extra_env = _build_capture_extra_env(args, lease_overlay)
     cmd = list(args.command or [])
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
@@ -319,15 +365,20 @@ def main(argv: Sequence[str]) -> int:
             shm_dir=args.shm_dir,
             cache_root=args.cache_root,
         )
+        if extra_env:
+            payload["inject_env"] = {**(payload.get("inject_env") or {}), **extra_env}
+        if lease_overlay is not None:
+            payload["lease"] = lease_receipt_metadata(lease_overlay)
         if args.output:
             write_report(payload, args.output)
-            print(
-                json.dumps(
-                    {"output": args.output, "status": payload["status"], "session_id": payload["session_id"]},
-                    ensure_ascii=False,
-                    sort_keys=True,
-                )
-            )
+            prep_summary: dict[str, Any] = {
+                "output": args.output,
+                "status": payload["status"],
+                "session_id": payload["session_id"],
+            }
+            if lease_overlay is not None:
+                prep_summary["lease"] = payload["lease"]
+            print(json.dumps(prep_summary, ensure_ascii=False, sort_keys=True))
         else:
             print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
         return 0
@@ -339,12 +390,11 @@ def main(argv: Sequence[str]) -> int:
             "capture requires either '-- <command...>' (launch mode), '--attach <id>', or '--prepare-session <id>'"
         )
 
-    # P2-Merge hook: resolve_lease_overlay(args) and apply_lease_env(extra_env, overlay)
     report = capture_profile(
         command=cmd if cmd else None,
         attach_session_id=args.attach_session_id,
         output_dir=args.output_dir,
-        output=args.output,
+        output=None if lease_overlay is not None else args.output,
         gear=args.gear,
         cann_root=args.cann_root,
         shm_dir=args.shm_dir,
@@ -366,22 +416,24 @@ def main(argv: Sequence[str]) -> int:
         cleanup_grace_s=args.cleanup_grace_s,
         outer_timeout_s=args.outer_timeout_s,
         top_n=args.top,
+        extra_env=extra_env or None,
     )
+    if lease_overlay is not None:
+        report["lease"] = lease_receipt_metadata(lease_overlay)
+        if args.output:
+            write_report(report, args.output)
     if args.output:
-        print(
-            json.dumps(
-                {
-                    "output": args.output,
-                    "schema_version": report["schema_version"],
-                    "status": report["status"],
-                    "gear": report["gear"],
-                    "worker_count": report["worker_count"],
-                    "transient_contaminated": report["transient_contaminated"],
-                },
-                ensure_ascii=False,
-                sort_keys=True,
-            )
-        )
+        summary: dict[str, Any] = {
+            "output": args.output,
+            "schema_version": report["schema_version"],
+            "status": report["status"],
+            "gear": report["gear"],
+            "worker_count": report["worker_count"],
+            "transient_contaminated": report["transient_contaminated"],
+        }
+        if lease_overlay is not None:
+            summary["lease"] = report["lease"]
+        print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
     else:
         print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
     return 0 if report["status"] == "completed" else 1

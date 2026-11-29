@@ -37,7 +37,7 @@ from .events import (
     Window,
 )
 
-__version__ = "0.5.17"
+__version__ = "0.5.18"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ADVISOR_SCHEMA": (".advisor_rules", "ADVISOR_SCHEMA"),

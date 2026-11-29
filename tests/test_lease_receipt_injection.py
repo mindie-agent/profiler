@@ -21,7 +21,7 @@ from typing import Any
 
 import pytest
 
-from mindie_profiler import fabric_probe, lease_receipt, repro_op
+from mindie_profiler import cli_capture, fabric_probe, lease_receipt, native_capture, repro_op
 from mindie_profiler.__main__ import main as profiler_main
 from mindie_profiler.bench import abi, campaign_runner, observations, pr_overlay
 from mindie_profiler.bench import main as bench_main
@@ -701,6 +701,149 @@ def test_bench_subcommands_lease_injection_and_fail_closed(
         == 2
     )
     capsys.readouterr()
+
+
+def test_capture_cli_lease_env_injection_and_fail_closed(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    receipt = _make_gang_receipt(allowed_phy_ids=[2, 3], ascend_rt_visible_devices="2,3")
+    lease_path = tmp_path / "capture_lease.json"
+    lease_path.write_text(json.dumps(receipt), encoding="utf-8")
+
+    # 1. Real launch-mode child subprocess receives all lease + Gang env vars via capture_profile.
+    fake_root = tmp_path / "fake_cann"
+    fake_root.mkdir(parents=True, exist_ok=True)
+    fake_so = fake_root / "libdummy.so"
+    fake_so.write_bytes(b"")
+    fake_install = native_capture.Cann9Installation(
+        cann_root=fake_root,
+        arch="aarch64",
+        arch_dir=fake_root,
+        version="9.2.1",
+        major_version=9,
+        minor_version=2,
+        innerversion="V100",
+        acl_include_dir=fake_root,
+        mspti_include_dir=fake_root,
+        libascendcl_so=fake_so,
+        libmsprofiler_so=fake_so,
+        libmspti_so=fake_so,
+        msprof_bin=fake_so,
+    )
+    orig_build_preload = native_capture.build_preload_env
+
+    def _safe_preload_env(install, shim_so, shm_path, *, gear_code, base_env=None):
+        env = orig_build_preload(install, shim_so, shm_path, gear_code=gear_code, base_env=base_env)
+        env.pop("LD_PRELOAD", None)
+        return env
+
+    monkeypatch.setattr(native_capture, "discover_cann9", lambda *_a, **_kw: fake_install)
+    monkeypatch.setattr(native_capture, "ensure_capture_shim_binary", lambda *_a, **_kw: fake_so)
+    monkeypatch.setattr(native_capture, "build_preload_env", _safe_preload_env)
+
+    env_dump = tmp_path / "capture_child_env.json"
+    child_script = tmp_path / "child_env_probe.py"
+    child_script.write_text(
+        "import json, os\n"
+        f"with open({str(env_dump)!r}, 'w', encoding='utf-8') as fh:\n"
+        "    json.dump({\n"
+        "        'ASCEND_RT_VISIBLE_DEVICES': os.environ.get('ASCEND_RT_VISIBLE_DEVICES'),\n"
+        "        'MINDIE_LEASE_ID': os.environ.get('MINDIE_LEASE_ID'),\n"
+        "        'MINDIE_FENCE_TOKEN': os.environ.get('MINDIE_FENCE_TOKEN'),\n"
+        "        'MINDIE_COORDINATION_EPOCH': os.environ.get('MINDIE_COORDINATION_EPOCH'),\n"
+        "        'MINDIE_ALLOWED_PHY_IDS': os.environ.get('MINDIE_ALLOWED_PHY_IDS'),\n"
+        "        'MINDIE_BENCH_ALLOWED_PHY_IDS': os.environ.get('MINDIE_BENCH_ALLOWED_PHY_IDS'),\n"
+        "        'LOCAL_RANK': os.environ.get('LOCAL_RANK'),\n"
+        "        'MASTER_ADDR': os.environ.get('MASTER_ADDR'),\n"
+        "        'MASTER_PORT': os.environ.get('MASTER_PORT'),\n"
+        "        'NNODES': os.environ.get('NNODES'),\n"
+        "        'NODE_RANK': os.environ.get('NODE_RANK'),\n"
+        "    }, fh)\n",
+        encoding="utf-8",
+    )
+    cap_out = tmp_path / "capture_report.json"
+    cli_capture.main(
+        [
+            "--output-dir",
+            str(tmp_path / "cap_run"),
+            "--shm-dir",
+            str(tmp_path / "cap_shm"),
+            "--output",
+            str(cap_out),
+            "--warmup-timeout-s",
+            "2.0",
+            "--capture-timeout-s",
+            "1.0",
+            "--cleanup-grace-s",
+            "0.2",
+            "--lease-file",
+            str(lease_path),
+            "--",
+            sys.executable,
+            str(child_script),
+        ]
+    )
+    cli_summary = json.loads(capsys.readouterr().out)
+    assert cli_summary["lease"]["lease_id"] == "lease-gang-002"
+    assert cli_summary["lease"]["fence_token"] == 99
+    saved_report = json.loads(cap_out.read_text(encoding="utf-8"))
+    assert saved_report["lease"]["lease_id"] == "lease-gang-002"
+    assert saved_report["lease"]["allowed_phy_ids"] == [2, 3]
+    child_env = json.loads(env_dump.read_text(encoding="utf-8"))
+    assert child_env == {
+        "ASCEND_RT_VISIBLE_DEVICES": "2,3",
+        "MINDIE_LEASE_ID": "lease-gang-002",
+        "MINDIE_FENCE_TOKEN": "99",
+        "MINDIE_COORDINATION_EPOCH": "3",
+        "MINDIE_ALLOWED_PHY_IDS": "2,3",
+        "MINDIE_BENCH_ALLOWED_PHY_IDS": "2,3",
+        "LOCAL_RANK": "0",
+        "MASTER_ADDR": "192.0.2.10",
+        "MASTER_PORT": "30123",
+        "NNODES": "2",
+        "NODE_RANK": "1",
+    }
+
+    # 2. --prepare-session injects lease env into inject_env and attaches lease provenance.
+    rc_prep = cli_capture.main(
+        [
+            "--prepare-session",
+            "lease_prep_sess",
+            "--output-dir",
+            str(tmp_path / "prep_out"),
+            "--shm-dir",
+            str(tmp_path / "cap_shm"),
+            "--lease-json",
+            json.dumps(receipt),
+        ]
+    )
+    assert rc_prep == 0
+    prep_payload = json.loads(capsys.readouterr().out)
+    assert prep_payload["status"] == "standby_ready"
+    assert prep_payload["lease"]["lease_id"] == "lease-gang-002"
+    assert prep_payload["inject_env"]["ASCEND_RT_VISIBLE_DEVICES"] == "2,3"
+    assert prep_payload["inject_env"]["MINDIE_LEASE_ID"] == "lease-gang-002"
+    assert prep_payload["inject_env"]["MINDIE_FENCE_TOKEN"] == "99"
+    assert prep_payload["inject_env"]["MASTER_ADDR"] == "192.0.2.10"
+    assert prep_payload["inject_env"]["NNODES"] == "2"
+
+    # 3. Fail-closed exit code 2 on conflicting overrides / malformed lease before capture_profile runs.
+    def _must_not_run(*_a, **_kw):
+        raise AssertionError("capture_profile must not run when lease conflicts")
+
+    monkeypatch.setattr(cli_capture, "capture_profile", _must_not_run)
+    for bad_argv in (
+        ["--lease-file", str(lease_path), "--allowed-phy-ids", "0,1", "--", "echo", "hi"],
+        ["--lease-file", str(lease_path), "--devices", "6,7", "--", "echo", "hi"],
+        ["--lease-file", str(lease_path), "--fence-token", "7", "--", "echo", "hi"],
+        ["--lease-file", str(lease_path), "--nnodes", "4", "--", "echo", "hi"],
+        ["--lease-file", str(lease_path), "--lease-json", json.dumps(receipt), "--", "echo", "hi"],
+        ["--lease-json", "{malformed", "--", "echo", "hi"],
+    ):
+        assert profiler_main(["capture", *bad_argv]) == 2
+        assert capsys.readouterr().err.strip()
 
 
 # ---------------------------------------------------------------------------

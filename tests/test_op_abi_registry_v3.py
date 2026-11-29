@@ -40,7 +40,8 @@ import sys
 import pytest
 
 from mindie_profiler.__main__ import main as profiler_main
-from mindie_profiler import cli_advisor, op_api_paging, op_api_registry as registry
+from mindie_profiler import cli_advisor, op_api_paging, op_api_registry as registry, repro_op
+from mindie_profiler.events import ProfilerUsageError
 from mindie_profiler.bench import abi as bench_abi, operators as bench_operators
 from mindie_profiler.repro_preconditions import (
     SUPPORTED_PRECONDITION_KINDS,
@@ -285,3 +286,72 @@ def test_advisor_preconditions_and_dev_zero_ctx_isolation():
         check=True,
     )
     assert json.loads(proc.stdout)["leaked"] == []
+
+
+def test_repro_op_abi_id_lookup_and_repro_recipe_resolution(capsys):
+    rope_entry = registry.catalog_entry("aclnnApplyRotaryPosEmbV2")
+    assert rope_entry is not None
+    rope_abi_id = rope_entry["abi_id"]
+
+    # 1. Direct programmatic lookup by C-ABI abi_id and builder abi_id
+    resolved_op = repro_op.resolve_repro_entry_by_abi_id(rope_abi_id)
+    assert resolved_op["kind"] == "operator"
+    assert resolved_op["name"] == "aclnnApplyRotaryPosEmbV2"
+    assert resolved_op["abi_id"] == rope_abi_id
+    assert resolved_op["repro_recipe"]["status"] == "ready"
+
+    resolved_builder = repro_op.resolve_repro_entry_by_abi_id("builder.grouped_matmul")
+    assert resolved_builder["kind"] == "builder"
+    assert resolved_builder["abi_id"] == "builder.grouped_matmul"
+    assert resolved_builder["catalog_operator"] == "aclnnGroupedMatmulV4"
+    assert resolved_builder["catalog_repro_recipe"]["status"] == "ready"
+
+    with pytest.raises(ProfilerUsageError, match="unknown_abi_id"):
+        repro_op.resolve_repro_entry_by_abi_id("sha256:0000000000000000")
+
+    # 2. CLI `repro-op --abi-id <id>` returns repro_recipe from unified v3 registry and fails closed on unknown
+    assert profiler_main(["repro-op", "--abi-id", rope_abi_id]) == 0
+    cli_op = json.loads(capsys.readouterr().out)
+    assert cli_op["abi_id"] == rope_abi_id
+    assert cli_op["name"] == "aclnnApplyRotaryPosEmbV2"
+    assert cli_op["repro_recipe"]["call"] == rope_entry["repro_recipe"]["call"]
+
+    assert profiler_main(["repro-op", "--abi-id", "builder.grouped_matmul"]) == 0
+    cli_builder = json.loads(capsys.readouterr().out)
+    assert cli_builder["abi_id"] == "builder.grouped_matmul"
+    assert cli_builder["catalog_operator"] == "aclnnGroupedMatmulV4"
+    assert cli_builder["catalog_repro_recipe"]["status"] == "ready"
+
+    assert profiler_main(["repro-op", "--abi-id", "builder.does_not_exist"]) == 2
+    assert "unknown_abi_id" in capsys.readouterr().err
+
+    # 3. Raw occurrence row keyed ONLY by abi_id resolves through lookup_by_abi_id and emits runnable repro.py
+    raw_by_abi = {
+        "abi_id": rope_abi_id,
+        "cann_version": "9.0",
+        "input_shapes": ["[4,8,128]"] * 4,
+        "input_names": ["query_ref", "key_ref", "cos", "sin"],
+        "input_dtypes": ["BF16"] * 4,
+        "input_formats": ["ND"] * 4,
+        "attrs": {"layout": 1, "rotary_mode": "half"},
+    }
+    generated = repro_op.generate_single_op_reproducer(raw_by_abi)
+    assert generated["status"] == "ready"
+    assert generated["syntax_ok"] is True
+    assert generated["api"] == "aclnnApplyRotaryPosEmbV2"
+    assert generated["manifest"]["catalog_abi_id"] == rope_abi_id
+
+    # 4. Compact binding without embedded `repro` resolves `repro_recipe` via resolve_repro_recipe(catalog_abi_id)
+    bound = registry.bind_captured_occurrence(
+        {**raw_by_abi, "op_type": "aclnnApplyRotaryPosEmbV2"}
+    )
+    compact_bound = {**bound, "repro": {}}
+    from_registry_recipe = repro_op.generate_single_op_reproducer(compact_bound)
+    assert from_registry_recipe["status"] == "ready"
+    assert from_registry_recipe["api"] == "aclnnApplyRotaryPosEmbV2"
+
+    # 5. Explicit op_type paired with mismatched abi_id still fails closed (no silent override)
+    with pytest.raises(ProfilerUsageError):
+        repro_op.generate_single_op_reproducer(
+            {**raw_by_abi, "op_type": "aclnnApplyRotaryPosEmbV2", "abi_id": "sha256:deadbeef"}
+        )

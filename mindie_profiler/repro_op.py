@@ -342,6 +342,12 @@ def _compact_occurrence(binding: dict[str, Any]) -> dict[str, Any]:
     if not allocations:
         raise ProfilerUsageError("repro-op found no active tensor slots")
     recipe = dict(binding.get("repro") or {})
+    if not recipe and identity.get("catalog_abi_id"):
+        from .op_api_registry import resolve_repro_recipe
+
+        resolved_recipe = resolve_repro_recipe(str(identity["catalog_abi_id"]))
+        if isinstance(resolved_recipe, Mapping):
+            recipe = dict(resolved_recipe.get("repro_recipe") or {})
     if (not recipe.get("supported") or binding.get("repro_status") != "ready"
             or not binding.get("repro_supported")):
         reason = (recipe.get("unsupported_reason")
@@ -453,6 +459,49 @@ def _render(occurrence: dict[str, Any], *, warmup: int, iters: int, flush_mb: in
     _LAST_VERIFIED_SCRIPT[0] = rendered
     return rendered
 
+def resolve_repro_entry_by_abi_id(
+    abi_id: str,
+    *,
+    cann_version: str | None = None,
+    path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Resolve one unified v3 registry entry and its ``repro_recipe`` by exact ``abi_id``."""
+    from .op_api_registry import lookup_by_abi_id, resolve_repro_recipe
+
+    found = lookup_by_abi_id(abi_id, path=path)
+    if found is None:
+        raise ProfilerUsageError(
+            f"unknown_abi_id: {abi_id!r} not found in ascend_op_abi_registry.json"
+        )
+    resolved = resolve_repro_recipe(abi_id, cann_version=cann_version, path=path)
+    if resolved is None:
+        raise ProfilerUsageError(
+            f"unknown_abi_id: {abi_id!r} has no resolvable repro_recipe"
+        )
+    return resolved
+
+
+def _bind_raw_row(
+    row: Mapping[str, Any],
+    *,
+    cann_version: str | None = None,
+) -> dict[str, Any]:
+    from .op_api_registry import bind_captured_occurrence, lookup_by_abi_id
+
+    candidate: Mapping[str, Any] = row
+    raw_abi_id = str(row.get("abi_id") or "").strip()
+    if not operator_name(row) and raw_abi_id:
+        found = lookup_by_abi_id(raw_abi_id)
+        if found is not None and found.get("linked_operator"):
+            patched = dict(row)
+            patched["op_type"] = found["linked_operator"]
+            linked_entry = found.get("linked_entry")
+            if isinstance(linked_entry, Mapping) and linked_entry.get("abi_id"):
+                patched["abi_id"] = linked_entry["abi_id"]
+            candidate = patched
+    return bind_captured_occurrence(candidate, cann_version=cann_version)
+
+
 def generate_single_op_reproducer(
     bound_occurrence: dict[str, Any], *, output_path: str | Path | None = None,
     output_dir: str | Path | None = None, warmup: int = 10, iters: int = 50,
@@ -473,10 +522,9 @@ def generate_single_op_reproducer(
     if not 0 < max_cv_pct <= 100:
         raise ProfilerUsageError("repro-op requires 0 < max_cv_pct <= 100")
     if (isinstance(bound_occurrence, Mapping) and bound_occurrence.get("schema") != BINDING_SCHEMA
-            and any(k in bound_occurrence for k in ("op_type", "operator", "name", "kind", "input_shapes", "output_shapes"))):
-        from .op_api_registry import bind_captured_occurrence
+            and any(k in bound_occurrence for k in ("abi_id", "op_type", "operator", "name", "kind", "input_shapes", "output_shapes"))):
         eff_ver = cann_version or str(bound_occurrence.get("cann_version") or bound_occurrence.get("cann_release") or "").strip() or None
-        bound_occurrence = bind_captured_occurrence(bound_occurrence, cann_version=eff_ver)
+        bound_occurrence = _bind_raw_row(bound_occurrence, cann_version=eff_ver)
     occurrence = _compact_occurrence(bound_occurrence)
     if cann_version and occurrence.get("cann_version") and occurrence["cann_version"] != cann_version:
         raise ProfilerUsageError(f"cann_version mismatch: {occurrence['cann_version']} != {cann_version}")
@@ -607,8 +655,6 @@ def _row_uid(run_id: str, row: dict[str, Any], raw_index: int) -> str:
     return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 def _row_from_args(args: argparse.Namespace) -> tuple[dict[str, Any], int | None, str | None]:
-    from .op_api_registry import bind_captured_occurrence
-
     version = getattr(args, "version", None)
     if args.row:
         payload = bounded_mapping(load_cli_json(args.row), "row")
@@ -618,7 +664,7 @@ def _row_from_args(args: argparse.Namespace) -> tuple[dict[str, Any], int | None
             return payload, None, str(Path(args.row))
         if version is None and isinstance(payload, dict):
             version = str(payload.get("cann_version") or payload.get("cann_release") or "").strip() or None
-        return (bind_captured_occurrence(payload, cann_version=version),
+        return (_bind_raw_row(payload, cann_version=version),
                 None, str(Path(args.row)))
     payload = load_cli_json(args.capture)
     if isinstance(payload, Mapping):
@@ -688,7 +734,7 @@ def _row_from_args(args: argparse.Namespace) -> tuple[dict[str, Any], int | None
         index, selected = 0, rows[0]
     else:
         raise ProfilerUsageError("capture has multiple rows; use --occurrence-index")
-    return (bind_captured_occurrence(selected, cann_version=version), index, str(Path(args.capture)))
+    return (_bind_raw_row(selected, cann_version=version), index, str(Path(args.capture)))
 
 def _build_repro_run_env(
     args: argparse.Namespace,
@@ -801,6 +847,7 @@ def main(argv: list[str] | None = None) -> int:
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--row", help="bound occurrence JSON or one raw capture row")
     source.add_argument("--capture", help="capture.json / op_summary export")
+    source.add_argument("--abi-id", default=None, help="exact registry abi_id (sha256:... or builder.<id>) to resolve repro_recipe from ascend_op_abi_registry.json")
     parser.add_argument("--op-name", default=None, help="exact operator API or kernel name filter")
     parser.add_argument("--occurrence-index", type=int, default=None, help="zero-based row index inside --capture")
     parser.add_argument("--op-uid", default=None, help="immutable (run,rank,step,stream,raw_index,abi) selector")
@@ -826,6 +873,22 @@ def main(argv: list[str] | None = None) -> int:
     except LeaseReceiptError as exc:
         print(f"mindie-profiler repro-op: {exc}", file=sys.stderr)
         return LEASE_USAGE_EXIT_CODE
+    if args.abi_id is not None:
+        try:
+            resolved = resolve_repro_entry_by_abi_id(args.abi_id, cann_version=args.version)
+        except ProfilerUsageError as exc:
+            print(f"mindie-profiler repro-op: {exc}", file=sys.stderr)
+            return LEASE_USAGE_EXIT_CODE
+        abi_payload: dict[str, Any] = dict(resolved)
+        if lease_overlay is not None:
+            abi_payload["lease"] = lease_receipt_metadata(lease_overlay)
+        if args.output:
+            from .report import write_report
+
+            write_report(abi_payload, args.output)
+        else:
+            print(json.dumps(abi_payload, ensure_ascii=False, sort_keys=True))
+        return 0
     binding, index, source_path = _row_from_args(args)
     try:
         if args.dry_run and not args.run:

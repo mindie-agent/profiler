@@ -59,3 +59,24 @@ def test_inspect_op_abi_and_aclgraph_cli_wiring(capsys, tmp_path):
     assert floor_card["ok"] == 1
     assert floor_card["r"] == "launch-floor"
     assert floor_card["mode"] == "full"
+
+
+def test_version_consistency_matches_pyproject(capsys):
+    from pathlib import Path
+    import tomllib
+    import mindie_profiler
+
+    pyproject = tomllib.loads(
+        (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    expected = pyproject["project"]["version"]
+    assert expected == "0.5.18"
+    assert pyproject["project"]["dependencies"] == ["ijson>=3.2,<4"]
+    assert mindie_profiler.__version__ == expected
+
+    assert main(["--version"]) == 0
+    assert capsys.readouterr().out.strip() == f"mindie-profiler {expected}"
+
+    assert main(["version", "--json"]) == 0
+    ver_payload = json.loads(capsys.readouterr().out)
+    assert ver_payload["version"] == expected

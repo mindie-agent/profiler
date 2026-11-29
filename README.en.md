@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Release-v0.5.17-blue" alt="Release v0.5.17">
+  <img src="https://img.shields.io/badge/Release-v0.5.18-blue" alt="Release v0.5.18">
   <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python 3.11+">
   <img src="https://img.shields.io/badge/Interface-CLI%20%7C%20Python%20API%20%7C%20C7%20JSON-00ADD8" alt="CLI | Python API | C7 JSON">
   <img src="https://img.shields.io/badge/Target-Ascend%20NPU%20(A2%20%2F%20A3%20%2F%20A5)-FF6B00" alt="Ascend NPU">
@@ -34,20 +34,20 @@ When tuning LLM inference (`vLLM-Ascend`, `MindIE` multi-node `DP × TP × EP`) 
 
 `mindie-profiler` (`mindie_profiler`) turns Ascend performance analysis into a **in-place, read-only deterministic accounting CLI and Python library**:
 
-- **In-place read-only analysis of all Ascend profiler artifacts**: Directly inspects `ascend_pytorch_profiler_*.db` (`output.db`), `step_trace_time.csv`, `kernel_details.csv`, `op_summary.csv`, `operator_memory.csv`, `memory_record.csv`, and streaming `trace_view.json` without uploading gigabytes of raw trace files into the LLM context window.
+- **In-place read-only analysis of all Ascend profiler artifacts**: `analyze`, `correlate`, and `sql` enforce triple read-only SQLite locks (`mode=ro` + `PRAGMA query_only=ON` + SQLite Authorizer) on `ascend_pytorch_profiler_*.db` (`output.db`) and read `step_trace_time.csv`, `kernel_details.csv`, `op_summary.csv`, `operator_memory.csv`, and `memory_record.csv` directly without uploading gigabytes of raw traces into the LLM context window; `inventory`, `kernels`, and `research camodel` stream `trace_view.json` read-only via `ijson` without writing any SQLite sidecar index (`analyze` never reads `trace_view.json` directly).
 - **Nanosecond Interval Union Accounting**: Computes exact integer-nanosecond interval unions and differences to separate window span (`observed_event_span_ms`), true union device busy time (`device_busy_union_ms`), summed stream activity (`device_activity_sum_ms`), and uncovered gaps (`device_uncovered_ms`) — preventing multi-stream overlap from exceeding 100% of wall time and excluding boundary-clipped kernels (`clipped_event_count`) from single-call P50/P90/Max distributions.
 - **Shape-Preserving Hotspots & Dominant Bottleneck Classification**: Aggregates hotspots by `(rank_id, semantic_block, kernel_name, input_shapes, input_dtypes, input_formats)` and classifies dominant bottlenecks into `compute_bound`, `memory_bound`, `communication_bound`, `host_launch_bound`, `stream_sync_bound`, and `idle_gap`.
 - **Shared `mindie-sim` Structure Mapping & Automatic Forward Segmentation (`mindie-model-structure/1`)**: Consumes `mindie-sim`'s model graph and fused subgraph boundaries via `analyze --structure` to map measured device events onto model layers, structural blocks (Attention / MLA / GDN / KDA / MoE / mHC), and isomorphic operator cohorts (`cohorts`), while automatically segmenting Decode and Prefill forward passes (`auto_segment_decode_forwards`). See the [Structure Attribution & Validation Guide](examples/structure/README.md).
 
 ```mermaid
 flowchart LR
-    Artifacts["📂 Remote Ascend Profiling Artifacts<br/>(output.db / kernel_details.csv /<br/>operator_memory.csv / trace_view.json)"]
+    Artifacts["📂 Remote Ascend Profiling Artifacts<br/>(output.db / kernel_details.csv /<br/>operator_memory.csv / .safetensors)"]
     CLI["🔬 mindie-profiler<br/>(In-Place Read-Only CLI & Python API)"]
     Union["⏱️ Nanosecond Interval Union Engine<br/>(Multi-Stream Dedup / Host-Device Join /<br/>P0-P4 Memory / A-B Comparability)"]
     C7["📄 mindie-profile-summary/1<br/>(Compact C7 JSON / Bottlenecks / Diffs)"]
     Consumer["🤖 AI Coding Agent<br/>(Diagnosis / Explicit Attribution / Verification)"]
 
-    Artifacts -->|"mode=ro in-place scan"| CLI
+    Artifacts -->|"Triple read-only SQLite lock"| CLI
     CLI -->|"Explicit step / time window"| Union
     Union -->|"Structured JSON (a few KB)"| C7
     C7 -->|"Zero multi-GB trace transfer"| Consumer
@@ -73,7 +73,7 @@ If you are an AI Agent receiving the prompt above, follow these steps to install
    - Install the standalone release wheel (recommended for production):
      ```bash
      uv pip install \
-       https://github.com/mindie-agent/profiler/releases/download/v0.5.17/mindie_profiler-0.5.17-py3-none-any.whl
+       https://github.com/mindie-agent/profiler/releases/download/v0.5.18/mindie_profiler-0.5.18-py3-none-any.whl
      ```
    - Or install the latest development version from `main`:
      ```bash
@@ -95,38 +95,41 @@ If you are an AI Agent receiving the prompt above, follow these steps to install
 
 ## Core Capabilities & CLI Reference
 
-`mindie-profiler` (equivalent to `python3 -m mindie_profiler`) provides **10 core profiling and hardware-calibration capabilities** covering the full lifecycle from bounded capture and artifact discovery to nanosecond accounting, Host-Device correlation, guarded SQL queries, memory attribution, A/B comparison, cluster fabric calibration, standalone device/PR benchmarking, and simulator export:
+`mindie-profiler` (equivalent to `python3 -m mindie_profiler`) provides **11 core profiling, diagnostic, and hardware-calibration capabilities** covering the full lifecycle from bounded capture and artifact discovery to nanosecond accounting, Host-Device correlation, triple-locked SQL queries, memory attribution & zero-tensor-I/O weight inspection, pure-CPU `ACLGraph` rules, unified v3 operator ABI inspection & reproducer generation, A/B comparison, cluster fabric calibration, and standalone silicon benchmarking:
 
 | Subcommand / Entrypoint | What It Does | Supported Artifact Inputs | Output Schema / Key Deliverables |
 | --- | --- | --- | --- |
 | **`inventory`**<br/>`mindie-profiler inventory` | **In-place artifact discovery**: Lists rank directories, DB/CSV/Trace candidates, SQLite tables, native step / MSTX windows, and capture span in seconds without hashing multi-GB files by default | Profiling root dir, rank dir, `.db`, `kernel_details.csv`, `trace_view.json` | Inventory JSON with `rank_count`, `ranks`, `candidates`, `step_windows`, and `limitations` |
-| **`analyze`**<br/>`mindie-profiler analyze` | **Explicit-window nanosecond accounting & source-hash supply certification**: Computes multi-stream union busy time, semantic blocks, execution engines, and shape/dtype/format variant hotspots over `--step-window`, `--window`, `--steps-file`, or `--full-range`, with source-hash C7 issue-law certification via `analyze_profile(..., implementation_evidence=...)` or same-capture `status.json` `"implementation"` | `ascend_pytorch_profiler_*.db` (`output.db`), `step_trace_time.csv`, `kernel_details.csv`, `op_summary.csv`, same-capture `status.json` | `mindie-profile-summary/1` (C7 JSON with `step_accounting`, `hotspots`, bottleneck breakdown, and `mindie-profiler-measured-supply/1`) |
-| **`correlate`**<br/>`mindie-profiler correlate` | **Host-Device async launch correlation**: Joins `PYTORCH_API` / `MSTX_EVENTS` $\to$ `CANN_API` $\to$ `CONNECTION_IDS` $\to$ `TASK` / `COMPUTE_TASK_INFO`, flags ambiguous `ACLGraph` replay task IDs, and inspects device idle gaps | Profiling root or rank directory containing an Ascend SQLite `.db` | Correlation JSON with `host.matched_task_count`, `aclgraph.ambiguous_count`, and `device_gaps` |
-| **`compare`**<br/>`mindie-profiler compare` | **Baseline vs. candidate A/B diff**: Compares two C7 summaries or raw roots with mandatory workload identity (`input_signature`) verification, reporting step, semantic block, operator variant, and module deltas | Two C7 summary JSONs, or `--{baseline,candidate}-root` + `--*-steps-file` | Comparison receipt JSON (`comparable: true/false`, speedup ratios, and regression tables) |
-| **`sql`**<br/>`mindie-profiler sql` | **Read-only guarded SQL queries**: Runs `SELECT` / `WITH` / `EXPLAIN` against `output.db` with `mode=ro`, `PRAGMA query_only=ON`, row cap (`--limit`, overflow errors instead of silent truncation), deadline (`--timeout-s`), and automatic `STRING_IDS` resolution | `ascend_pytorch_profiler_*.db` / `output.db` + SQL query string or file | Structured JSON with `columns`, `rows`, `row_count`, and `elapsed_ms` |
-| **`fabric-probe`**<br/>`mindie-profiler fabric-probe` | **Bounded multi-tier HCCL fabric sweep planner, emitter & fitter**: Unified onto `mindie-bench-observation/2` and `campaign_runner` / `CampaignStore`, using `a2_hccs_8p_mesh` (`hops=0`, `rails = W - 1`, `channel_semantics="per_pair"` direct `K_8` mesh) as the primary A2 8P placement (`a2_hccs_8p_ring` retained as legacy alias), with subgroup collectives, realized-node checks, per-repeat cross-rank max reduction, and leak-proof held-out fitting | `--placement` / `--topology`, `--duration-s`, `--ops`, measured JSON/JSONL samples (`--samples`) | `mindie-fabric-probe-plan/3`, `mindie-bench-observation/2`, standalone probe script (`--script`), and `mindie-calibrated-fabric-profile/3` |
-| **`bench`**<br/>`mindie-profiler bench {abi,run-plan,diff,sku,subgraph,pr-ab}` | **Standalone incremental silicon benchmark & PR-overlay A/B suite**: Runs inside target Ascend containers without `mindie-sim` installed — physical die admission, scrubbed ABI inspection & pure-CPU 106-builder catalog export (`abi` / `--export-builders`), version-fingerprinted incremental delta campaigns (`run-plan`), pure-CPU cross-version bucket diffs (`diff`), minimal L0 hardware presets (`sku`), S0/S1 `FULL_DECODE_ONLY` subgraph replay (`subgraph`), and isolated ABBA PR worktree trials (`pr-ab`) | `LOCAL_RANK` + `--allowed-phy-ids`, `--plan` (`mindie-bench-plan/2` or `/1`) + `--campaign-dir`, `--base` / `--cand`, serving repo `--repo` | `mindie-bench-abi/1`, `mindie-bench-builders/1`, `mindie-bench-env/1`, `mindie-bench-campaign/1`, `mindie-bench-observation/2`, `mindie-bench-diff/1`, `mindie-bench-subgraph-run/1`, and `mindie-bench-pr-ab/1` |
-| **`capture`**<br/>`python3 -m mindie_profiler.collect`<br/>`python3 -m mindie_profiler.framework_capture` | **Bounded profiling wrapper & window control**: Sends a single `/start_profile` or `/stop_profile` HTTP action to a framework-injected window (`--profiler-config` / `VLLM_TORCH_PROFILER_DIR`) or builds bounded step capture plans with honest `completed` / `failed` / `unknown` state accounting | Serving `--endpoint` + `--execution-id` + `--profile-dir`, or step bounds | `mindie-profile-control/1` control receipt JSON and `mindie-profiler-window/1` capture plan |
-| **`memory`**<br/>`mindie_profiler.memory_profile`<br/>`python3 -m mindie_profiler.weight_inspector` | **P0–P4 peak & operator memory breakdown**: Reconciles P0 `msprof` (`operator_memory.csv` / `memory_record.csv` / `npu_module_mem`), P1 whole-device runtime HBM peaks, P2 framework startup logs, P3 `safetensors` weight headers, and P4 `config.json` theoretical estimates with explicit residuals | Memory manifests, vLLM startup logs, `operator_memory.csv`, `memory_record.csv`, model weight dir | `mindie-memory-attribution/1` JSON report (weights, KV cache, activations, communication buffers, and uninvented residual) |
-| **`modeling-inputs`**<br/>`mindie_profiler.modeling_inputs`<br/>`python3 -m mindie_profiler.enrichment_model` | **Retained observation export and Roofline comparison**: Extracts shapes, dtypes, layouts, durations and hardware peaks into `ModelingInputsBundle` and computes single-kernel ideal lower bounds; rewritten sim does not natively consume this legacy bundle | C7 summary JSON, hotspot records, and raw physical hardware peaks | `mindie-modeling-inputs/1` observation bundle and 3-value alignment (`ideal_hardware_lower_bound_ms`, `model_predicted_ms`, `measured_device_ms`) |
+| **`analyze`**<br/>`mindie-profiler analyze` | **Explicit-window nanosecond accounting & source-hash supply certification**: Under triple read-only SQLite locks, computes multi-stream union busy time, semantic blocks, execution engines, and variant hotspots over `--step-window`, `--window`, `--steps-file`, or `--full-range` (authoritative DB/CSV only; never reads `trace_view.json` directly), with source-hash C7 issue-law certification | `ascend_pytorch_profiler_*.db` (`output.db`), `step_trace_time.csv`, `kernel_details.csv`, `op_summary.csv`, same-capture `status.json` | `mindie-profile-summary/1` (C7 JSON with `step_accounting`, `hotspots`, bottleneck breakdown, and `mindie-profiler-measured-supply/1`) |
+| **`correlate`**<br/>`mindie-profiler correlate` | **Host-Device async launch correlation**: Under triple read-only SQLite locks, joins `PYTORCH_API` / `MSTX_EVENTS` $\to$ `CANN_API` $\to$ `CONNECTION_IDS` $\to$ `TASK` / `COMPUTE_TASK_INFO`, flags ambiguous `ACLGraph` replay task IDs, and inspects device idle gaps | Profiling root or rank directory containing an Ascend SQLite `.db` | Correlation JSON with `host.matched_task_count`, `aclgraph.ambiguous_count`, and `device_gaps` |
+| **`compare`**<br/>`mindie-profiler compare` | **Baseline vs. candidate A/B diff**: Compares two C7 summaries or raw roots with mandatory workload identity (`input_signature`) verification (exit `3` on incomparable inputs, exit `4` on regression gate failure) | Two C7 summary JSONs, or `--{baseline,candidate}-root` / `--{base,cand}-*` | Comparison receipt JSON (`comparable: true/false`, speedup ratios, and regression tables) |
+| **`sql`**<br/>`mindie-profiler sql` | **Triple-locked read-only SQL queries**: Runs `SELECT` / `WITH` / `EXPLAIN` against `output.db` with `mode=ro` + `PRAGMA query_only=ON` + SQLite Authorizer, row cap (`--limit` / `--max-rows`, overflow errors instead of silent truncation), deadline (`--timeout-s`), and automatic `STRING_IDS` resolution | `ascend_pytorch_profiler_*.db` / `output.db` + SQL query string or file | `mindie-profiler-sql/1` JSON with `columns`, `rows`, `row_count`, and `elapsed_ms` |
+| **`memory`**<br/>`mindie-profiler memory {attribute\|forensics\|compare\|weights}` | **P0–P4 HBM attribution, leak forensics, peak diffing & 8-byte `.safetensors` zero-tensor-I/O inspection**: `attribute` reconciles P0–P4 HBM sources with explicit residuals; `forensics` detects step-monotonic leaks & fragmentation; `compare` diffs memory peaks; `weights` parses only the 8-byte header length + JSON metadata (zero tensor payload I/O) | Memory manifests, startup logs, `operator_memory.csv`, `memory_record.csv`, `.safetensors` weight dirs | `mindie-memory-attribution/1`, `mindie-memory-forensics/1`, peak comparison JSON, and header-only weight summary |
+| **`capture`**<br/>`mindie-profiler capture`<br/>`mindie-profiler capture http {start\|stop}` | **CANN 9.x steady-state capture & single-shot 0-retry online HTTP control**: Launch/Attach/Standby modes support MSPTI/aclprof steady gating, `--shim-lru-max`, and native `--lease-file`/`--lease-json` injection; `capture http {start\|stop}` enforces single-shot 0-retry 3-state receipts (`completed` exit `0`, `failed` exit `1`, post-dispatch `unknown` with `request_dispatched=True, retry_forbidden=True` exit `11`) | Target launch command, `--attach` / `--prepare-session`, or serving `--endpoint` + `--execution-id` | `mindie-native-capture/1` and `mindie-profiler-http-capture/1` control receipt JSON |
+| **`aclgraph`**<br/>`mindie-profiler aclgraph {diagnose\|sq-budget\|superkernel\|launch-floor}` | **Pure-CPU T0 `ACLGraph` diagnostics**: Zero-device-context deterministic rules emitting `<= 250`-byte compact JSON (zero MCP) covering multi-stream overlap (`A1–A5`), SQ/CQ `207008` capture budgets, SuperKernel eligibility, and host launch-floor rules | `--region-file` or static CLI options (explicitly rejects retired `--tool`/`--args-json`) | Compact `<= 250`-byte diagnostic JSON (exit `0` ok, `2` usage error) |
+| **`inspect-op-abi` / `repro-op`**<br/>`mindie-profiler inspect-op-abi`<br/>`mindie-profiler repro-op` | **Unified v3 operator ABI registry & single-op reproducer**: Backed by the single JSON SSOT [`mindie_profiler/data/ascend_op_abi_registry.json`](mindie_profiler/data/ascend_op_abi_registry.json) (`mindie-op-abi-registry/3`, `53` C-ABI ops + `127` builders / `106` canonical, zero MCP); `inspect-op-abi` provides deterministic `<= 250`-token paging (`--list`/`--family`/`--span`/`--page`); `repro-op` supports direct `--abi-id` `repro_recipe` resolution and `--run` with native lease injection | Operator name / `abi_id` / captured row JSON (`--row` / `--capture` / `--abi-id`) | `mindie-op-abi-card/2`, `mindie-op-abi-registry/3` paged JSON, `repro.py` + `manifest.json` |
+| **`fabric-probe`**<br/>`mindie-profiler fabric-probe` | **Bounded multi-tier HCCL fabric sweep planner, emitter & fitter**: Unified onto `mindie-bench-observation/2` and `campaign_runner` / `CampaignStore`, supporting native `--lease-file`/`--lease-json` (`mindie-lease-receipt/1`) and using `a2_hccs_8p_mesh` (`hops=0`, `rails = W - 1`, `channel_semantics="per_pair"` direct `K_8` mesh) as primary A2 8P placement (`a2_hccs_8p_ring` legacy alias) | `--placement` / `--topology`, `--duration-s`, `--ops`, measured JSON/JSONL samples (`--samples`) | `mindie-fabric-probe-plan/3`, `mindie-bench-observation/2`, standalone probe script (`--script`), and `mindie-calibrated-fabric-profile/3` |
+| **`bench`**<br/>`mindie-profiler bench {abi,run-plan,diff,sku,subgraph,pr-ab}` | **Standalone incremental silicon benchmark & PR-overlay A/B suite**: Runs without `mindie-sim` — physical die admission & pure-CPU builder catalog export (`abi` / `--export-builders`), version-fingerprinted incremental campaigns (`run-plan`), pure-CPU bucket diffs (`diff`), minimal L0 presets (`sku`), `FULL_DECODE_ONLY` subgraph replay (`subgraph`), and signal/exception-trapped ABBA PR worktree trials (`pr-ab`), with native `--lease-file`/`--lease-json` across all T3 subcommands | `--lease-file`/`--lease-json` or `LOCAL_RANK` + `--allowed-phy-ids`, `--plan` + `--campaign-dir`, `--repo` | `mindie-bench-abi/1`, `mindie-bench-builders/1`, `mindie-bench-env/1`, `mindie-bench-campaign/1`, `mindie-bench-observation/2` (`kv_len_contract="per_sequence"`), `mindie-bench-diff/1`, `mindie-bench-subgraph-run/1`, `mindie-bench-pr-ab/1` |
 
 ### Device Benchmark Suite & Cluster Fabric Calibration (`bench` & `fabric-probe`)
 
+- **Native `mindie-lease-receipt/1` Injection Across All T3 Commands ([`mindie_profiler/lease_receipt.py`](mindie_profiler/lease_receipt.py))**:
+  - `capture`, `fabric-probe`, `repro-op`, and `bench {abi,run-plan,sku,subgraph,pr-ab}` all accept `--lease-file` and `--lease-json` (mutually exclusive), injecting `ASCEND_RT_VISIBLE_DEVICES`, `MINDIE_LEASE_ID`, `MINDIE_FENCE_TOKEN`, `MINDIE_COORDINATION_EPOCH`, and multi-node Gang variables (`MASTER_ADDR`, `MASTER_PORT`, `NNODES`, `NODE_RANK`, `LOCAL_RANK`) into child execution environments and failing closed with exit code `2` on malformed payloads or conflicts with explicit CLI flags (`--allowed-phy-ids`, `--devices`, `--fence-token`, `--nnodes`, etc.).
 - **Multi-Tier HCCL Fabric Sweeps & Leak-Proof Fitting (`mindie-profiler fabric-probe`)**:
   - **Primary A2 8P direct mesh placement & unified observation spine**: `a2_hccs_8p_mesh` (`hops=0`, `rails = W - 1`, `channel_semantics="per_pair"` direct `K_8` peer mesh across `2P/4P/6P/7P/8P` subgroups) is the primary A2 8-card HCCS placement, with `a2_hccs_8p_ring` retained as a backwards-compatible alias. Execution and receipts unify onto `mindie-bench-observation/2` and `campaign_runner` / `CampaignStore`, supporting subgroup-scoped collectives, multi-pair/round `send_recv`, transposed `uniform`/`skew_circulant` `all_to_all_v`, explicit `reduce_scatter` I/O byte shapes, multi-node realized-node verification, per-repeat cross-rank max reduction, and single-writer rank-0 atomic commits.
   - **Explicit budget admission & per-rank payload accounting**: Supports `--run-id` and per-combination `budget.within_budget` admission, recording `"indivisible_group_payload"` under `unmeasured` whenever `all_to_all` element counts do not divide the group size. Emitted samples record per-rank `input_bytes` / `output_bytes` plus `concurrent_pairs` vs `active_rails`, while `fit_calibrated_fabric_profile` fits nonnegative `(alpha_us, beta_ns_per_byte)` and route models strictly on `train` splits and reports out-of-sample `holdout_mape_pct`.
 - **Standalone Incremental Silicon Benchmark Suite (`mindie-profiler bench {abi,run-plan,diff,sku,subgraph,pr-ab}`)**:
-  - **Version-fingerprinted campaign store & pure-CPU cross-version diff (`bench run-plan` / `bench diff`)**: [`mindie_profiler/bench/env_fingerprint.py`](./mindie_profiler/bench/env_fingerprint.py) fingerprints CANN (`<9.0` / `9.x` / `>=9.4`), CANN OPP subpackages, wheel-safe 5-tier `va_commit`, driver, PyTorch/`torch_npu`/Triton, and custom-op libraries into a portable `mindie-bench-env/1` receipt keyed by 15 static stack fields (strictly excluding ordinal, host, and live clock jitter). [`mindie_profiler/bench/campaign_store.py`](./mindie_profiler/bench/campaign_store.py) addresses buckets (`buckets/<env_fingerprint_id>/`) by the 31-field `CanonicalKernelKey` digest shared byte-for-byte with `mindie-sim`, writes immutable per-run shards (`runs/<run_id>.jsonl`), and enforces `Never-Overwrite-Qualified` plus `training_manifest_sha256` heldout-vs-training independence. `bench run-plan` executes only the unmeasured delta within `<= 8 GiB` per-rank VRAM (`--retry-unsupported` re-tests previously `abi_rejected`/`abi_unsupported` entries without re-running qualified hits); `bench diff` runs on pure CPU (`mindie-bench-diff/1`) to report per-kernel speedups/regressions, `newly_supported` / `newly_broken` ABIs, and optional linear occurrence-weighted plan projections.
+  - **Version-fingerprinted campaign store & pure-CPU cross-version diff (`bench run-plan` / `bench diff`)**: [`mindie_profiler/bench/env_fingerprint.py`](./mindie_profiler/bench/env_fingerprint.py) fingerprints CANN (`<9.0` / `9.x` / `>=9.4`), CANN OPP subpackages, wheel-safe 5-tier `va_commit`, driver, PyTorch/`torch_npu`/Triton, and custom-op libraries into a portable `mindie-bench-env/1` receipt keyed by 15 static stack fields (strictly excluding ordinal, host, and live clock jitter). [`mindie_profiler/bench/campaign_store.py`](./mindie_profiler/bench/campaign_store.py) addresses buckets (`buckets/<env_fingerprint_id>/`) by the 31-field `CanonicalKernelKey` digest shared byte-for-byte with `mindie-sim`, stamps `kv_len_contract="per_sequence"` on `mindie-bench-observation/2`, writes immutable per-run shards (`runs/<run_id>.jsonl`), and enforces `Never-Overwrite-Qualified` plus `training_manifest_sha256` heldout-vs-training independence. `bench run-plan` executes only the unmeasured delta within `<= 8 GiB` per-rank VRAM (`--retry-unsupported` re-tests previously `abi_rejected`/`abi_unsupported` entries without re-running qualified hits); `bench diff` runs on pure CPU (`mindie-bench-diff/1`) to report per-kernel speedups/regressions, `newly_supported` / `newly_broken` ABIs, and optional linear occurrence-weighted plan projections.
   - **Fail-closed dual-die live clock probing, device-event timing, traced `busy_union` & `ColdRing` rotation (`env_fingerprint.py` / `timing.py`)**: `bench run-plan` / `sku` / `subgraph` automatically enable bounded live `npu-smi` `Aicore curFreq` probing (`allow_npu_smi=True`, disabled only under `--allow-cpu-smoke` which forces `qualified=False`), resolving `Chip Phy-ID` to `(NPU ID, Chip ID)` via `npu-smi info -m` and slicing the exact `Chip ID` section on dual-die A3 cards — failing closed on ambiguous multi-chip output when no mapping is available so one die's clock is never certified for another. Nominal fallbacks, throttled clocks (`< 0.90x`), out-of-band clocks (`> 1.15x`), and `> 3%` drift from bucket baseline are disqualified. Timing enforces `torch.npu.Event(enable_timing=True)` (`5` warmups, `3` trials × `20` repeats) and `>= 3 × L2` multi-slot `ColdRing` rotation paired with a non-aliasing `_hot_buffer`, labeling `clock_operator="busy_union"` strictly when verified per-repeat traced kernel intervals (`compute_busy_union_us`) are supplied and `"elapsed_span"` for raw event pairs or ACLGraph spans.
   - **Minimal L0 presets (`bench sku`) & `FULL_DECODE_ONLY` subgraph replay (`bench subgraph`)**: [`mindie_profiler/bench/l0_presets.py`](./mindie_profiler/bench/l0_presets.py) compiles minimal L0 onboarding presets (Domains 1, 2, 3, and 5: completion minima, GEMM, grouped-MoE routing histograms, and host DMA IO; A2/A3 refuse native FP8 while A5 enables `fp8_e4m3`/`fp8_e5m2`/`mxfp8`/`mxfp4`/`hif8`) into a sealed `mindie-bench-plan/2` delegated 100% to `campaign_runner`, while long-context `512 .. 400K` (`409,600`) attention/MLA/GDN/KDA sweeps run from model-derived `mindie-bench-plan/2` plans via `bench run-plan` within the `<= 8 GiB` per-rank budget. Subgraph replay enforces `max_cases = 16,384`, `max_plan_bytes = 128 MiB`, per-device `2.5 ms` `StreamBlocker` calibration for `< 50 us` calls, multi-node `inter_node` collective topology validation (refusing loopback), and production `FULL_DECODE_ONLY` graph execution — running `prefill` and `fabric` in `eager` while running `decode` through isolated single-graph `NPUGraph` capture (`graph.reset()` teardown) and reference-vs-replay `allclose` deterministic output verification (including deterministic routing checks on `mc2_dispatch` that skip uninitialized HBM tail rows).
-  - **106-builder 1:1 CANN 9.3.0 fail-fast operator registry (`bench/operators*.py` & `bench abi --export-builders`)**: [`mindie_profiler/bench/operators.py`](./mindie_profiler/bench/operators.py) consolidates **106 canonical builders** (`CANONICAL_BUILDERS`, exported on pure CPU via `bench abi --export-builders` as `mindie-bench-builders/1`, with declarative bounds in [`mindie_profiler/bench/bench_profiles.json`](./mindie_profiler/bench/bench_profiles.json)) across `operators_common.py`, `operators_norm_quant.py`, `operators_attention_mla.py`, `operators_kv_cache.py`, `operators_moe_comm.py`, `operators_recurrent_mhc.py`, and `operators_recurrent_state.py`. Builders bind 1:1 to real CANN 9.3.0 A2/A3/A5 ABIs — covering A5 `mxfp4` / `fp8_e4m3` (ND & `FRACTAL_NZ`) and `w4a8` output-dtype-validated GEMM/grouped GEMM, `npu_dynamic_mx_quant`, multi-query causal `incre_flash_attention` (`sparse_mode=3` right-aligned mask), `absorbed_mla`, `npu_quant_lightning_indexer_v2`, `cann_ops_transformer.mixed_quant_sparse_flash_mla` (608 B/tok packed records), `scatter_pa_kv_cache` / `kv_compress_epilog`, round-robin `mc2_dispatch` / `mc2_combine` (with active `dynamic_scales` and A2 `comm_alg` forwarding), FP8 1-byte P2P `send_recv`, recurrent GDN/KDA distinct state slots with native `max_seq_len=8` enforcement, and Triton/`vllm-ascend` builders (`rms_norm_gated`, `split_qkv_rmsnorm_rope`, `fused_gdn_gating`, `hc_pre`/`hc_post`/`mhc_stream_mix`, `engram_ngram_hash`). Zero `inspect.signature`, zero composite PyTorch fallbacks, zero RNG inside timed closures, zero-offset contiguous materialization before `FRACTAL_NZ` casts, and 100% `actual_shape` evidence — raising `BenchUnmodeledOperatorError` (`mindie-unmodeled-structure-hint/1`) on any unmodeled operator or missing kernel.
-  - **PR-overlay worktrees & ABBA paired trials (`bench pr-ab`)**: Materializes detached `base` and `pr` Git worktrees, classifies C/C++/AscendC/OPP and build/dependency edits (`CMakeLists.txt`, `requirements*`, `setup.cfg`, `pyproject.toml`, etc.) as `native_rebuild_required`, stages compiled extensions from `site-packages/<pkg>` into `<overlay>/<pkg>`, guarantees `--remove` worktree cleanup in `finally`, and exits nonzero (`1`) whenever `trials.status != "completed"`.
+  - **Unified v3 registry & 106-builder 1:1 CANN 9.3.0 fail-fast operator catalog (`data/ascend_op_abi_registry.json` & `bench/operators*.py`)**: [`mindie_profiler/bench/operators.py`](./mindie_profiler/bench/operators.py) stays 100% parity-locked with [`mindie_profiler/data/ascend_op_abi_registry.json`](./mindie_profiler/data/ascend_op_abi_registry.json) (`mindie-op-abi-registry/3`), consolidating **106 canonical builders** (`127` registered `BuilderSpec` entries, projected on pure CPU via `bench abi --export-builders` as `mindie-bench-builders/1`, with declarative bounds in [`mindie_profiler/bench/bench_profiles.json`](./mindie_profiler/bench/bench_profiles.json)) across `operators_common.py`, `operators_norm_quant.py`, `operators_attention_mla.py`, `operators_kv_cache.py`, `operators_moe_comm.py`, `operators_recurrent_mhc.py`, and `operators_recurrent_state.py`. Zero `inspect.signature`, zero composite PyTorch fallbacks, zero RNG inside timed closures, zero-offset contiguous materialization before `FRACTAL_NZ` casts, and 100% `actual_shape` evidence — raising `BenchUnmodeledOperatorError` (`mindie-unmodeled-structure-hint/1`) on any unmodeled operator or missing kernel.
+  - **PR-overlay worktrees, signal/exception cleanup traps & ABBA paired trials (`bench pr-ab`)**: Materializes detached `base` and `pr` Git worktrees, classifies C/C++/AscendC/OPP and build/dependency edits (`CMakeLists.txt`, `requirements*`, `setup.cfg`, `pyproject.toml`, etc.) as `native_rebuild_required`, stages compiled extensions from `site-packages/<pkg>` into `<overlay>/<pkg>`, installs `SIGINT`/`SIGTERM`/`atexit`/`finally` cleanup traps so detached worktrees are always removed and pruned (`git worktree prune`) even on interruption or error, and exits nonzero (`1`) whenever `trials.status != "completed"`.
 - **Source-Hash C7 Issue-Law Certification (`analyze_profile(..., implementation_evidence=...)`)**:
   - `analyze_profile(..., implementation_evidence=...)` and same-capture `status.json` `"implementation"` certify C7 matrix-pipe issue laws (`mindie-profiler-measured-supply/1`) directly from pinned `kernel_source` and `wrapper_source` SHA256/revision pairs (`measured_supply_rules.py`), keeping container image digests as corroborating metadata only.
 
 ### Current Compatible Combination: Structure Attribution, Bottom-Up Structural Inference & Unified 7,337-Capture Operator & Step Validation (Paired with `mindie-sim 0.9.19`)
 
-The current installation pairs `mindie-profiler v0.5.17` with [`mindie-sim v0.9.19`](https://github.com/mindie-agent/sim) for end-to-end raw capture analysis, bottom-up structural inference (`mindie-structural-inference/1`), model structure attribution, and 4D hardware efficiency reports, backed by the open **7,337-capture NPU profiling benchmark dataset** ([`maoxx241/mindie-sim-profiling-bench`](https://huggingface.co/datasets/maoxx241/mindie-sim-profiling-bench)) spanning `A2` (`837`), `A3` (`1,729`), and `A5` (`4,771`) (`436,412` step samples). Historical full-fleet measurements retain their original data and sampled versions in [`docs/releases/profiler-0.5.7.md`](./docs/releases/profiler-0.5.7.md), [`docs/releases/profiler-0.5.6.md`](./docs/releases/profiler-0.5.6.md), and [`examples/structure/README.md`](./examples/structure/README.md).
+The current installation pairs `mindie-profiler v0.5.18` with [`mindie-sim v0.9.19`](https://github.com/mindie-agent/sim) for end-to-end raw capture analysis, bottom-up structural inference (`mindie-structural-inference/1`), model structure attribution, and 4D hardware efficiency reports, backed by the open **7,337-capture NPU profiling benchmark dataset** ([`maoxx241/mindie-sim-profiling-bench`](https://huggingface.co/datasets/maoxx241/mindie-sim-profiling-bench)) spanning `A2` (`837`), `A3` (`1,729`), and `A5` (`4,771`) (`436,412` step samples). Historical full-fleet measurements retain their original data and sampled versions in [`docs/releases/profiler-0.5.7.md`](./docs/releases/profiler-0.5.7.md), [`docs/releases/profiler-0.5.6.md`](./docs/releases/profiler-0.5.6.md), and [`examples/structure/README.md`](./examples/structure/README.md).
 
 Evaluation caches identify the complete sim Python/JSON content (`simulator_identity`); all 7,337 captures undergo measurement-blind, zero-cached-prediction live operator-level (`L1` operator families + `L2` accelerator engines) and step-level (`L3/L4` step latency) physical modeling recomputation while preserving each suite's evaluation mode.
 
@@ -150,7 +153,7 @@ Evaluation caches identify the complete sim Python/JSON content (`simulator_iden
   | `structural_inference` | `mindie_structural_inference_v1` | **7,337** | **7,337** | 436,412 | `A2:837, A3:1,729, A5:4,771` | `0.00%` | `0.00%` | `0.00%` | `0` | **`100.0%`** |
 
 - **Bottom-Up Prior-Free Structural Inference (`mindie-structural-inference/1`)**:
-  - `mindie_profiler.structural_inference.infer_trace_structure` reconstructs fused operator composites (`fused_composites`), L2 subgraph grammar blocks (Attention / MLA / GDN-KDA / MoE / Dense FFN / Norm+Residual), repeating layer-stack periodicity (`body_topology`), and speculative draft heads (`speculative_module`) directly from raw operator streams.
+  - `infer_trace_structure` in [`examples/structure/structural_inference.py`](./examples/structure/structural_inference.py) reconstructs fused operator composites (`fused_composites`), L2 subgraph grammar blocks (Attention / MLA / GDN-KDA / MoE / Dense FFN / Norm+Residual), repeating layer-stack periodicity (`body_topology`), and speculative draft heads (`speculative_module`) directly from raw operator streams.
   - Verified across all **7,337 real profiling captures** (`A2: 837`, `A3: 1,729`, `A5: 4,771`) with **`7,337 / 7,337` (`100.0%`, `0` crashes)** structural inference pass rate.
 - **Topology-Guided Structure Mapping, Bidirectional Case Ingress & `draft_prepare=True` Cohort Comparison (`analyze --structure` / `--sim-case`)**:
   ```bash
@@ -204,12 +207,12 @@ Evaluation caches identify the complete sim Python/JSON content (`simulator_iden
   - Aggregates **7,337 real NPU profiling captures** across `A2` (`837`), `A3` (`1,729`), and `A5` (`4,771`) hardware tiers (`6,060` Decode + `1,277` Prefill, **440,797** total step/forward samples), including **280 registered Decode cases (`100.0% <= 10%`)**, **15 registered Prefill cases (`129` explicit chunks, `100.0% <= 10%`)**, **575 unregistered held-out fleet captures (`100.0% <= 10%`)**, **1,653 cross-tier held-out cases (`100.0% <= 10%`)**, and **4,072 A5 multi-node full-coverage, multi-rank, and calibration captures (`100.0%` zero-crash structural inference)**.
 - **Additional Export & Expert Diagnostic APIs**:
   - `mindie-profiler kernels --manifest ... --output-dir ...`: Stream-extracts deduplicated kernel/shape variant catalogues from existing captures (see [`examples/kernel-inventory/README.md`](./examples/kernel-inventory/README.md)).
-  - `mindie-profiler camodel --trace ... --plan ... --output ...`: Offline extractor for CAModel Chrome trace micro-stage durations (tagged as `simulated`; see [`examples/camodel/README.md`](./examples/camodel/README.md)).
+  - `mindie-profiler research camodel --trace ... --plan ... --output ...`: Offline extractor for CAModel Chrome trace micro-stage durations (explicitly tagged with `"simulated": true`; see [`examples/camodel/README.md`](./examples/camodel/README.md)).
   - **Advisor Rules, Cross-Rank Stragglers & Memory Forensics Python APIs**: Provides `evaluate_advisor_rules` (detecting AICPU fallbacks, UB/MTE alignment contention, fusible operator sequences, and host sync/GC freezes), `attribute_cluster_stragglers_and_links` / `evaluate_ep_load_balance` (cluster straggler and MoE EP load-balance diagnostics), and `run_memory_forensics` / `detect_step_monotonic_leaks` (step-monotonic memory leak and fragmentation forensics).
 
 ### Key Accounting & Classification Guarantees
 
-- **Single Authoritative Source (`DB > CSV > JSON Trace`)**: When a directory contains both `.db` and CSV/JSON exports from the same capture, `mindie-profiler` selects one authoritative source per metric and never double-counts events across formats.
+- **Single Authoritative Source (`DB > CSV`) & Triple Read-Only SQLite Locks**: When a directory contains both `.db` and CSV exports from the same capture, `analyze` selects one authoritative source per metric (never reading `trace_view.json` directly) and never double-counts events across formats. `sql`, `analyze`, and `correlate` all enforce `mode=ro` + `PRAGMA query_only=ON` + SQLite Authorizer read-only locks, while `sources_trace.py` provides pure read-only `ijson` streaming (zero SQLite sidecar index) for `inventory`, `kernels`, and `research camodel`.
 - **Nanosecond Interval Union Accounting ([`mindie_profiler/accounting.py`](./mindie_profiler/accounting.py))**: Merges overlapping intervals across concurrent NPU streams in integer nanoseconds so union device busy time (`device_busy_union_ms`) never exceeds wall-clock span (`observed_event_span_ms`), while boundary-clipped kernels (`clipped_event_count`) are excluded from single-call latency percentiles.
 - **Dominant Bottleneck Classification**: Separates execution engine labels (`AIC`, `AIV`, `AICPU`, `HCCL`) from true hardware/runtime bottleneck regimes:
   - `compute_bound` (Cube / Vector compute ceiling)
@@ -274,17 +277,29 @@ mindie-profiler compare \
   --output /tmp/compare-receipt.json
 ```
 
-### Example 4: Certify C7 supply via source hashes, run P0–P4 memory attribution, and export observed inputs via Python API
+### Example 4: Memory & 8-byte weight inspection (`memory`), single-shot HTTP capture (`capture http`), `ACLGraph` diagnostics & unified v3 ABI lookup
 
-Use `analyze_profile(..., implementation_evidence=...)` to certify C7 matrix-pipe issue laws from kernel/wrapper source hashes (or let same-capture `status.json` `"implementation"` supply them automatically), `attribute_memory` to break down device HBM usage, and the retained `extract_modeling_inputs` API to export operator measurements and compute ideal Roofline lower bounds. `mindie-modeling-inputs/1` is an existing observation contract, not a native input of rewritten sim. For current structure attribution, see the [structure example](examples/structure/README.md).
+Use the main CLI for zero-tensor-I/O weight inspection, single-shot 0-retry online capture control, pure-CPU `ACLGraph` diagnostics, and unified v3 registry paging/lookup, or call `analyze_profile(..., implementation_evidence=...)`, `attribute_memory`, and `resolve_repro_recipe` directly in Python:
+
+```bash
+# 1. Inspect .safetensors headers (8-byte length + JSON only; zero tensor I/O) and run P0-P4 attribution
+mindie-profiler memory weights --path /srv/models/qwen2.5-72b
+mindie-profiler memory attribute --manifest /tmp/memory-manifest.json
+
+# 2. Single-shot 0-retry 3-state online HTTP capture control (completed=0, failed=1, post-dispatch unknown=11)
+mindie-profiler capture http start --endpoint http://127.0.0.1:8000 --execution-id prof-01
+mindie-profiler capture http stop  --endpoint http://127.0.0.1:8000 --execution-id prof-01
+
+# 3. Pure-CPU T0 ACLGraph diagnostics (<= 250 bytes JSON) & unified v3 ABI paging / abi_id recipe resolution
+mindie-profiler aclgraph launch-floor --mode full
+mindie-profiler inspect-op-abi --list --family attention --page 1
+mindie-profiler repro-op --abi-id builder.grouped_matmul
+```
 
 ```python
 from mindie_profiler.analyze import analyze_profile
 from mindie_profiler.memory_profile import attribute_memory
-from mindie_profiler.modeling_inputs import (
-    extract_modeling_inputs,
-    estimate_ideal_hardware_lower_bound,
-)
+from mindie_profiler.op_api_registry import resolve_repro_recipe
 
 # 1. Analyze with source-hash implementation evidence for C7 issue-law certification
 summary = analyze_profile(
@@ -308,34 +323,21 @@ mem_report = attribute_memory(
         "vllm_log": "Loading model weights took 28.50 GB ... KV cache size: 18.20 GiB",
     }
 )
-print(mem_report["schema_version"], mem_report["status"], mem_report["devices"][0]["residual"])
 
-# 3. Export operator measurements (mindie-modeling-inputs/1) and compute single-kernel Roofline bound
-bundle = extract_modeling_inputs("/tmp/baseline-c7.json")
-bound = estimate_ideal_hardware_lower_bound(
-    {
-        "operator_name": "aclnnMatmul",
-        "input_shapes": [[4096, 8192], [8192, 8192]],
-        "input_dtypes": ["bf16", "bf16"],
-        "output_shapes": [[4096, 8192]],
-        "output_dtypes": ["bf16"],
-        "hardware": {
-            "peak_flops_per_s": 313e12,
-            "memory_bandwidth_bytes_per_s": 1.6e12,
-        },
-    }
-)
-print(summary["schema_version"], bundle.schema_version, bound.as_dict())
+# 3. Resolve operator/builder repro_recipe by exact abi_id from unified mindie-op-abi-registry/3
+recipe = resolve_repro_recipe("builder.grouped_matmul")
+print(summary["schema_version"], mem_report["status"], recipe["catalog_operator"])
 ```
 
-### Example 5: Cluster fabric calibration (`fabric-probe`), incremental campaigns, cross-version diffs & PR A/B (`bench`)
+### Example 5: Native lease injection (`--lease-file`), cluster fabric calibration (`fabric-probe`) & incremental campaigns / PR A/B (`bench`)
 
-Plan and fit an A2 8P direct `K_8` mesh (`a2_hccs_8p_mesh`) sweep with leak-proof held-out validation, or export the 106-builder catalog on pure CPU, run version-fingerprinted incremental campaigns (`run-plan`), diff two stack buckets (`diff`), run L0 presets (`sku`) or `eager`/`aclgraph` subgraph replay, and run isolated PR-overlay ABBA trials:
+Pass `--lease-file` / `--lease-json` (`mindie-lease-receipt/1`, failing closed with exit code `2` on conflicts) across T3 commands (`capture`, `fabric-probe`, `repro-op`, `bench {abi,run-plan,sku,subgraph,pr-ab}`), export the unified v3 builder catalog on pure CPU, run incremental campaigns (`run-plan`), diff buckets (`diff`), run L0 presets (`sku`) or `eager`/`aclgraph` subgraph replay, and run signal/exception-trapped PR-overlay ABBA trials:
 
 ```bash
-# 1. Plan & emit an A2 8P direct K_8 mesh probe script, then fit train-only samples
+# 1. Plan & emit an A2 8P direct K_8 mesh probe with mindie-lease-receipt/1, then fit train-only samples
 mindie-profiler fabric-probe \
   --placement a2_hccs_8p_mesh \
+  --lease-file /tmp/hostqueue-lease.json \
   --run-id a2-mesh-cal-01 \
   --duration-s 60 \
   --plan /tmp/fabric-plan.json \
@@ -345,13 +347,13 @@ mindie-profiler fabric-probe \
   --samples /tmp/fabric-samples.jsonl \
   --output /tmp/calibrated-fabric.json
 
-# 2. Export the 106-builder catalog (pure CPU), inspect die ABIs, and run incremental delta plans
+# 2. Export builders from unified v3 registry (pure CPU), inspect die ABIs, and run incremental delta plans
 mindie-profiler bench abi --export-builders --out /tmp/bench-builders.json
-LOCAL_RANK=0 mindie-profiler bench abi --allowed-phy-ids 0..7 --out /tmp/bench-abi.json
-LOCAL_RANK=0 mindie-profiler bench run-plan \
+mindie-profiler bench abi --lease-file /tmp/hostqueue-lease.json --out /tmp/bench-abi.json
+mindie-profiler bench run-plan \
   --plan /tmp/bench-plan-v2.json \
   --campaign-dir /tmp/bench-campaign \
-  --allowed-phy-ids 0..7 \
+  --lease-file /tmp/hostqueue-lease.json \
   --retry-unsupported \
   --out /tmp/campaign-manifest.json
 
@@ -364,20 +366,21 @@ mindie-profiler bench diff \
   --out /tmp/bench-diff.json
 
 # 4. Run minimal L0 hardware presets (sku) or S1 eager/aclgraph subgraph replay
-LOCAL_RANK=0 mindie-profiler bench sku \
-  --sku Ascend910B2 --allowed-phy-ids 0..7 \
+mindie-profiler bench sku \
+  --sku Ascend910B2 --lease-file /tmp/hostqueue-lease.json \
   --campaign-dir /tmp/bench-campaign --out /tmp/bench-sku.json
 torchrun --nproc_per_node 2 -m mindie_profiler bench subgraph \
   --plan /tmp/subgraph-plan.json --stage s1_joint \
   --execution-mode eager --execution-mode aclgraph \
   --out /tmp/bench-subgraph.json
 
-# 5. Materialize isolated base/pr worktrees, stage compiled extensions, and run ABBA paired trials
+# 5. Materialize isolated base/pr worktrees (with SIGINT/SIGTERM/atexit cleanup traps) and run ABBA trials
 mindie-profiler bench pr-ab \
   --repo /srv/repos/vllm-ascend \
   --base origin/main --candidate HEAD \
   --overlay-id pr-check-01 \
   --installed-package-dir /opt/venv/lib/python3.11/site-packages/vllm_ascend \
+  --lease-file /tmp/hostqueue-lease.json \
   --trial-cmd "pytest -q tests/ut/ops/test_rotary_embedding.py" \
   --trials 4 --remove --out /tmp/pr-ab.json
 ```
@@ -389,35 +392,38 @@ mindie-profiler bench pr-ab \
 ```text
 profiler/
 ├── mindie_profiler/                 # Core Python package (100% standalone with ijson only; optional mindie-sim interop)
-│   ├── __main__.py / cli.py         # mindie-profiler CLI entrypoint (inventory / analyze / correlate / compare / sql / fabric-probe / bench, etc.)
+│   ├── __main__.py / cli.py         # mindie-profiler CLI entrypoint (inventory / analyze / correlate / compare / sql / memory / capture / aclgraph / inspect-op-abi / repro-op / fabric-probe / bench / research camodel, etc.)
+│   ├── lease_receipt.py             # Native mindie-lease-receipt/1 parser, conflict validator & T3 env injector
 │   ├── inventory.py / segment.py    # Rank discovery, DB/CSV/Trace scanning, explicit step/time window parsing
-│   ├── analyze.py / accounting.py   # Nanosecond interval union accounting, boundary clipping guard & C7 JSON
+│   ├── analyze.py / accounting.py   # Nanosecond interval union accounting, boundary clipping guard & C7 JSON (DB/CSV only)
 │   ├── measured_supply*.py          # Matrix-pipe PMU measured supply derivation & source-hash C7 issue-law certification
 │   ├── fabric_probe*.py             # Multi-tier HCCL sweep planner (a2_hccs_8p_mesh, etc.), script emitter & held-out fitter
-│   ├── bench/                       # Standalone incremental benchmark suite (abi / run-plan / diff / sku / subgraph / pr-ab, ColdRing & 106 builders)
+│   ├── data/ascend_op_abi_registry.json # Unified v3 operator ABI & builder registry (mindie-op-abi-registry/3, 53 C-ABI + 127 builders)
+│   ├── op_api_registry.py / op_api_paging.py / repro_op.py # <=250-token deterministic paging, abi_id lookup & single-op reproducer
+│   ├── cli_capture.py / native_capture*.py / collect.py # CANN 9.x MSPTI/aclprof steady capture & single-shot 0-retry 3-state capture http
+│   ├── cli_memory.py / memory_*.py / weight_inspector.py # P0-P4 HBM attribution, leak forensics, peak diffing & 8-byte .safetensors header inspector
+│   ├── cli_aclgraph.py / aclgraph_*.py # Pure-CPU T0 ACLGraph overlap, SQ budget, SuperKernel & launch-floor diagnostics
+│   ├── bench/                       # Standalone incremental benchmark suite (abi / run-plan / diff / sku / subgraph / pr-ab, ColdRing & 106 canonical builders)
 │   │   ├── abi.py / abi_portable.py # LOCAL_RANK physical die admission, ABI probes, `--export-builders` & portable receipt scrubbing
 │   │   ├── env_fingerprint.py       # Version-agnostic CANN/VA/driver fingerprinting (`mindie-bench-env/1`), static keys & dual-die live clock probe
 │   │   ├── campaign_store.py / campaign_diff.py # 31-field content-addressed bucket store, immutable run shards & pure-CPU cross-version diff
-│   │   ├── campaign_runner.py / l0_presets.py / observations.py # Incremental delta runner (`<8 GiB` S0/S1), pure-data L0 presets & v2 journal
+│   │   ├── campaign_runner.py / l0_presets.py / observations.py # Incremental delta runner (`<8 GiB` S0/S1), pure-data L0 presets & v2 journal (kv_len_contract)
 │   │   ├── timing.py / timing_ring.py # Fail-closed device-event timing, traced `busy_union`, StreamBlocker & >= 3x L2 ColdRing rotation
 │   │   ├── operators.py / operators_{common,norm_quant,attention_mla,kv_cache,moe_comm,recurrent_mhc,recurrent_state}.py # 106 CANN 9.3.0 + Triton/fla `BuilderSpec` 1:1 registry
 │   │   ├── subgraph_runtime.py      # S0/S1 FULL_DECODE_ONLY subgraph execution, isolated ACLGraph capture & output agreement checks
-│   │   ├── pr_overlay*.py           # Diff classification, site-packages/<pkg> extension staging & ABBA paired trials
+│   │   ├── pr_overlay*.py           # Diff classification, site-packages/<pkg> extension staging, signal/exception cleanup traps & ABBA trials
 │   │   └── bench_profiles.json / profiles.py # Declarative benchmark grids, capacity bounds, ABI constants & per-SKU L2 table
 │   ├── classify.py / cross_rank.py  # Execution engine & semantic block classification, variant grouping & cross-rank/EP stats
 │   ├── advisor_rules.py             # AICPU fallback, alignment/MTE contention, fusible sequence & host GC freeze rules
 │   ├── correlate.py                 # Host (PYTORCH_API/CANN_API) -> Device (TASK) correlation & ACLGraph detection
-│   ├── compare.py / cli_compare.py  # Cross-run A/B comparability checks and diff receipt generation
-│   ├── sql.py / sources_*.py        # Read-only SQLite (mode=ro) runner, CSV reader & streaming JSON Trace index
-│   ├── collect.py / framework_capture.py # Online /start_profile & /stop_profile window controller & bounded capture plans
-│   ├── memory_*.py / weight_inspector.py # P0-P4 multi-source peak memory attribution, leak forensics & safetensors weight inspector
+│   ├── compare.py / cli_compare.py  # Cross-run A/B comparability checks and diff receipt generation (exit codes 3/4)
+│   ├── sql.py / sources_*.py        # Triple-locked read-only SQLite runner, CSV reader & pure read-only ijson trace streamer (zero sidecar DB)
+│   ├── camodel.py                   # research camodel offline micro-stage extractor (explicit simulated: true)
 │   ├── normalized.py / observed_contracts/ # Shared raw observations & standalone tensor/fusion/comm contracts
-│   ├── structural_inference.py      # Bottom-up composite kernel recognition, L2 subgraph grammar & repeating layer inference
 │   ├── structure_mapping.py         # Declared graph/event association & layer/block interval accounting
 │   ├── sim_bridge.py / sim_native_bridge.py # Optional Clean-Core `mindie-sim` Case bridge, timing-free native prediction requests & lowering
 │   ├── sim_structure_ingress.py / sim_draft_geometry.py # Bidirectional Case/structure ingress, local subgraph efficiency & optional cohort comparison
-│   ├── modeling_inputs.py / theoretical_model.py # Retained observation export & ideal Roofline lower bound
-│   └── knowledge/                   # Ascend SQLite map (db_source_mapping.json), hardware presets (ascend_hardware_presets.json), observed ABI specs (observed_contract_specs.json) & fabric presets (fabric_probe_presets.json)
+│   └── knowledge/                   # Ascend SQLite map (db_source_mapping.json), CLI contracts (cli_contracts.json), hardware presets, observed ABI specs & fabric presets
 ├── benchmarks/                      # Release benchmark suite (benchmarks/release.json and microbenchmark scripts)
 ├── tests/                           # Unit tests and non-destructive live A2/A3 NPU integration tests (@pytest.mark.live_npu)
 ├── AGENTS.md                        # Agent maintenance guidelines and architectural invariants
